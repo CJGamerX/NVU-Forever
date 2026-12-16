@@ -74,9 +74,11 @@ fn a_damage_type_takes_its_resistance_as_well_as_dr() {
     // No resistance of that kind: DR alone.
     let d = hit(&laser, 1, &skilled(), &Target { dt: 5.0, dr: 50.0, ..Target::default() }, &[], HitPart::default(), 0.99);
     assert!(close(d.dealt, 7.5));
-    // Capped as DR is (fMaxArmorRating 85), and never under the floor's 20 %.
+    // Named resistance caps at 100% (full immunity), bypassing fMaxArmorRating and dt_floor,
+    // and reports armour_penetrated=false in unpatched FNV (observed ap100=0 at DT=0, DR=0
+    // with bIgnoreDTDRFix=0).
     let d = hit(&laser, 1, &skilled(), &Target { resist: 100.0, ..Target::default() }, &[], HitPart::default(), 0.99);
-    assert!(close(d.dr, 0.0) && close(d.dealt, 4.0), "{d:?}");
+    assert!(close(d.dr, 0.0) && close(d.dealt, 0.0) && !d.armour_penetrated, "{d:?}");
     // None and Damage Resistance keep DR.
     for r in ["None", "Damage Resistance"] {
         let w = WeaponStats { resist: Some(r.into()), ..gun(20) };
@@ -85,13 +87,61 @@ fn a_damage_type_takes_its_resistance_as_well_as_dr() {
     }
 }
 
+#[test]
+fn named_resistance_caps_at_100_and_bypasses_dt_floor_while_dr_stays_capped_at_85() {
+    let head = HitPart { damage_mult: 2.0, head: true };
+    let emp = WeaponStats { resist: Some("EMP Resistance".into()), ..gun(5) };
+    let emp_piercing = WeaponStats { flags: vec!["Ignores Normal Weapon Resistance".into()], ..emp.clone() };
+    let fire = WeaponStats { resist: Some("Fire Resistance".into()), ..gun(20) };
+    let fire_piercing = WeaponStats { flags: vec!["Ignores Normal Weapon Resistance".into()], ..fire.clone() };
+    let ballistic = gun(20);
+
+    // Named resistance at 100%, 120%, and 999% clamps at 100% (0 HP and 0 limb damage,
+    // no negative damage/healing), even on a 2x headshot or with Ignores Normal Weapon
+    // Resistance set; armour_penetrated is false at >= 100% (observed unpatched ap100=0).
+    for w in [&emp, &emp_piercing] {
+        for resist in [100.0, 120.0, 999.0] {
+            let d = hit(w, 1, &skilled(), &Target { resist, ..Target::default() }, &[], head.clone(), 0.99);
+            assert!(close(d.dealt, 0.0), "resist={resist}: {d:?}");
+            assert!(close(d.limb_damage(1.0), 0.0), "resist={resist}: {d:?}");
+            assert!(!d.armour_penetrated, "resist={resist}: {d:?}");
+        }
+    }
+
+    // 85% named resistance scales below the 20% DT/DR floor (0.15 * 20 = 3.0 < 4.0;
+    // observed fr85=1.800 on 12.000 base, er85=2.475 on 16.500 base).
+    let d_fire85 = hit(&fire, 1, &skilled(), &Target { resist: 85.0, ..Target::default() }, &[], HitPart::default(), 0.99);
+    assert!(close(d_fire85.dealt, 3.0) && d_fire85.armour_penetrated, "{d_fire85:?}");
+
+    // Named resistance applies AFTER the 20% DT floor (DT=50 -> floor 4.0, then * 0.5 = 2.0;
+    // observed dt50_fr50=1.200 on 12.000, dt50_er50=1.650 on 16.500), with armour_penetrated=false.
+    let d_dt_floor = hit(&fire, 1, &skilled(), &Target { dt: 50.0, resist: 50.0, ..Target::default() }, &[], HitPart::default(), 0.99);
+    assert!(close(d_dt_floor.dealt, 2.0) && !d_dt_floor.armour_penetrated, "{d_dt_floor:?}");
+
+    // Partial named resistance (50% Fire Resistance) scales post-armour damage cleanly
+    // and is not bypassed by Ignores Normal Weapon Resistance (observed ign_fr50, ign_er50),
+    // while NVForever keeps Ignores Normal Weapon Resistance bypassing DT/DR per
+    // docs/spec-notes/weapon-data-fields.md §6 [decision].
+    let d_fire = hit(&fire, 1, &skilled(), &Target { resist: 50.0, ..Target::default() }, &[], HitPart::default(), 0.99);
+    assert!(close(d_fire.dealt, 10.0) && d_fire.armour_penetrated, "{d_fire:?}");
+    let d_fire_ign = hit(&fire_piercing, 1, &skilled(), &Target { dt: 50.0, resist: 50.0, ..Target::default() }, &[], HitPart::default(), 0.99);
+    assert!(close(d_fire_ign.dealt, 10.0) && d_fire_ign.armour_penetrated, "{d_fire_ign:?}");
+    let d_fire_dr = hit(&fire, 1, &skilled(), &Target { dr: 30.0, resist: 50.0, ..Target::default() }, &[], HitPart::default(), 0.99);
+    assert!(close(d_fire_dr.dealt, 7.0) && d_fire_dr.armour_penetrated, "{d_fire_dr:?}");
+
+    // General DamageResist 999% remains capped at fMaxArmorRating (85%) and bounded by
+    // dt_floor (20% = 4.0 on base 20), leaving vanilla behaviour completely unchanged.
+    let d_dr = hit(&ballistic, 1, &skilled(), &Target { dr: 999.0, ..Target::default() }, &[], HitPart::default(), 0.99);
+    assert!(close(d_dr.dr, 85.0) && close(d_dr.dealt, 4.0) && !d_dr.armour_penetrated, "{d_dr:?}");
+}
+
 /// Hits between NPCs in the original's NCR-Fiend fight (npc-behaviour-compare.md §9,
 /// combat-rules.md §18), with the records' values from FalloutNV.esm: a trooper (Guns
 /// 46) with a Service Rifle (18, crit 18) at 50 % on Cook-Cook (Metal Armor DT 12 +
 /// Raider Arclight Helmet DT 1) did exactly 2.1875, the 20 % floor of 10.9375. The same
 /// rule gives 5.9 on a Fiend (DT 5) and 15.9 for a critical on Cook-Cook. A Fiend (Guns
 /// 63) with a Hunting Rifle (52) at 45 % on a trooper (NCR Face Wrap Armor DT 10 at 35 %
-/// and Trooper Helmet DT 2) does 23.4.
+/// and Trooper Helmet DT 2) does 23.1.
 #[test]
 fn npc_against_npc_hits_of_the_originals_fight() {
     let rifle = |base: i32, crit: u32| WeaponStats { base_damage: base, crit_damage: crit, anim_type: Some("Rifle - Automatic (2 Hand)".into()), ..gun(base) };
@@ -111,7 +161,8 @@ fn npc_against_npc_hits_of_the_originals_fight() {
     assert!(crit.critical && near(crit.dealt, 15.9375), "{crit:?}");
     let trooper_dt = 10.0 * fnv_combat::condition::armor_mult(0.35) + 2.0;
     let d = shot(&rifle(52, 52), 63.0, 0.45, trooper_dt, 0.99);
-    assert!((d.dealt - 23.36).abs() < 0.01, "{d:?}");
+    // 10 × (1 − 0.15 × 0.8) + 2 = 10.8 DT (the armour slope of #7272).
+    assert!((d.dealt - 23.06).abs() < 0.01, "{d:?}");
 }
 
 /// The original's figures, hit by hit, at skill 50 with a weapon in full condition
@@ -210,6 +261,8 @@ fn limb_damage_leaves_out_the_part_multiplier() {
     // Armour first, then the part multiplier: DT 10 off the hit, then the head's ×2.
     let armoured = hit(&w, 1, &skilled(), &Target { dt: 10.0, ..Target::default() }, &[], HitPart { damage_mult: 2.0, head: true }, 0.99);
     assert!(close(armoured.dealt, 20.0) && close(armoured.limb_damage(1.0), 10.0), "{armoured:?}");
+    // The armour's wear takes the same damage: through the armour, before the head's ×2.
+    assert!(close(armoured.through_armour(), 10.0) && close(head.through_armour(), 20.0));
     // A part of multiplier 0 deals no health damage and so no limb damage.
     let none = hit(&w, 1, &skilled(), &Target::default(), &[], HitPart { damage_mult: 0.0, head: false }, 0.99);
     assert!(close(none.limb_damage(1.0), 0.0));
@@ -239,6 +292,29 @@ fn sneak_melee_unarmed() {
     let fists = WeaponStats { anim_type: Some("Hand to Hand".into()), ..gun(2) };
     let boxer = Attacker { unarmed_skill: 100.0, ..Attacker::default() };
     assert!(close(hit(&fists, 1, &boxer, &Target::default(), &[], HitPart::default(), 0.99).dealt, 7.5));
+}
+
+/// A creature's own blow: its DATA Damage in the Fists' place, no UnarmedDamage, and a
+/// critical adds its DATA Damage again [observed: issue #7420, a coyote's 15 with
+/// UnarmedDamage 0 and 50, 30 on a critical; combat-rules.md §2].
+#[test]
+fn creature_blow_no_unarmed_damage_critical_doubles() {
+    // The Fists with the coyote's DATA Damage 15 as base and critical damage.
+    let blow = WeaponStats { anim_type: Some("Hand to Hand".into()), crit_damage: 15, ..gun(15) };
+    let coyote = Attacker { creature: true, unarmed_skill: 100.0, unarmed_damage_bonus: 50.0, ..Attacker::default() };
+    let d = hit(&blow, 1, &coyote, &Target::default(), &[], HitPart::default(), 0.99);
+    assert!(!d.critical && close(d.base, 15.0) && close(d.dealt, 15.0), "{d:?}");
+    // The same with UnarmedDamage at its base: the same 15.
+    let plain = Attacker { creature: true, ..Attacker::default() };
+    assert!(close(hit(&blow, 1, &plain, &Target::default(), &[], HitPart::default(), 0.99).dealt, 15.0));
+    // A critical (CritChance 100): 15 + 15, before armour.
+    let sure = Attacker { crit_chance_bonus: 100.0, ..coyote.clone() };
+    let d = hit(&blow, 1, &sure, &Target::default(), &[], HitPart::default(), 0.5);
+    assert!(d.critical && close(d.crit_bonus, 15.0) && close(d.raw, 30.0) && close(d.dealt, 30.0), "{d:?}");
+    // A person's unarmed blow with the same figures keeps UnarmedDamage:
+    // 15 + (0.5 + 0.05 × 100) + 50.
+    let person = Attacker { creature: false, ..coyote };
+    assert!(close(hit(&blow, 1, &person, &Target::default(), &[], HitPart::default(), 0.99).dealt, 15.0 + 5.5 + 50.0));
 }
 
 #[test]
@@ -401,6 +477,10 @@ fn spread_formula_cone_bloom_recoil() {
     assert!(close(spread::deviation_deg(1.0, 0.0), 5.955));
     // The deviation is a diameter: the cone's half-angle is half of it.
     assert!(close(spread::cone_deg(1.0, 0.0, &fnv_combat::data::WeaponStats::default(), &[]), 5.955 / 2.0));
+    // The aim's cone leaves the weapon's own spread out (a shotgun's pellets, #6663).
+    let wide = fnv_combat::data::WeaponStats { min_spread: 2.0, ..Default::default() };
+    assert!(spread::cone_deg(1.0, 0.5, &wide, &[]) > spread::aim_cone_deg(1.0, 0.5, &[]));
+    assert!(close(spread::aim_cone_deg(1.0, 0.5, &[]), spread::cone_deg(1.0, 0.5, &fnv_combat::data::WeaponStats::default(), &[])));
     assert_eq!(spread::spread_dir([1.0, 0.0, 0.0], 0.0, 0.5, 0.5), [1.0, 0.0, 0.0]);
     for k in 0..20 {
         let d = spread::spread_dir([1.0, 0.0, 0.0], 10.0, k as f32 / 20.0, 0.37);

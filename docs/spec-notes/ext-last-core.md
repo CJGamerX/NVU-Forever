@@ -387,7 +387,9 @@ authored `ActorDef` fields: `can_knock_down` (`No Knockdowns`, `Immobile`),
 `no_vats_melee` (`No VATS Melee`), `no_blood` (`No Blood Spray`/`Decal`),
 `allows_pc_dialogue` (`Allow PC Dialogue`), `cant_open_doors` (`Can't Open Doors`),
 `keeps_out_of_water` (`Walks`/`Flies`/`Swims`), `no_combat_in_water`
-(`No Combat in Water`), `base_is_ghost` (`Is Ghost`), `is_fixture` (`Immobile`),
+(`No Combat in Water`), `flies` (`Flies`, the Model/Animation source as
+`keeps_out_of_water`), `base_is_ghost` (`Is Ghost`), `is_immobile` (`Immobile`, the
+Base Data source; read by `is_fixture` and the engine's residents, #7069),
 `actor_level` (`PC Level Mult`), `max_health` (`Auto-calc stats`),
 `no_low_level_processing` (`No Low Level Processing`), `is_immune` (`Invulnerable`),
 `essential_flagged` (`Essential`, below saved `SetEssential` overrides), `respawns`
@@ -402,11 +404,30 @@ explicit `SetFemale`/character-creator look overrides), and `runtime_minor_flags
 base via `template_source(..., |_| false)` without following template links, while
 each consumer retains its existing template-flag inheritance policy (`No Knockdowns`
 and `No VATS Melee` stay on the actor's own record; Base Data, Model/Animation, Stats,
-AI Data, and Traits flags follow their respective template flags). [hypothesis] That
-every consumer path reacts immediately in the original game without reloading the
-reference or cell, and the exact precedence when `SetEssential` or `SetFemale` has
-already run on the same actor, remain uncaptured; overrides retain the module's
-session-only lifetime (not saved in `GameSnapshot`).
+AI Data, and Traits flags follow their respective template flags). A live
+`SetActorBaseFlagsHigh` takes effect on an actor already loaded, with no reload
+[observed: issue #7419, 2026-12-11, Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN
+57.30: `SetActorBaseFlagsHigh 128` (Immobile) on a spawned `NVCrGecko` left it standing
+through a Fatigue knockdown at once, while an unmodified control was knocked down].
+[design] The engine follows it for the residents' rooting: every flags write (and a
+leveled pick rolled again by `ResurrectActor 0`, or a load) bumps
+`Game::actor_flags_generation`; the residents compare it each frame and, only when it
+moved, read Immobile and Flies again, rooting, letting go of or fixing the heading of
+each actor whose rooting changed (`engine/nvforever/src/residents.rs`,
+`Core::refresh_rooted`). [hypothesis] That every other consumer path reacts the same
+way, and the exact precedence when `SetEssential` or `SetFemale` has already run on the
+same actor, remain uncaptured; overrides retain the module's session-only lifetime (not
+saved in `GameSnapshot`).
+
+[hypothesis] `SetEssential` writes the named base's own ACBS Essential bit
+([observed: save-files.md, NPC_ change flag bit 1]), so `essential_flagged` reads its
+write on the same Base Data source as the bit (`base_data_source`), not on the placed
+base (#7072): `SetEssential` on a template reaches every child whose `Use Base Data`
+chain ends there, over any number of links, and `SetEssential` on a child (or a middle
+link) whose own Base Data comes from a template is hidden by the template, as its own
+ACBS bit is. An actor without a Base Data template reads its own base, as before.
+[design] A reference placed with a leveled list (`LVLN`/`LVLC`) or a temporary clone
+still reads the write on its placed base.
 
 ## 11. Live `ARMO` flag, slot, trait, and repair-list overrides (`armor_overrides.rs`)
 
@@ -471,3 +492,16 @@ module's session-only lifetime.
   (`tools/capture/nvse/catalogs/wave6d2_jip_lutana_observed.json`):
   `PROBE|w6d2p3_20_numeric_and_string_ini_readonly|wh=1280/720,eqLo=1|fov=75.0,grid=5|miss=-1,noCol=-1,strNum=-1|lang=[ENGLISH]`;
   zero DLL, PDB, or third-party source consulted].
+
+## UI getters work out the tree before answering (2026-12-01)
+
+`GetUIFloat`, `GetUIFloatAlt`, `GetUIFloatInherited` and `GetUIString` bring the tile tree's
+traits up to date (the trait pass of `Ui::update`, `Ui::update_values`, which leaves the
+count of frames that reshaped the tree alone) before they answer [design]. A script that
+injects a tile whose traits copy another tile's (the screen's size, say) and reads them on
+the next line then gets the copied value; before this the tree worked traits out once a
+frame, so the read gave 0 (a headless NVForever run of a minigame mod, whose menu opener read
+the screen size of a tile it had just injected and returned silently, showed it; the unit test
+`an_injected_tile_reads_what_it_copies_at_once` reproduces the shape) [design]. That the original
+answers from an up-to-date tree [hypothesis: a minigame mod written for it reads its injected
+tile at once and works there; nothing in this repo observes the original answering a read in the frame a trait was set except menu-xml.md §10.1's word-width case, which is a measured text trait and does not decide this]. Only GetUIFloat, GetUIFloatAlt, GetUIFloatInherited and GetUIString work the tree out first; GetMCMFloat and the tile readers of ui_more still answer from the last frame.

@@ -35,7 +35,14 @@ not visible in the data and stays **[hypothesis]** until the in-game captures of
   DNAM `projectile` [documented: xEdit]); for 290 placed explosives exactly one weapon
   fires the base projectile — Frag Mine 219, Powder Charge 33, Satchel Charge 25, Plasma
   Mine 10, Bottlecap Mine 3, all with the Land Mine or Mine Drop animation type — and 7
-  use projectiles that several weapons fire [observed]. They are armed mines and charges;
+  use projectiles that several weapons fire [observed]: the Hoover Dam C-4 charges
+  (`VHDLegionOliverRangerC4Projectile`). The weapon a placed one becomes is its PROJ DATA's
+  Default Weapon Source when that is a weapon [documented: GECK wiki Projectile,
+  combat-rules.md §11; the C-4 charges name `WeapNVC4PlasticExplosive` 0x001221C1,
+  `MineFragProjectile` the frag mine 0x0000433C, observed], else the weapon that fires it,
+  of several the one from the projectile's own plugin, else the lowest FormID [our
+  choice, #5625: under Tale of Two Wastelands three "Frag Mine" weapons fire
+  `MineFragProjectile`]. They are armed mines and charges;
   the player's activation disarms one into that weapon, left lying where it was [owner
   2026-10-19; how they trigger, burn and go off: combat-rules.md §11a]. In game [observed 2026-10-08, `bl_placed_mines`, Nipton house 8,
   god mode on]: the four frag mines stayed enabled and did not move for 600 game loops
@@ -147,7 +154,27 @@ not visible in the data and stays **[hypothesis]** until the in-game captures of
   returns 0 and reads back; hypothesis: session-only lifetime, like `base_edits`]
   and are read by `World::reset_containers` (timed cell respawn and `ResetInterior`)
   as well as `World::restocks` (merchant container restocking) [hypothesis: live
-  container-respawn consumers read the updated `CONT` Respawns flag].
+  container-respawn consumers read the updated `CONT` Respawns flag]. `GetRespawn`
+  (`5388` / `0x150C`, built-in xNVSE / NVSE command, `nvse_gaps.rs`, not JIP LN) is
+  absent from JIP LN (`57.30`) and JohnnyGuitar (`5.28`) `RegisterCommand` lines in
+  `nvse.log`, compiles with zero or one optional `baseForm` argument, returns `1`
+  only on a placed actor reference (`ref.GetRespawn`) whose actor base has the Respawn
+  flag, and returns `0` for containers (both `CONT` Respawns `0`/`1` and after
+  `SetContainerRespawns 1`), base-form calls (`GetRespawn baseForm` even on a
+  respawning `CREA`), and non-actor forms (`MISC`/`WEAP`) [observed: FalloutNV.exe
+  `1.4.0.525` (`040020D0`) + `xNVSE 6.4.9` + `JIP LN 57.30` + `JohnnyGuitar 5.28`,
+  `2026-12-08`, `GSDocMitchellHouse`, pure vanilla `FalloutNV.esm` only, isolated
+  clean-room staging copy, committed probe `w4_p6850_get_respawn` in
+  `tools/capture/nvse/catalogs/wave4_get_respawn.json`: `GetRespawn_dec=5388
+  GetRespawn_hex=0x150C GetPaired_dec=5387 GetPaired_hex=0x150B GetPermanent_dec=5390
+  GetPermanent_hex=0x150E`, `cont0_base=0 cont0_ref=0`, `cont1_base=0 cont1_ref=0`,
+  `cont0_after_set1_base=0 cont0_after_set1_ref=0`, `npc_base=0 npc_ref=0`,
+  `crea_base=0 crea_ref=1`, `misc_caps_base=0 weap_9mm_base=0`; no DLL, PDB, or
+  third-party source consulted]. Unprobed cases — leveled/templated actor refs
+  (`LVLN`/`LVLC`), live `SetActorBaseFlagsLow` overrides, placed non-actor refs,
+  `ref.GetRespawn arg` with both a reference and an argument, and no calling target —
+  route through `Game::respawns(subject)` when `subject` is present, returning `0`
+  without a target [hypothesis / design].
 - **Respawn**: when a cell is loaded again after staying unloaded for at least the
   respawn delay, its containers whose base has the Respawns flag return to their
   authored state (new leveled roll, anything left inside lost; lock restored
@@ -267,6 +294,16 @@ not visible in the data and stays **[hypothesis]** until the in-game captures of
   simulation still applies the Ringo rule to every merchant container
   (`world::is_merchant_restock_day`) [hypothesis, refuted for Chet], to be revisited
   with a capture that reads Chet's box daily.
+  **The two weekdays are game settings** (#7070): `iMerchantRespawnDay1` and
+  `iMerchantRespawnDay2`, "Day of the week merchants will restock", defaults 0 (Sunday)
+  and 3 (Wednesday); setting both below 0 or above 6 stops restocking [documented: GECK
+  wiki Merchant Restocking]. No master defines either [observed: 2026-12-09], so the
+  engine's built-in defaults give Ringo's days 0 and 3 above. The simulation reads both
+  (`World::merchant_restock_days`, built-in defaults in `settings::builtin_default`), so a
+  plugin or `SetNumericGameSetting` that changes them moves the restock days; a value
+  outside 0..=6 is never a restock day. GetDayOfWeek's numbering (GameDaysPassed modulo 7,
+  0 Sunday) is the weekday they are matched against [hypothesis: the setting's days and
+  GetDayOfWeek's are the same count].
   A merchant box whose base lacks the Respawns flag (Primm, Prospector's Den,
   0x0017409C, base `VLootSackVendorWastelandT2RSPros`; `bl_primm_restock`, both
   substitutes) was emptied and **never refilled in 7 days** of daily reads [observed]; so
@@ -728,6 +765,11 @@ average either way, but 60–140 in the original. A container's CNTO count is ta
   are one item; picked up from the ground, it is no longer listed (#1032) [hypothesis:
   the original's corpses list the weapon lying beside them, from the owner's report;
   not captured]. Such a drop gets its collision at once and falls (#1033).
+  In co-op the host's world makes the drop and shares the reference with every player; a
+  guest's game makes none and takes the unit out of its own copy of the body without
+  placing a reference (`World::take_death_weapon`), so the host's reference is the only
+  copy and the body's hand lets go [design]. A guest's corpse menu does not list that
+  reference beside the body yet: the shared item does not say which body dropped it.
 - **Crosshair activation in the game** (`engine/nvf-play/src/activate.rs`; values and
   rules to be captured, none observed yet):
   - **Reach**: 150 game units from the eye [hypothesis: placeholder, about two metres at
@@ -851,6 +893,10 @@ average either way, but 60–140 in the original. A container's CNTO count is ta
       game time) when the exit is slower, then with it still on the bed. One still
       getting on or already getting off is talked to at once, as any actor, by the
       ordinary dialogue [design].
+    - [design, #5232] A successful conversation start, greeting or companion wheel
+      for the woken actor fulfils the queued talk. This includes dialogue started by
+      scripts and dialogue packages. The queue is consumed before any opening line
+      scripts run, so closing the conversation cannot open it again.
     - Squire Maxson (a child, TTW's CitadelBRing) was seen lying across the middle of a
       wide bed rather than on one side (#3231's second report) [observed: the report's
       screenshot]. Unresolved: whether the bed's entry marker and the clips' offsets put
@@ -892,6 +938,11 @@ average either way, but 60–140 in the original. A container's CNTO count is ta
   28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 (GameMonth 9 = October); day 31 of month 11
   rolls to day 1, month 0 of the next year; **February 2280 has 28 days** — no leap days,
   although 2280 is a Gregorian leap year.
+- **Starting a play session** [design]: New Game keeps the calendar from the
+  load order and opening scripts. After the opening quest's initial scripts,
+  an explicit `--hour` or `--day` replaces its own value. The script startup
+  applies those values with or without NPC packages. A direct start uses the
+  launch clock, and a restored save keeps its calendar.
   While the player is in menus the clock keeps running at TimeScale (a first capture read
   GameHour 14.136 for 14), so fractional time is not compared
   (docs/spec-notes/xnvse-capture.md §5).

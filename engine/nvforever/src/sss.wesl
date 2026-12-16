@@ -54,12 +54,65 @@ const NVF_MARK_STRAND: f32 = 0.4;
 
 @if(NVF_SKIN_SPLIT) fn nvf_skin_post_scatter(frag_coord: vec4<f32>, diffuse_color: vec3<f32>, strand: f32, spec_hdr: vec3<f32>) -> vec3<f32> {
     let post = pow(clamp(diffuse_color, vec3(NVF_SKIN_ALBEDO_MIN), vec3(1.0)), vec3(1.0 - NVF_SKIN_PRE_SCATTER));
-    if prepass_depth(frag_coord, 0u) == frag_coord.z {
-        let px = vec2<i32>(floor(frag_coord.xy));
-        textureStore(nvf_skin_albedo, px, vec4(sqrt(post), NVF_MARK_SKIN + NVF_MARK_STRAND * saturate(strand)));
-        textureStore(nvf_skin_spec_buf, px, vec4(max(spec_hdr, vec3(0.0)), 1.0));
+    nvf_skin_split_post = post;
+    nvf_skin_split_spec = max(spec_hdr, vec3(0.0));
+    nvf_skin_split_seen = prepass_depth(frag_coord, 0u) == frag_coord.z;
+    if nvf_skin_split_seen {
+        textureStore(nvf_skin_albedo, vec2<i32>(floor(frag_coord.xy)), vec4(sqrt(post), NVF_MARK_SKIN + NVF_MARK_STRAND * saturate(strand)));
     }
     return post;
+}
+
+// NVF_SKIN_SPLIT and the fog (#6854). The pass draws (blur(diffuse) x post + spec) x shade
+// (sss_screen.wesl `blur_v`, `shade` the hairline's), so a fog applied to the diffuse share
+// alone came back multiplied by the skin's colour and the specular light went unfogged.
+// Instead the material's post-lighting step f (the fog; nif_material.wesl, on a fragment
+// with the skin's mark) runs on the skin's whole colour W = diffuse share x
+// `nvf_skin_split_post` (P) + `nvf_skin_split_spec` (S) and on S alone, as on any other
+// surface's colour, and hands both here: the diffuse share leaves as
+// max(f(W) - f(S), 0) / P and f(S) goes to binding 52. The clamp is a guard: W >= S, and a
+// fog that keeps the order of colours never gives f(W) < f(S). What the pass draws
+// [design, #6854; the arithmetic in sss/screen.rs tests]:
+// - where the blur leaves the light as drawn, f(W), up to the 8-bit post-scatter colour
+//   (binding 51 keeps sqrt(P) in 8 bits and the pass squares it back); the fog's own colour
+//   rides with f(S), added once, never times the skin's colour;
+// - under the blur each tap i carries d_i = (f(P_i D_i + S_i) - f(S_i)) / P_i (D_i its
+//   diffuse share), fogged before the blur, and the pass draws P_0 x blur(d) + f(S_0) with
+//   the centre's P_0 and S_0, where the exact pixel is the fog of what the pass draws
+//   unfogged, f(P_0 x blur(D) + S_0). For a fog affine in the colour, f(c) = T c + L with
+//   T the same over the few millimetres the blur reaches, d_i = T D_i whatever P_i and
+//   S_i, so the two are equal for any blur and any skin: the game's fog blended in linear
+//   light (indoors: sky.rs hands fog.rs `falloff` display = false for an interior, true
+//   outdoors [documented: sky.rs]) and the Physical aerial perspective LUT
+//   (physical_aerial.wesl `nvf_apply_physical_aerial`: colour x T + L), which under
+//   Physical lighting (the split's) takes the game fog's place outdoors whenever it is
+//   made (physical_aerial.rs `update_physical_aerial`) [hypothesis: read from the code,
+//   not run]. The fog blended in display values (outdoors without the LUT, fog.rs
+//   `GAME_FOG`) is concave in the colour. Where P and S are the same over the kernel the
+//   pass draws blur(f(W)), which lies below f(blur(W)): there skin under the blur comes
+//   out darker, never brighter, by that gap. Fog share 0.3, fog display value 0.75, two
+//   taps at half weight of W 0.01 and 1, S 0: 0.460 against 0.513, about 10 % darker in
+//   linear light; taps of W 0.25 and 0.5 (a 2:1 step), the same fog, under 1 %. Where P
+//   or S changes between taps the error takes either sign: d_i / D_i is f's slope from
+//   S_i to S_i + P_i D_i, which falls as P_i D_i grows, so a darker tap carries more
+//   diffuse share per unit of D than the centre's colour would, and a bright centre
+//   tapping darker skin (a mole, the lips) comes out brighter. The same fog, D 1 and S 0
+//   at both taps, P_0 0.6 tapping P_i 0.2 at half weight: 0.674 against 0.579, about
+//   16 % brighter; the other way round (P_0 0.2 tapping 0.6), 0.250 against 0.281, about
+//   11 % darker. The desert haze and the display-value aerial perspective blend in display
+//   values too and behave alike [hypothesis: the aerial's sun lobe not worked through].
+// - the hairline's shade still multiplies the finished, fogged pixel.
+@if(NVF_SKIN_SPLIT) var<private> nvf_skin_split_post: vec3<f32>;
+@if(NVF_SKIN_SPLIT) var<private> nvf_skin_split_spec: vec3<f32>;
+// Whether this fragment is the one the prepass kept (nvf_skin_post_scatter's depth check),
+// so only it writes the skin's buffers.
+@if(NVF_SKIN_SPLIT) var<private> nvf_skin_split_seen: bool;
+
+@if(NVF_SKIN_SPLIT) fn nvf_skin_split_fogged(frag_coord: vec4<f32>, whole: vec3<f32>, spec: vec3<f32>) -> vec3<f32> {
+    if nvf_skin_split_seen {
+        textureStore(nvf_skin_spec_buf, vec2<i32>(floor(frag_coord.xy)), vec4(max(spec, vec3(0.0)), 1.0));
+    }
+    return max(whole - spec, vec3(0.0)) / nvf_skin_split_post;
 }
 
 // NVF_HAIR: mark a hair fragment that will be seen (the depth check of
@@ -188,6 +241,22 @@ const NVF_SKIN_BODY_NORMAL_SMOOTH: vec3<f32> = vec3(0.32, 0.18, 0.06);
     let r = max(blurred.r, blurred.b);
     let gr = min(max(blurred.g, blurred.b), r);
     return vec3(r, gr, blurred.b);
+}
+
+// Physical lighting (#6466): the plain shadow, warmed at its edge by what the penumbra term
+// above adds over its own blue, faded out below the sharpened ramp's start (shadow 0.25).
+// The term itself sharpens the shadow by 2, so where the filter's ramp is in its dark
+// quarter green and blue are 0 and only red's bleed is left; under the physical BRDF
+// that light is all the sun gives the skin, and a filtered shadow's whole dark half
+// (most of a wide Gaussian-filtered shadow on a face) drew a dark maroon where the plain
+// shadow is a dim neutral. Here blue is the plain shadow, green and red at least it, red
+// over green only near the edge, 0 at 0 and 1 at 1. SHADE_LIGHT shapes get the plain
+// shadow (their term is). The display-value path keeps nvf_skin_shadow as it was
+// [engineering choice: the fade's 0.25 is where the sharpened ramp starts].
+fn nvf_skin_shadow_physical(shadow: f32, curvature_mm: f32) -> vec3<f32> {
+    let s = saturate(shadow);
+    let pen = nvf_skin_shadow(s, curvature_mm);
+    return vec3(s) + (pen - vec3(pen.b)) * smoothstep(0.0, 0.25, s);
 }
 
 // The N·L given to the physical diffuse BRDF (display_shader.rs nvf_diffuse_brdf, Fujii's
@@ -443,7 +512,9 @@ fn nvf_skin_eval(
             saturate(dot(L, h_skin)),
         ) * PI, diffuse_color, dot(N, L), skin_weight);
         let t_oil = 1.0 - sebum.w;
-        let diffuse = (skin_brdf_pi * (preint * shadow_rgb) + diffuse_color * back_scatter) * t_oil * light_rad;
+        // The plain shadow warmed at its edge, not the sharpened penumbra (#6466).
+        let shadow_phys = nvf_skin_shadow_physical(s, curvature_mm);
+        let diffuse = (skin_brdf_pi * (preint * shadow_phys) + diffuse_color * back_scatter) * t_oil * light_rad;
         nvf_skin_last_diffuse = diffuse;
         return diffuse + spec_oil * light_rad;
     }

@@ -1,9 +1,13 @@
 # Spec note: fast travel from the Pip-Boy's world map
 
-**NVForever's words** [design, #2984]: the question is "Travel to <place>?" unless a
-plugin sets `sTravelQuestion`, and the refusals are NVForever's own sentences where no
-plugin sets their settings (`pipboy::data::travel`); `sNoFastTravelScriptBlock` is
-FalloutNV.esm's. The original's question quoted below only says where it stands.
+**The words** (#2984, #7613): the question is the original's, "Do you want to travel to
+<place>?" over Yes and No [observed: screen-strings-observed.md, o40n_travel_out.041],
+unless a plugin sets `sTravelQuestion`. The refusal from a place that forbids travel is
+the original's, "You cannot fast travel from this location." [observed:
+screen-strings-observed.md, o40k_travel.050]; the original shows it as a HUD notice, where
+NVForever shows a box with OK. The other refusals are NVForever's own sentences [design]
+where no plugin sets their settings (`pipboy::data::travel`); `sNoFastTravelScriptBlock`
+is FalloutNV.esm's.
 
 Tags as in `nif.md`: `[documented]` cites a page or file, `[observed]` says what was
 looked at, `[hypothesis]` is a reading that nothing has confirmed yet. `[design]` marks
@@ -161,7 +165,8 @@ linked to it]: a map marker's linked reference (`XLKR`) is where the player arri
 182 of the 189 named map markers in FalloutNV.esm have one [observed]; Goodsprings'
 marker 0x000CDF51 links 0x001658B7, an `XMarkerHeading` named
 `GoodspringsArrivalMarker` [observed]. Without one the player arrives at the marker
-itself [hypothesis]. The player is put on the ground by the arrival rule every travel
+itself [hypothesis]. A link a script set with JIP's SetLinkedReference counts first, as
+GetLinkedRef reads it [design: #7058]. The player is put on the ground by the arrival rule every travel
 uses (`crate::phys`, simulation.md §7), facing the destination's heading.
 
 **The loading.** The trip goes as every door's does: the Pip-Boy is put away and a
@@ -194,7 +199,7 @@ Pip-Boy test aid steps (`NVF_PLAY_TEST_PIPBOY`): `travel=<marker FormID>` does w
 click on that marker of the World Map does; `key=use` takes the chosen answer, `key=down`
 moves to No. The log says "fast travel: …" for the question, the refusal (with its
 reason) and the trip ("fast travel: to … at …, N.NN hours on the clock"). Smoke
-scenarios `fast-travel-*` in `tools/smoke/scenarios.toml`.
+scenarios `fast-travel-*` in `tools/smoke/scenarios/`.
 
 ## 6. Open
 

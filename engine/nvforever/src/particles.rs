@@ -347,6 +347,23 @@ struct Live {
     /// Simulated under a camera-overlay holder (`space_root`): billboards face the local
     /// camera basis (`[Vec3::X, Vec3::Z, -Vec3::Y]`) instead of the world camera's [design].
     camera_local: bool,
+    /// A placed model's own system: where its emitter is (game space, as the particles),
+    /// the point its blended draw is sorted by ([`sort_bounds`]). `None` for shared
+    /// systems, sorted by their particles' box.
+    sort_at: Option<Vec3>,
+}
+
+/// The bounds a system's mesh gives the renderer's sort. Bevy orders blended meshes by the
+/// view depth of their box's centre [documented: vendored bevy_pbr material.rs,
+/// `aabb_center`, from `Mesh::final_aabb` when set]. A placed model's dust box changes
+/// every frame as particles are born and die at its edges, so two overlapping systems at
+/// about the same depth swapped places for single frames as the player moved, and their
+/// dust drew differently for that frame (Lonesome Road's sandstorms, #5416). A placed
+/// system sorts by its emitter's place instead, which only moves with the reference.
+/// The box is the sort's only use here: the systems carry `NoFrustumCulling` and their
+/// vertices are not compressed.
+fn sort_bounds(sort_at: Option<Vec3>) -> Option<bevy::shape::Aabb3d> {
+    sort_at.map(|c| bevy::shape::Aabb3d { min: (c - 1.0).into(), max: (c + 1.0).into() })
 }
 
 /// CPU-side particle geometry exchanged with a live mesh after each draw.
@@ -640,6 +657,7 @@ pub(crate) fn seed_test_system(
             served: 0,
             owed: 0.0,
             camera_local: false,
+            sort_at: None,
         }]),
     );
 }
@@ -720,7 +738,7 @@ impl Plugin for ParticlesPlugin {
     fn build(&self, app: &mut App) {
         configure_draw_set(app);
         app.init_resource::<Particles>()
-            .add_systems(Update, (script_drawn, script_drawn_rig, dropped_addons, staged_addons, emit.after(crate::effect_shaders::sync_player_effects), simulate, take_basis).chain().after(crate::shot_fx::ShotFxSet))
+            .add_systems(Update, (script_drawn, script_drawn_rig, dropped_addons, staged_addons, emit.after(crate::effect_shaders::sync_player_effects).run_if(nvf_play::photo_mode::view_live), simulate.run_if(nvf_play::photo_mode::view_live), take_basis).chain().after(crate::shot_fx::ShotFxSet))
             .add_systems(PostUpdate, draw.in_set(ParticleDrawSet))
             .add_systems(Last, report);
     }
@@ -794,6 +812,19 @@ pub fn game_affine(e: Entity, transforms: &Query<&Transform>, parents: &Query<&C
     m
 }
 
+/// Whether `e` hangs under `root`.
+pub(crate) fn under(e: Entity, parents: &Query<&ChildOf>, root: Entity) -> bool {
+    let mut at = parents.get(e).ok().map(ChildOf::parent);
+    for _ in 0..256 {
+        match at {
+            Some(p) if p == root => return true,
+            Some(p) => at = parents.get(p).ok().map(ChildOf::parent),
+            None => return false,
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn systems_of<'a>(
     p: &'a mut Particles,
@@ -841,7 +872,7 @@ fn systems_of<'a>(
                 .map(|def| {
                     let mesh = models.meshes.add(particle_mesh());
                     let entity = commands
-                        .spawn((Mesh3d(mesh.clone()), MeshMaterial3d(def.material.clone()), Transform::IDENTITY, Visibility::Hidden, NotShadowCaster, NoFrustumCulling, ChildOf(root)))
+                        .spawn((Mesh3d(mesh.clone()), MeshMaterial3d(def.material.clone()), Transform::IDENTITY, Visibility::Hidden, NotShadowCaster, NoFrustumCulling, crate::fsr::FsrReactive, ChildOf(root)))
                         .id();
                     if let Some(layer) = layer {
                         commands.entity(entity).insert(layer.clone());
@@ -857,7 +888,7 @@ fn systems_of<'a>(
                     if let Some(idle) = idle {
                         def.bind_idle(&idle.clip);
                     }
-                    Live { def, particles: Vec::new(), geometry: ParticleGeometry::default(), mesh, entity, served: 0, owed: 0.0, camera_local }
+                    Live { def, particles: Vec::new(), geometry: ParticleGeometry::default(), mesh, entity, served: 0, owed: 0.0, camera_local, sort_at: None }
                 })
                 .collect()
         });
@@ -908,6 +939,17 @@ type ModelEmitterItem = (
 /// render layer, and optional local space root (e.g. a camera overlay holder).
 type EmitSource = (Entity, Key, f32, Option<u32>, Option<Drive>, Option<HashMap<String, Option<f32>>>, (f32, bool), Option<RenderLayers>, Option<Entity>);
 
+/// [`emit`]'s per-frame lists, kept across frames so their memory is reused.
+/// Each is cleared before it is filled; none carries anything between frames.
+#[derive(Default)]
+struct EmitScratch {
+    sources: Vec<EmitSource>,
+    present: HashSet<Entity>,
+    hidden_now: HashSet<Entity>,
+    places: Vec<Affine3A>,
+    order: Vec<usize>,
+}
+
 /// Births: each add-on node in the world emits into the systems of its ADDN, each
 /// model emitter into its file's own.
 #[allow(clippy::too_many_arguments)]
@@ -926,6 +968,8 @@ fn emit(
     transforms: Query<&Transform>,
     parents: Query<&ChildOf>,
     body: Option<Res<crate::player_body::PlayerBody>>,
+    staged_root: Query<Entity, (With<crate::world::StagedRoot>, With<Children>)>,
+    mut scratch: Local<EmitScratch>,
 ) {
     let world_root = root.single().ok();
     // The camera in game space: emitters nearest it are served first.
@@ -937,15 +981,20 @@ fn emit(
     for live in p.systems.values_mut().flatten().flatten() {
         live.served = 0;
     }
-    let mut sources: Vec<EmitSource> = Vec::new();
+    let EmitScratch { sources, present, hidden_now, places, order } = &mut *scratch;
+    sources.clear();
     // Placed model instances whose emitter still exists (hidden or not), and those of
     // them hidden this frame.
-    let mut present: HashSet<Entity> = HashSet::new();
-    let mut hidden_now: HashSet<Entity> = HashSet::new();
+    present.clear();
+    hidden_now.clear();
     // A hidden emitter (a disabled placed fire, `world::spawn_emitters`) keeps its time
     // but makes nothing. Not in its first frame, before its visibility was worked out:
     // a muzzle flash lives one frame [design].
     let hidden = |age: f32, v: Option<&InheritedVisibility>| age > 0.0 && v.is_some_and(|v| !v.get());
+    // [design, #5771] The staged place's emitters (under the other world root, the far side
+    // of a seamless door) give birth to nothing until their place is the current one.
+    let staged_root = staged_root.single().ok();
+    let staged = |e: Entity| staged_root.is_some_and(|s| under(e, &parents, s));
     // [design: effect_shaders::player_addon] A player's hidden part suppresses births
     // immediately, including an emitter's first frame before visibility propagates.
     let part_seen = |part: Option<&crate::effect_shaders::PlayerEffectEmitter>| part.is_none_or(|part| body.as_deref().is_some_and(|b| b.sees_effect(part.0)));
@@ -954,7 +1003,7 @@ fn emit(
             if let Some(r) = em.placed {
                 p.placed_seen.insert(r);
             }
-            if part_seen(part) && !hidden(em.age, v) {
+            if part_seen(part) && !hidden(em.age, v) && !staged(e) {
                 sources.push((e, Key { source: Source::Addon(em.index), instance: None }, em.age, em.placed, None, None, (1.0, false), None, None));
             }
             em.age += dt;
@@ -1000,7 +1049,7 @@ fn emit(
         }
         // A held model whose clips switch nothing on costs nothing.
         let idle = em.driven.as_ref().is_some_and(HashMap::is_empty);
-        if part_seen(part) && !hidden(em.age, v) && !idle {
+        if part_seen(part) && !hidden(em.age, v) && !idle && !(em.space_root.is_none() && staged(e)) {
             sources.push((e, Key { source: Source::Model(em.path.clone()), instance }, em.age, em.placed, drive, em.driven.clone(), (em.size.max(0.0), em.scale_radius_with_holder), em.layer.clone(), em.space_root));
         }
         em.age += dt;
@@ -1008,15 +1057,17 @@ fn emit(
     // A master system serves at most `max_emitters` emitters a frame: the ones nearest the
     // camera [hypothesis, particles.md §7.2], so the fires in view burn when more barrels
     // than that are loaded.
-    let places: Vec<Affine3A> = sources.iter().map(|(e, .., space_root)| {
+    places.clear();
+    places.extend(sources.iter().map(|(e, .., space_root)| {
         let sr = space_root.or_else(|| world_root.map(|(r, _)| r)).expect("source root");
         game_affine(*e, &transforms, &parents, sr)
-    }).collect();
-    let mut order: Vec<usize> = (0..sources.len()).collect();
+    }));
+    order.clear();
+    order.extend(0..sources.len());
     if let Some(eye) = eye {
         order.sort_by(|&a, &b| places[a].translation.distance_squared(eye).total_cmp(&places[b].translation.distance_squared(eye)));
     }
-    for i in order {
+    for &i in order.iter() {
         let (_, key, age, placed, drive, driven, (size, scale_radius_with_holder), layer, space_root) = &sources[i];
         let (age, placed) = (*age, *placed);
         let sr = space_root.or_else(|| world_root.map(|(r, _)| r)).expect("source root");
@@ -1024,6 +1075,11 @@ fn emit(
         let mut rng = SplitMix(p.rng.0);
         let Some(systems) = systems_of(p, key, sfx.as_deref(), &mut models, &mut commands, sr, key.instance.and_then(|e| idle_rigs.get(e).ok()), layer.as_ref(), space_root.is_some()) else { continue };
         let node = places[i];
+        if key.instance.is_some() {
+            for live in systems.iter_mut() {
+                live.sort_at = Some(node.translation.into());
+            }
+        }
         let size = *size * if *scale_radius_with_holder { frame_scale(&node) } else { 1.0 };
         let mut counts = vec![0u64; systems.len()];
         let mut born = 0;
@@ -1325,6 +1381,7 @@ fn draw(
         let Some(mut mesh) = meshes.get_mut(&live.mesh) else { continue };
         live.geometry.rebuild(&live.def, &live.particles, right, up, back);
         let matched = live.geometry.swap_into_mesh(&mut mesh);
+        mesh.final_aabb = sort_bounds(live.sort_at);
         debug_assert!(matched, "particles: {}: mesh layout differs from particle_mesh's; geometry inserted", live.def.name);
     }
 }
@@ -1996,7 +2053,7 @@ mod tests {
             let mesh = world.resource_mut::<Assets<Mesh>>().add(particle_mesh());
             let system = world.spawn((Visibility::Hidden, Transform::IDENTITY, GlobalTransform::from(root_t))).id();
             let mut p = Particles::default();
-            let live = Live { def: test_def(strip), particles, geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, served: 0, owed: 0.0, camera_local: false };
+            let live = Live { def: test_def(strip), particles, geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, served: 0, owed: 0.0, camera_local: false, sort_at: None };
             p.systems.insert(Key { source: Source::Model("test.nif".into()), instance: None }, Some(vec![live]));
             world.insert_resource(p);
             Scene { world, system, mesh, main, emits: false }
@@ -2114,6 +2171,31 @@ mod tests {
             assert_eq!(s.mesh_positions(), s.expected(Quat::IDENTITY), "back in view: this frame's geometry");
             assert_ne!(s.mesh_positions(), before);
         }
+    }
+
+    /// Issue #5416: a placed model's own system sorts by its emitter, so the renderer's
+    /// sort key holds still while its particles are born and die (the box of the particles
+    /// moves every frame); a shared system keeps its particles' box.
+    #[test]
+    fn a_placed_system_sorts_by_its_emitter_and_a_shared_one_by_its_particles() {
+        use bevy::camera::primitives::MeshAabb;
+        let mut s = Scene::emitting(None, Quat::IDENTITY);
+        let (mut centres, mut particle_centres) = (Vec::new(), Vec::new());
+        for _ in 0..12 {
+            s.frame(0.05);
+            let mesh = s.world.resource::<Assets<Mesh>>().get(&s.mesh).unwrap();
+            centres.push(Vec3::from(mesh.get_aabb().unwrap().center));
+            let live = s.live();
+            particle_centres.push(particle_bounds(&live.def, &live.particles).map(|b| Vec3::from(b.center)));
+        }
+        assert!(centres.iter().all(|c| c.distance(AHEAD) < 1e-3), "sorted at the emitter every frame: {centres:?}");
+        let moving: Vec<Vec3> = particle_centres.into_iter().flatten().collect();
+        assert!(moving.windows(2).any(|w| w[0].distance(w[1]) > 0.5), "the particles' own box moves frame to frame: {moving:?}");
+
+        let mut shared = Scene::new(moving_particles(), None, Quat::IDENTITY);
+        shared.frame(0.1);
+        let mesh = shared.world.resource::<Assets<Mesh>>().get(&shared.mesh).unwrap();
+        assert!(mesh.final_aabb.is_none(), "a shared system keeps the box of its vertices");
     }
 
     /// The water reflection camera seeing a system keeps it drawn while the main camera
@@ -2323,7 +2405,7 @@ mod tests {
             let mesh = world.resource_mut::<Assets<Mesh>>().add(particle_mesh());
             let system = world.spawn((Mesh3d(mesh.clone()), Transform::IDENTITY, Visibility::Hidden, NotShadowCaster, NoFrustumCulling, ChildOf(root))).id();
             let mut p = Particles::default();
-            let live = Live { def: test_def(None), particles: moving_particles(), geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, served: 0, owed: 0.0, camera_local: false };
+            let live = Live { def: test_def(None), particles: moving_particles(), geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, served: 0, owed: 0.0, camera_local: false, sort_at: None };
             p.systems.insert(Key { source: Source::Model("test.nif".into()), instance: None }, Some(vec![live]));
             world.insert_resource(p);
             let mut s = Sched { app, system, mesh, main, reflection };

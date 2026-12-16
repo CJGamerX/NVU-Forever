@@ -87,6 +87,59 @@ pub const CLIP_SECONDS: f32 = 0.733_333_3;
 /// Where the clip is held while the Pip-Boy is up: its `Hit` key [observed: 0.3333 s].
 pub const HOLD_SECONDS: f32 = 0.333_333_3;
 
+/// Minimum raise or lower phase duration, seconds (guards against divide-by-zero or
+/// stalled transitions on malformed zero-length `.kf` replacers) [design, #6756].
+pub const MIN_PHASE_SECONDS: f32 = 0.01;
+
+/// Authored raise/lower durations (seconds) of the loaded `pipboy.kf` / `pipboyfemale.kf`
+/// clip. Defaults to the vanilla clip (`HOLD_SECONDS` raise, `CLIP_SECONDS - HOLD_SECONDS`
+/// lower) so stock behavior is unchanged; faster or slower `.kf` replacers scale
+/// [`PipBoy::advance`] so raise and lower finish in the clip's authored wall-clock time
+/// [design, #6756].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PipBoyTiming {
+    pub raise_seconds: f32,
+    pub lower_seconds: f32,
+}
+
+impl Default for PipBoyTiming {
+    fn default() -> Self {
+        Self {
+            raise_seconds: HOLD_SECONDS,
+            lower_seconds: CLIP_SECONDS - HOLD_SECONDS,
+        }
+    }
+}
+
+impl PipBoyTiming {
+    /// Derive raise/lower wall-clock durations from a clip's `start`, `stop`, and optional
+    /// `Hit` text-key time. Falls back to vanilla [`Self::default`] when the clip has a
+    /// non-positive or non-finite span, and clamps positive phases to [`MIN_PHASE_SECONDS`].
+    pub fn from_clip(start: f32, stop: f32, hit: Option<f32>) -> Self {
+        if !start.is_finite() || !stop.is_finite() || stop <= start {
+            return Self::default();
+        }
+        let span = stop - start;
+        let hit_t = hit
+            .filter(|h| h.is_finite() && *h > start && *h < stop)
+            .unwrap_or(start + span * (HOLD_SECONDS / CLIP_SECONDS));
+        Self {
+            raise_seconds: (hit_t - start).max(MIN_PHASE_SECONDS),
+            lower_seconds: (stop - hit_t).max(MIN_PHASE_SECONDS),
+        }
+    }
+
+    /// Speed multiplier applied to `dt` while advancing [`PipBoy::clip_time`] in `0..HOLD_SECONDS`.
+    pub fn raise_rate(self) -> f32 {
+        HOLD_SECONDS / self.raise_seconds.max(MIN_PHASE_SECONDS)
+    }
+
+    /// Speed multiplier applied to `dt` while advancing [`PipBoy::clip_time`] in `HOLD_SECONDS..CLIP_SECONDS`.
+    pub fn lower_rate(self) -> f32 {
+        (CLIP_SECONDS - HOLD_SECONDS) / self.lower_seconds.max(MIN_PHASE_SECONDS)
+    }
+}
+
 /// The raise clip [observed: archive file list].
 pub const RAISE_CLIP: &str = "meshes\\characters\\_1stperson\\locomotion\\male\\pipboy.kf";
 
@@ -124,6 +177,10 @@ pub struct PointerSet;
 /// Admission boundary for mobile projected pointer input before Bevy picking.
 #[derive(SystemSet,Debug,Clone,Copy,PartialEq,Eq,Hash)]
 pub struct TouchPointerSet;
+
+/// The model's slot eligibility changed since the last pointer projection.
+#[derive(Resource, Default, PartialEq, Eq)]
+pub struct PointerPresentationChanged(pub bool);
 
 /// Hidden draws are arranged before the clip advances [design: nvforever/pipboy_arm.rs].
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -288,6 +345,8 @@ pub struct PipBoy {
     /// Seconds into the clip: from 0 coming up to [`HOLD_SECONDS`], held there while up,
     /// on to [`CLIP_SECONDS`] going down.
     pub clip_time: f32,
+    /// Authored raise/lower durations of the loaded `pipboy.kf` / `pipboyfemale.kf` clip.
+    pub timing: PipBoyTiming,
     /// Owned direct arm preview: rendered on the real rig, without menu input.
     manual_pose: bool,
     pub page: Page,
@@ -309,6 +368,10 @@ pub struct PipBoy {
     pub pose_hidden: bool,
     /// The order of the item pages' list (the Clicking the Tab Sorts tweak).
     pub item_sort: crate::menu::model::SortBy,
+    /// The live Pip-Boy (`glance`, `crate::menu::LiveMenu`): the same pages and rules, held
+    /// lower in the view ([`glance::GLANCE_HOLD`]) and with the game running under it. Kept
+    /// level with `LiveMenu` by `glance::update`.
+    pub live: bool,
 }
 
 /// One hidden draw interval [design: nvforever/pipboy_arm.rs].
@@ -333,6 +396,16 @@ impl PipBoy {
     /// Whether to draw the Pip-Boy, including hidden warming [design: nvforever/pipboy_arm.rs].
     pub fn shown(&self) -> bool {
         self.warming.is_some() || self.phase != Phase::Down
+    }
+
+    /// Where the clip is held while up: the full Pip-Boy's `Hit` key, the live one's lower
+    /// point [design].
+    pub fn hold(&self) -> f32 {
+        if self.live {
+            glance::GLANCE_HOLD
+        } else {
+            HOLD_SECONDS
+        }
     }
 
     /// Whether the menus take input (coming up or up, after hidden warming) [design: this file].
@@ -374,22 +447,26 @@ impl PipBoy {
         if self.warming.is_some() || self.manual_pose {
             return false;
         }
+        let raise_dt = dt * self.timing.raise_rate();
+        let lower_dt = dt * self.timing.lower_rate();
         match self.phase {
             Phase::Raising => {
-                self.clip_time = (self.clip_time + dt).min(HOLD_SECONDS);
-                if self.clip_time >= HOLD_SECONDS {
+                self.clip_time = (self.clip_time + raise_dt).min(self.hold());
+                if self.clip_time >= self.hold() {
                     self.phase = Phase::Up;
                     return true;
                 }
             }
             Phase::Lowering => {
-                self.clip_time = (self.clip_time + dt).min(CLIP_SECONDS);
+                self.clip_time = (self.clip_time + lower_dt).min(CLIP_SECONDS);
                 if self.clip_time >= CLIP_SECONDS {
                     self.phase = Phase::Down;
                     self.clip_time = 0.0;
                     return true;
                 }
             }
+            // The live Pip-Boy made the full one (Tab): on up to the full hold.
+            Phase::Up if self.clip_time < self.hold() => self.clip_time = (self.clip_time + raise_dt).min(self.hold()),
             Phase::Down | Phase::Up => {}
         }
         false
@@ -405,7 +482,7 @@ impl PipBoy {
         }
         match self.phase {
             Phase::Down => (self.phase, self.clip_time) = (Phase::Raising, 0.0),
-            Phase::Lowering => (self.phase, self.clip_time) = (Phase::Raising, (2.0 * HOLD_SECONDS - self.clip_time).max(0.0)),
+            Phase::Lowering => (self.phase, self.clip_time) = (Phase::Raising, (2.0 * HOLD_SECONDS - self.clip_time).clamp(0.0, self.hold())),
             Phase::Raising | Phase::Up => {}
         }
     }
@@ -419,7 +496,8 @@ impl PipBoy {
         }
         if matches!(self.phase, Phase::Raising | Phase::Up) {
             self.phase = Phase::Lowering;
-            self.clip_time = self.clip_time.max(HOLD_SECONDS);
+            // The live one, held before the key, goes down on the way the clip mirrors [design].
+            self.clip_time = if self.live { (2.0 * HOLD_SECONDS - self.clip_time).max(HOLD_SECONDS) } else { self.clip_time.max(HOLD_SECONDS) };
         }
     }
 
@@ -532,27 +610,39 @@ pub struct ScreenShade;
 
 pub struct PipBoyPlugin;
 
-/// [design, #2553] A repair/mod key stays consumed even if it closes its list before ITEMS.
+/// [design] Input claimed by the Pip-Boy's lists or a covering message lasts through the frame.
 #[derive(Resource, Default)]
-pub struct KeysTaken(bool);
+pub struct KeysTaken {
+    key: bool,
+    message: bool,
+}
 
 impl KeysTaken {
     pub fn take(&mut self) {
-        self.0 = true;
+        self.key = true;
     }
 
     pub fn taken(&self) -> bool {
-        self.0
+        self.key || self.message
+    }
+
+    pub(crate) fn hold_for_message(&mut self) {
+        self.message = true;
+    }
+
+    pub(crate) fn held_for_message(&self) -> bool {
+        self.message
     }
 }
 
 /// [design, #2553] First runs once per frame, before any Update key handler.
 pub(crate) fn clear_keys_taken(mut taken: ResMut<KeysTaken>) {
-    taken.0 = false;
+    *taken = KeysTaken::default();
 }
 
 impl Plugin for PipBoyPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::PipBoy.configure(app);
         gesture::install(app);
         app.add_plugins(touch_scroll::TouchPointerPlugin);
         touch_presentation::install(app);
@@ -579,12 +669,19 @@ impl Plugin for PipBoyPlugin {
             .add_message::<data::SummonCompanions>()
             .add_systems(Update, data::summon_companions.in_set(crate::PlaySet::Sync))
             .add_message::<data::travel::FastTravelGo>()
+            .add_message::<data::travel::FastTravelConfirmed>()
             .init_resource::<data::travel::Pending>()
             .init_resource::<data::travel::WeatherHold>()
             .init_resource::<data::WaveScope>()
+            .init_resource::<script_toggle::UnshownHold>()
             .add_systems(Startup, setup_screen)
             .add_systems(First, clear_keys_taken)
-            .add_systems(Update, hotkey_panel::controller.before(crate::tiles::inventory_menu::feed).before(PlaySet::Activation))
+            // Before the menus open this frame's requests (`crate::menu::open_menus`).
+            // The scripts' requests in the frame they were made, before the menus act on
+            // them: unordered, it could run before the scripts and act a frame late (#6113).
+            .add_systems(Update, script_toggle::scripts_toggle.after(crate::script::run_scripts).after(PlaySet::Scripts).before(crate::menu::MenuSystems))
+            .add_systems(Update, sync_pipboy_lowering_before_scripts.in_set(crate::ScriptStep::PipBoy).before(crate::script::run_scripts))
+            .add_systems(Update, hotkey_panel::controller.after(PlaySet::Physics).before(crate::tiles::inventory_menu::feed).before(PlaySet::Activation))
             .add_systems(
                 Update,
                 (
@@ -597,6 +694,7 @@ impl Plugin for PipBoyPlugin {
                     hotkey_panel::track,
                     items::keys.run_if(takes_keys),
                     (report_menu, advance, sync_pipboy_mode).chain(),
+                    script_toggle::drop_unshown,
                     camera_on,
                     (image_scale, flat_screen),
                     // With `MapMenu` on, the DATA page's preparation too, before the tile pages'
@@ -607,7 +705,7 @@ impl Plugin for PipBoyPlugin {
                     (stats::draw, items::draw, data::draw),
                     (hotkey_panel::draw_over_tiles, data::trace_over_tiles, data::popup_over_tiles, data::wave_moves).chain(),
                     stats::use_hints,
-                    (data::travel::answer, data::travel::go, data::travel::depart),
+                    data::travel::systems(),
                     (frame::hover_boxes, sounds::play),
                 )
                     .chain()
@@ -619,7 +717,7 @@ impl Plugin for PipBoyPlugin {
             // The glance (`glance`): it gives way before the full Pip-Boy follows the
             // menus; what it holds back is known before the frame's input is read.
             .add_systems(Update, glance::hold_controls.before(PlaySet::Input))
-            .add_systems(Update, (glance::update.after(crate::menu::MenuSystems).before(follow_menu), glance::keys.run_if(takes_keys), glance::draw).chain().in_set(PlaySet::Ui));
+            .add_systems(Update, ((glance::update, glance::lower_on_events, glance::refresh_inventory).chain().after(crate::menu::MenuSystems).before(follow_menu), glance::tab_keys.run_if(takes_keys).before(apply_input), glance::page_buttons.run_if(takes_keys).before(apply_input), glance::mirror.after(advance)).in_set(PlaySet::Ui));
         glance::setup(app);
         test_aid::setup(app);
         crate::save::add_save_hook(app, data::CUSTOM_MARKER_SAVE_HOOK);
@@ -653,14 +751,18 @@ pub fn pipboy_open(pip: Res<PipBoy>) -> bool {
 /// Place Marker's) holds none of them, whichever drawing shows it: Tab and Esc close the Pip-Boy
 /// and the box with it, as they always did; the box over the page drawn from its tiles holds only
 /// the tile input (`crate::tiles::map_menu::MapTiles::popup_owns`).
-fn takes_keys(script: Option<Res<crate::script::ScriptState>>, tiles: Option<Res<crate::tiles::stats_menu::StatsTiles>>, repair_tiles: Option<Res<crate::tiles::repair_menu::RepairTiles>>, inventory: Option<Res<crate::tiles::inventory_menu::InventoryTiles>>, map: Option<Res<crate::tiles::map_menu::MapTiles>>, item_mod: Option<Res<crate::tiles::item_mod_menu::ItemModTiles>>) -> bool {
-    !box_holds_keys(script.as_ref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.menu), tiles.as_deref()) && !repair_tiles.is_some_and(|t| t.modal) && !inventory.is_some_and(|t| t.modal) && !map.is_some_and(|t| t.modal) && !item_mod.is_some_and(|t| t.modal)
+pub(crate) fn takes_keys(script: Option<Res<crate::script::ScriptState>>, tiles: Option<Res<crate::tiles::stats_menu::StatsTiles>>, repair_tiles: Option<Res<crate::tiles::repair_menu::RepairTiles>>, inventory: Option<Res<crate::tiles::inventory_menu::InventoryTiles>>, map: Option<Res<crate::tiles::map_menu::MapTiles>>, item_mod: Option<Res<crate::tiles::item_mod_menu::ItemModTiles>>, taken: Option<Res<KeysTaken>>) -> bool {
+    !taken.is_some_and(|t| t.held_for_message())
+        && !box_holds_keys(script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game), tiles.as_deref())
+        && !repair_tiles.is_some_and(|t| t.modal) && !inventory.is_some_and(|t| t.modal)
+        && !map.is_some_and(|t| t.modal) && !item_mod.is_some_and(|t| t.modal)
 }
 
 /// The rule of [`takes_keys`], by the scripts' open menu and the tiles' state: a box over the
 /// Pip-Boy holds its keys. Also read by the STATS page's own keys (`stats::prepare`).
-pub(crate) fn box_holds_keys(menu: Option<u16>, tiles: Option<&crate::tiles::stats_menu::StatsTiles>) -> bool {
-    menu == Some(menus::TUTORIAL) || tiles.is_some_and(|t| t.modal)
+pub(crate) fn box_holds_keys(game: Option<&fnv_game::Game<'_>>, tiles: Option<&crate::tiles::stats_menu::StatsTiles>) -> bool {
+    game.is_some_and(|g| matches!(g.menu, Some(menus::TUTORIAL | menus::BOOK)) || g.pipboy_under_message().is_some())
+        || tiles.is_some_and(|t| t.modal)
 }
 
 /// The menu code the Pip-Boy shows (`MenuMode`): its page's, or the repair list's or the
@@ -680,15 +782,29 @@ pub fn menu_code(page: Page, repairing: bool, modding: bool) -> u16 {
 /// While the Pip-Boy is up, the scripts' open menu is its page's code ([`menu_code`];
 /// it opens as the inventory, 1002, `crate::script::engine_menu_opened`). Logged:
 /// `pipboy: menu code <code>`.
-fn report_menu(pip: Res<PipBoy>, repair: Res<repair::PipRepair>, modding: Res<item_mod::PipItemMod>, script: Option<ResMut<crate::script::ScriptState>>) {
-    if !pip.opening() {
+fn report_menu(
+    pip: Res<PipBoy>,
+    repair: Res<repair::PipRepair>,
+    modding: Res<item_mod::PipItemMod>,
+    mut sim: Option<ResMut<crate::sim::SimState>>,
+    script: Option<ResMut<crate::script::ScriptState>>,
+) {
+    if !pip.opening() || pip.live {
         return;
     }
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
+    crate::menu::publish_pipboy_sub_menu_picks(&mut rt.game, Some(&repair), Some(&modding), false);
     let code = menu_code(pip.page, repair.is_open(), modding.is_open());
-    if rt.game.menu != Some(code) && rt.game.set_pipboy_menu(code) {
-        info!("pipboy: menu code {code}");
+    if rt.game.menu != Some(code) {
+        let changed = match sim.as_deref_mut() {
+            Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.set_pipboy_menu(code)),
+            None => rt.game.set_pipboy_menu(code),
+        };
+        if changed {
+            info!("pipboy: menu code {code}");
+        }
     }
+    crate::menu::publish_pipboy_sub_menu_picks(&mut rt.game, Some(&repair), Some(&modding), true);
 }
 
 /// The `GetPipBoyMode` transition override for the current Pip-Boy animation phase:
@@ -698,6 +814,19 @@ fn report_menu(pip: Res<PipBoy>, repair: Res<repair::PipRepair>, modding: Res<it
 /// (`3` / `0`) immediately on same-frame `TogglePipBoy` / `CloseAllMenus` calls
 /// [documented: GECK wiki GetPipBoyMode; observed: `w4c_b3_06_toggle_pipboy_tab`; design].
 pub fn pipboy_mode(pip: &PipBoy) -> Option<u8> {
+    // The live Pip-Boy reports the Pip-Boy's mode as the full one does: 2 raising, 3 up, 4 going
+    // down, 0 once the arm is away. A script that asks (Hit - B42 Inject: a use from a Pip-Boy
+    // takes its direct branch and starts the animation only when the mode is 0) sees the same
+    // from the live Pip-Boy as from the full one [design]. It is still no menu to the scripts
+    // otherwise: `Game::menu` stays empty and the game goes on.
+    if pip.live {
+        return match pip.phase {
+            Phase::Raising => Some(2),
+            Phase::Up => Some(3),
+            Phase::Lowering => Some(4),
+            Phase::Down => None,
+        };
+    }
     if pip.warming.as_ref().is_some_and(|w| w.covered) {
         return Some(0);
     }
@@ -720,28 +849,57 @@ fn sync_pipboy_mode(pip: Res<PipBoy>, script: Option<ResMut<crate::script::Scrip
     rt.game.ui.pipboy_mode = pipboy_mode(&pip);
 }
 
+/// Bridge the one-frame gap between `OnExit(PlayState::Menu)` (`close_menu`, which clears
+/// `ActiveMenu` before `Update`) and `PlaySet::Ui` (`follow_menu`, which calls `pip.lower()`):
+/// when the device Pip-Boy is still `Phase::Raising` or `Phase::Up` after the inventory menu
+/// closed, publish `GetPipBoyMode == 4` before `PlaySet::Scripts::run_scripts` so scripts
+/// waiting on `!menumode && !GetPipBoyMode` do not observe a spurious 1-frame `0` dip before
+/// the lowering animation begins [design].
+fn sync_pipboy_lowering_before_scripts(
+    pip: Res<PipBoy>,
+    active: Option<Res<ActiveMenu>>,
+    script: Option<ResMut<crate::script::ScriptState>>,
+) {
+    let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
+    let inventory_open = active.as_deref().and_then(|a| a.0.as_ref()).is_some_and(|m| m.mode == Mode::Inventory);
+    if !inventory_open
+        && pip.frame == Frame::Device
+        && !pip.manual_pose
+        && !pip.live
+        && !pip.warming.as_ref().is_some_and(|w| w.covered)
+        && matches!(pip.phase, Phase::Raising | Phase::Up)
+    {
+        rt.game.ui.pipboy_mode = Some(4);
+    }
+}
+
 #[cfg(test)]
 mod mode_transition_tests;
+
+pub mod script_toggle;
 
 /// ResetPipboyManager (`fnv_game::functions::ui::reset_pipboy_manager`): the Pip-Boy's
 /// pages start again on their defaults (ITEMS, every page on its first tab) and its
 /// light (NVForever's flashlight, `crate::flashlight`) goes off [documented: GECK wiki
 /// ResetPipboyManager, the look back to its default and the light off; hypothesis: the
-/// pages]. Logged: `pipboy: manager reset (…)`.
+/// pages]. While the Pip-Boy is up (the live glance included) the pages are not changed under
+/// the player: the reset waits until it is down [design]. Logged: `pipboy: manager reset (…)`.
 fn reset_manager(
     script: Option<Res<crate::script::ScriptState>>,
     mut seen: Local<u64>,
+    mut pending: Local<bool>,
     mut pip: ResMut<PipBoy>,
     light: Option<ResMut<crate::flashlight::Flashlight>>,
 ) {
     let Some(n) = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.ui.pipboy_resets) else { return };
-    if n <= *seen {
-        *seen = n;
+    let asked = n > *seen;
+    *seen = n;
+    if !asked && !*pending {
         return;
     }
-    *seen = n;
-    pip.page = Page::default();
-    pip.tabs = [0; 3];
+    if !reset_pages(&mut pip, &mut pending) {
+        return;
+    }
     let lit = light.is_some_and(|mut l| {
         let on = l.on;
         if on {
@@ -750,6 +908,38 @@ fn reset_manager(
         on
     });
     info!("pipboy: manager reset (ResetPipboyManager): page {} tab {}{}", pip.page.title(), pip.page.tabs()[pip.tab()], if lit { ", light off" } else { "" });
+}
+
+/// The reset's page half: the default page and first tabs when the Pip-Boy is down; while it is up the
+/// reset is kept (`pending`) and made once it is down [design]. Whether it was made.
+fn reset_pages(pip: &mut PipBoy, pending: &mut bool) -> bool {
+    if pip.phase != Phase::Down {
+        *pending = true;
+        return false;
+    }
+    *pending = false;
+    pip.page = Page::default();
+    pip.tabs = [0; 3];
+    true
+}
+
+#[cfg(test)]
+mod reset_tests {
+    use super::*;
+
+    #[test]
+    fn a_reset_waits_for_the_pip_boy_to_go_down() {
+        let mut pip = PipBoy { page: Page::Stats, phase: Phase::Up, ..default() };
+        pip.tabs = [2, 1, 0];
+        let mut pending = false;
+        assert!(!reset_pages(&mut pip, &mut pending));
+        assert!(pending);
+        assert_eq!(pip.page, Page::Stats);
+        pip.phase = Phase::Down;
+        assert!(reset_pages(&mut pip, &mut pending));
+        assert!(!pending);
+        assert_eq!((pip.page, pip.tabs), (Page::default(), [0; 3]));
+    }
 }
 
 fn setup_screen(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
@@ -786,13 +976,16 @@ fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: Re
             }
             pip.frame = frame_for(!use_pipboy.on, sim.as_deref().is_some_and(wears_pipboy));
             info!("pipboy: frame {:?}", pip.frame);
-            if pip.frame == Frame::Device {
+            if pip.frame == Frame::Device && !keeps_view(&pip, &control) {
                 pip.saved_pov = Some(control.pov);
             }
             info!("pipboy: up, page {} tab {}", pip.page.title(), pip.page.tabs()[pip.tab()]);
+            if keeps_view(&pip, &control) {
+                info!("pipboy glance: third person kept: the body raises its arm, the screen small in the corner");
+            }
         }
         pip.raise();
-        if pip.frame == Frame::Device {
+        if pip.frame == Frame::Device && !keeps_view(&pip, &control) {
             control.pov = Pov::First;
             control.orbit = default();
         }
@@ -800,6 +993,15 @@ fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: Re
         info!("pipboy: down");
         pip.lower();
     }
+}
+
+/// Whether the Pip-Boy coming up leaves the view as it is: the live one (the glance) in third person, as the free
+/// camera leaves it (`crate::free_cam` sets third person). The body then raises its arm to look at the wrist (the
+/// game's own `PipboyExamine` idle, nvforever `pipboy_check.rs`) and the screen is drawn small in the lower left
+/// ([`flat_screen`], [`glance_flat`]), so the player keeps walking in the view they chose [design,
+/// #5023: in third person the glance stays a glance]. The full Pip-Boy (Tab) goes to first person as before.
+pub fn keeps_view(pip: &PipBoy, control: &PlayerControl) -> bool {
+    pip.live && control.pov == Pov::Third
 }
 
 /// While the menus are up, follow the setting and the Pip-Boy being put on or taken off
@@ -823,14 +1025,16 @@ fn follow_frame(mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use
             }
         }
         Frame::Device => {
-            pip.saved_pov = Some(control.pov);
             if pip.warmed {
                 pip.clip_time = HOLD_SECONDS;
             } else {
                 (pip.phase, pip.clip_time) = (Phase::Raising, 0.0);
             }
-            control.pov = Pov::First;
-            control.orbit = default();
+            if !keeps_view(&pip, &control) {
+                pip.saved_pov = Some(control.pov);
+                control.pov = Pov::First;
+                control.orbit = default();
+            }
         }
     }
 }
@@ -910,7 +1114,8 @@ fn advance(time: crate::pause::AidTime, mut pip: ResMut<PipBoy>, mut control: Re
             control.pov = p;
         }
     }
-    if !matches!(pip.phase, Phase::Raising | Phase::Lowering) {
+    // Up short of its hold: the live Pip-Boy made the full one comes on up (`PipBoy::advance`).
+    if !matches!(pip.phase, Phase::Raising | Phase::Lowering) && !(pip.phase == Phase::Up && pip.clip_time < pip.hold()) {
         return;
     }
     if pip.advance(time.delta_secs_f64() as f32) {
@@ -928,10 +1133,9 @@ fn advance(time: crate::pause::AidTime, mut pip: ResMut<PipBoy>, mut control: Re
 /// The screen camera draws only while the Pip-Boy shows; in the screen menu onto a clear
 /// image, so the menus lie on the shade behind them and not on a black box; on the device
 /// onto the screen's undercoat (`device_screen.rs`).
-fn camera_on(pip: Res<PipBoy>, glance: Res<glance::Glance>, screen: Option<Res<PipBoyScreen>>, fx: Res<device_screen::ScreenFx>, mut cams: Query<&mut Camera>) {
+fn camera_on(pip: Res<PipBoy>, screen: Option<Res<PipBoyScreen>>, fx: Res<device_screen::ScreenFx>, mut cams: Query<&mut Camera>) {
     let Some(screen) = screen else { return };
-    // The glance draws into the same image (`glance::draw`).
-    let on = pip.shown() || glance.shown();
+    let on = pip.shown();
     if let Ok(mut c) = cams.get_mut(screen.camera) {
         if c.is_active != on {
             c.is_active = on;
@@ -939,7 +1143,6 @@ fn camera_on(pip: Res<PipBoy>, glance: Res<glance::Glance>, screen: Option<Res<P
                 info!("pipboy: screen camera off");
             }
         }
-        // The glance alone (the Pip-Boy down) keeps its black ground.
         let clear = if !pip.shown() {
             Color::BLACK
         } else if pip.frame == Frame::Screen {
@@ -956,12 +1159,11 @@ fn camera_on(pip: Res<PipBoy>, glance: Res<glance::Glance>, screen: Option<Res<P
 /// Keys of the Pip-Boy: Tab, Esc and E close it; F1–F3 the pages; A/D and Left/Right
 /// the tabs; none while the menus' "How many?" prompt is open. The ITEMS page's own keys
 /// are in [`items`].
-fn close_keys(
-    keys: crate::pad::ActionButtons<KeyCode>,
+pub(crate) fn close_keys(
+    keys: crate::pad::PageKeys,
     prompt: Res<crate::menu::PromptKeys>,
     active: Res<crate::menu::ActiveMenu>,
-    repair: Res<repair::PipRepair>,
-    modding: Res<item_mod::PipItemMod>,
+    (pip, repair, modding): (Res<PipBoy>, Res<repair::PipRepair>, Res<item_mod::PipItemMod>),
     taken: Res<KeysTaken>,
     mut menu: MessageWriter<crate::menu::MenuInput>,
 ) {
@@ -973,12 +1175,13 @@ fn close_keys(
     }
     // Esc goes back from the repair list (`repair`) and the mod menu (`item_mod`), Tab
     // still puts the Pip-Boy away.
-    if keys.just_pressed(Tab) || (keys.just_pressed(Escape) && !repair.is_open() && !modding.is_open()) {
+    // Tab on the live Pip-Boy makes it the full one (`glance::update`), it does not close it.
+    if (keys.just_pressed(Tab) && !pip.live) || (keys.just_pressed(Escape) && !repair.is_open() && !modding.is_open()) {
         menu.write(crate::menu::MenuInput(crate::menu::model::Command::Close));
     }
 }
 
-fn keys(keys: crate::pad::ActionButtons<KeyCode>, prompt: Res<crate::menu::PromptKeys>, active: Res<ActiveMenu>, pip: Res<PipBoy>, stats: Option<Res<stats::StatsView>>, taken: Res<KeysTaken>, mut out: MessageWriter<PipBoyInput>) {
+pub(crate) fn keys(keys: crate::pad::PageKeys, prompt: Res<crate::menu::PromptKeys>, active: Res<ActiveMenu>, pip: Res<PipBoy>, stats: Option<Res<stats::StatsView>>, taken: Res<KeysTaken>, mut out: MessageWriter<PipBoyInput>) {
     let keys = keys.snapshot();
     use KeyCode::*;
     if taken.taken() || prompt.held(&active) || keys.any_just_pressed([Tab, Escape]) {
@@ -1030,14 +1233,20 @@ struct FlatCrop {
     physical: Option<(UVec2, f32)>,
     ui_scale: f32,
     menu_scale: f32,
+    /// The live Pip-Boy's small image in the lower left ([`glance_flat`]), not the screen menu's.
+    small: bool,
 }
 impl FlatCrop {
-    fn desired(scale: f32, zoom: f32, safe: crate::touch_safe_area::SafeInsets, window: Option<&Window>, ui_scale: f32, dismissal: touch_presentation::DismissalSpace) -> Self {
+    /// `small`: the live Pip-Boy's image, `Some` of its size chosen (`glance::GlanceSize::third_person`, #6621).
+    #[allow(clippy::too_many_arguments)]
+    fn desired(scale: f32, zoom: f32, safe: crate::touch_safe_area::SafeInsets, window: Option<&Window>, ui_scale: f32, dismissal: touch_presentation::DismissalSpace, small: Option<f32>) -> Self {
         let logical = window.map(|w| w.resolution.size());
         let safe = dismissal.padding(safe,logical);
-        Self { scale, dimensions: touch_presentation::flat_dimensions(zoom, logical, safe), safe, window: logical,
+        let dimensions = touch_presentation::flat_dimensions(zoom, logical, safe) * small.map_or(1.0, |size| glance::third_person_scale(GLANCE_FLAT_SCALE, size));
+        let small = small.is_some();
+        Self { scale, dimensions, safe, window: logical,
             physical: window.map(|w| (UVec2::new(w.physical_width(), w.physical_height()), w.scale_factor())),
-            ui_scale, menu_scale: crate::interface::unit_scale() }
+            ui_scale, menu_scale: crate::interface::unit_scale(), small }
     }
     fn valid(&self) -> bool {
         self.scale.is_finite() && self.scale > 0.0 && self.dimensions.is_finite() && self.dimensions.min_element() > 0.0
@@ -1086,6 +1295,25 @@ fn image_scale(pip: Res<PipBoy>, sizing: Option<Res<touch_presentation::PipBoySi
     info!("pipboy: image scale {want}");
 }
 
+/// The live Pip-Boy's flat image's size against the screen menu's [design: about two fifths of the window's height,
+/// the size of the glance's screen in first person, `player_body::GLANCE_SCALE`].
+pub const GLANCE_FLAT_SCALE: f32 = 0.42;
+/// Where the live Pip-Boy's flat image sits: from the window's left edge (hundredths of its width) and from its
+/// foot (hundredths of its height), above the HUD's health bar [design].
+pub const GLANCE_FLAT_AT: Vec2 = Vec2::new(2.0, 12.0);
+
+/// Whether the flat image is the live Pip-Boy's small one: the glance with no arm on which to show it (third person,
+/// [`keeps_view`]; the free camera), never the full Pip-Boy or the screen menu.
+pub fn glance_flat(pip: &PipBoy) -> bool {
+    pip.live
+}
+
+/// The live Pip-Boy's flat image's size chosen (Gameplay: Pip-Boy glance size, third person, #6621), `None`
+/// for the screen menu's ([`glance_flat`]).
+fn glance_flat_size(pip: &PipBoy, size: Option<&glance::GlanceSize>) -> Option<f32> {
+    glance_flat(pip).then(|| size.map_or(1.0, |s| s.third_person))
+}
+
 /// Where nothing shows the model's screen, and always in the screen menu, the image is
 /// drawn flat in the middle of the window over the world blacked out, under the header's
 /// strip (docs/design/screen-menu.md §3); [`flat_pointer`] finds the pointer on it.
@@ -1101,6 +1329,7 @@ pub fn flat_screen(
     ui_scale: Option<Res<UiScale>>,
     screen: Option<Res<PipBoyScreen>>,
     flat: FlatPresentation<'_, '_>,
+    glance_size: Option<Res<glance::GlanceSize>>,
 ) {
     let Some(screen) = screen else { return };
     // Only once the arm is all the way up: the body takes the screen a frame or more after
@@ -1111,7 +1340,7 @@ pub fn flat_screen(
     // A change of the image's scale needs the image node's crop made again.
     let zoom = sizing.as_deref().map_or(1.0, touch_presentation::PipBoySize::ratio);
     let safe = safe.as_deref().copied().unwrap_or_default();
-    let wanted = FlatCrop::desired(screen.scale, zoom, safe, windows.single().ok(), ui_scale.as_deref().map_or(1.0, |s| s.0), flat.dismissal.as_deref().copied().unwrap_or_default());
+    let wanted = FlatCrop::desired(screen.scale, zoom, safe, windows.single().ok(), ui_scale.as_deref().map_or(1.0, |s| s.0), flat.dismissal.as_deref().copied().unwrap_or_default(), glance_flat_size(&pip, glance_size.as_deref()));
     let window = wanted.window;
     let dimensions = wanted.dimensions;
     let safe = wanted.safe;
@@ -1134,8 +1363,22 @@ pub fn flat_screen(
                 ..default()
             };
             let crop = Rect::new(0.0, 0.0, SCREEN_CROP.x * screen.scale, SCREEN_CROP.y * screen.scale);
-            commands.spawn((ScreenShade, shade, BackgroundColor(Color::BLACK.with_alpha(SHADE)), GlobalZIndex(90), Pickable::IGNORE, Name::new("Pip-Boy screen menu"))).with_children(|s| {
-                s.spawn((FlatScreen, wanted, Node { width: Val::Vh(dimensions.x), height: Val::Vh(dimensions.y), flex_shrink: 0.0, ..default() }, ImageNode { rect: Some(crop), ..ImageNode::new(screen.image.clone()) }));
+            // The live Pip-Boy with no arm to show it on (third person, the free camera): small in the lower left
+            // over the world, which is not darkened, as the glance's screen sits in first person [design].
+            let (shade, backdrop) = if wanted.small {
+                let shade = Node { align_items: AlignItems::FlexStart, justify_content: JustifyContent::FlexEnd, padding: UiRect { left: Val::Vw(GLANCE_FLAT_AT.x), bottom: Val::Vh(GLANCE_FLAT_AT.y), ..padding }, ..shade };
+                info!("pipboy glance: the screen small in the lower left ({:.0} x {:.0} of the window's height in hundredths), the world not darkened", dimensions.x, dimensions.y);
+                (shade, Color::NONE)
+            } else {
+                (shade, Color::BLACK.with_alpha(SHADE))
+            };
+            commands.spawn((ScreenShade, shade, BackgroundColor(backdrop), GlobalZIndex(90), Pickable::IGNORE, Name::new("Pip-Boy screen menu"))).with_children(|s| {
+                let mut image = s.spawn((FlatScreen, wanted, Node { width: Val::Vh(dimensions.x), height: Val::Vh(dimensions.y), flex_shrink: 0.0, ..default() }, ImageNode { rect: Some(crop), ..ImageNode::new(screen.image.clone()) }));
+                // The live Pip-Boy's small screen has no device beside it whose page buttons the mouse could
+                // click: a row of them stands over it (#6622).
+                if wanted.small {
+                    image.with_children(|i| glance::spawn_page_buttons(i, dimensions.y));
+                }
             });
         }
         (false, Some(_)) => {
@@ -1164,7 +1407,7 @@ fn flat_point(aid: &PipBoyAid, windows: &Query<&Window, With<PrimaryWindow>>, sl
     crop_point(cursor, at.translation, computed.size())
 }
 
-type FlatPointerSizing<'w> = (Option<Res<'w, touch_presentation::PipBoySize>>, Option<Res<'w, crate::touch_safe_area::SafeInsets>>, Option<Res<'w, UiScale>>);
+type FlatPointerSizing<'w> = (Option<Res<'w, touch_presentation::PipBoySize>>, Option<Res<'w, crate::touch_safe_area::SafeInsets>>, Option<Res<'w, UiScale>>, Option<Res<'w, glance::GlanceSize>>);
 type FlatPointerInput<'w,'s> = (
     Option<Res<'w,crate::pad::pointer::PadPointer>>,Option<ResMut<'w,touch_items::TouchItems>>,
     Option<ResMut<'w,data::touch_map::TouchMap>>,Query<'w,'s,Entity,With<PrimaryWindow>>,
@@ -1183,7 +1426,7 @@ pub fn flat_pointer(
     windows: Query<&Window, With<PrimaryWindow>>,
     aid: Res<PipBoyAid>,
     (pad_pointer, mut touch, mut map, window_ids, flat_ids, overlay): FlatPointerInput<'_,'_>,
-    (sizing, safe, ui_scale): FlatPointerSizing<'_>,
+    (sizing, safe, ui_scale, glance_size): FlatPointerSizing<'_>,
 ) {
     let Some(mut screen) = screen else {if let Some(map)=map.as_deref_mut(){map.publish(None);}return};
     if pointer_source(pip.frame, screen.on_model) != PointerSource::Flat {
@@ -1198,7 +1441,7 @@ pub fn flat_pointer(
     let zoom=sizing.as_deref().map_or(1.0,touch_presentation::PipBoySize::ratio);
     let safe=safe.as_deref().copied().unwrap_or_default();
     let ui=ui_scale.as_deref().map_or(1.0,|s|s.0);
-    let wanted=FlatCrop::desired(screen.scale,zoom,safe,window,ui,flat.dismissal.as_deref().copied().unwrap_or_default());
+    let wanted=FlatCrop::desired(screen.scale,zoom,safe,window,ui,flat.dismissal.as_deref().copied().unwrap_or_default(),glance_flat_size(&pip,glance_size.as_deref()));
     let valid=wanted.valid() && crop==Some(&wanted) && computed.size().is_finite()
         && computed.size().min_element()>0.0 && at.translation.is_finite();
     if let Some(touch) = touch.as_deref_mut() {
@@ -1243,12 +1486,15 @@ pub(crate) fn drive_pointer(
     screen: Option<Res<PipBoyScreen>>,
     mut last: Local<Option<Vec2>>,
     mut spawned: Local<bool>,
-    (mut window_events, switching): (MessageReader<WindowEvent>, Option<Res<crate::pad::SwitchingInput>>),
+    (mut window_events, switching, presentation): (
+        MessageReader<WindowEvent>, Option<Res<crate::pad::SwitchingInput>>, Option<Res<PointerPresentationChanged>>,
+    ),
     mut out: MessageWriter<PointerInput>,
     mut aid: ResMut<PipBoyAid>,
     mut moved: ResMut<PointerMoved>,
     (mut touch, touch_admission, mut touch_wheel, touch_routing, physical_priority): TouchPointerContext<'_>,
     mut navigation: tab_swipe::Navigation,
+    script: Option<Res<crate::script::ScriptState>>,
 ) {
     moved.set_if_neq(PointerMoved(false));
     if let Some(wheel)=touch_wheel.as_deref_mut() {wheel.clear();}
@@ -1261,6 +1507,33 @@ pub(crate) fn drive_pointer(
     }
     let target = RenderTarget::Image(screen.target());
     let Some(target) = target.normalize(None) else { return };
+    if presentation.as_ref().is_some_and(|changed| changed.0) {
+        window_events.clear();
+        navigation.cancel();
+        aid.click = 0;
+        *last = None;
+        let position = Vec2::splat(-1.0);
+        if let Some(touch) = touch.as_deref_mut() {
+            touch.cancel();
+            touch.take_cancel();
+            out.write(PointerInput::new(touch_items::POINTER, Location { target: target.clone(), position }, PointerAction::Cancel));
+        }
+        out.write(PointerInput::new(PIPBOY_POINTER, Location { target, position }, PointerAction::Cancel));
+        return;
+    }
+    if script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.pipboy_under_message().is_some()) {
+        navigation.cancel();
+        if let Some(touch) = touch.as_deref_mut() {
+            touch.cancel();
+            if touch.take_cancel() {
+                out.write(PointerInput::new(touch_items::POINTER, Location { target: target.clone(), position: Vec2::splat(-1.0) }, PointerAction::Cancel));
+            }
+        }
+        if last.take().is_some() {
+            out.write(PointerInput::new(PIPBOY_POINTER, Location { target, position: Vec2::splat(-1.0) }, PointerAction::Cancel));
+        }
+        return;
+    }
     if let Some(touch) = touch.as_deref_mut() {
         touch.session(&pip,&screen);
         if !touch_admission.allows_contact(touch.contact_id()) || physical_priority.as_ref().is_some_and(|p|p.active) {touch.cancel();navigation.cancel();}
@@ -1435,6 +1708,201 @@ mod tests {
     }
 
     #[test]
+    fn item_mod_menu_open_handler_sees_target_weapon_ref_and_live_world() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+        use fnv_sim::inventory::Extra;
+        use fnv_sim::FormId;
+
+        const TEST_WEAPON: FormId = FormId(0x0000_434F);
+        let mut script = crate::script::ScriptState::over_no_plugins();
+        {
+            let rt = script.rt.as_mut().unwrap();
+            let files = fnv_ui::MemSource::default().with(
+                "menus/hud.xml",
+                r#"<menu name="HUDMainMenu"><class>&HUDMainMenu;</class><_OpenRef>0</_OpenRef><_OpenStr>-1</_OpenStr><_OpenMods>-1</_OpenMods><_CloseRef>0</_CloseRef></menu>"#,
+            );
+            fnv_game::ui_loading::load(&mut rt.game, Box::new(files), ["menus/hud.xml".to_owned()]);
+            rt.game.run_query(
+                &format!(
+                    r#"Begin Function {{}}
+                        SetWeaponRequiredStrength 3 {id:#x}
+                        SetOnMenuOpenEventHandler (Begin Function {{int menu}}
+                            ref rWeap
+                            rWeap = GetMenuTargetRef 1061
+                            SetUIFloat "HUDMainMenu/_OpenRef" (IsFormValid rWeap)
+                            SetUIFloat "HUDMainMenu/_OpenStr" (rWeap.GetWeaponRequiredStrength)
+                            SetUIFloat "HUDMainMenu/_OpenMods" (rWeap.GetWeaponRefModFlags)
+                        End) 1 1061
+                        SetOnMenuCloseEventHandler (Begin Function {{int menu}}
+                            ref rWeap
+                            rWeap = GetMenuTargetRef 1061
+                            SetUIFloat "HUDMainMenu/_CloseRef" (IsFormValid rWeap)
+                        End) 1 1061
+                    End"#,
+                    id = TEST_WEAPON.0
+                ),
+                RunCtx::default(),
+            ).unwrap();
+            rt.game.open_menu(menus::INVENTORY);
+        }
+
+        let mut weapon = crate::sim::test_world::item_base(TEST_WEAPON.0);
+        if let fnv_sim::forms::BaseData::Item(item) = &mut weapon.data {
+            item.kind = fnv_sim::forms::ItemKind::Weapon;
+        }
+        let mut sim = crate::sim::test_world::sim(vec![weapon], vec![]);
+        sim.world.add_item(FormId::PLAYER_REF, TEST_WEAPON, 1).unwrap();
+        assert!(sim.world.inventory_mut(FormId::PLAYER_REF).unwrap().set_mods_one(TEST_WEAPON, Extra::default(), 5));
+
+        let mut world = World::new();
+        world.insert_resource(sim);
+        world.insert_resource(script);
+        world.insert_resource(repair::PipRepair::default());
+        world.insert_resource(item_mod::PipItemMod(Some(item_mod::Session {
+            offer: item_mod::Offer {
+                item: TEST_WEAPON,
+                extra: Extra { mods: 5, ..Extra::default() },
+                name: "Test Sidearm +".into(),
+                icon: None,
+                choices: Vec::new(),
+            },
+            first: 0,
+            selected: 0,
+        })));
+        world.insert_resource(PipBoy { page: Page::Items, phase: Phase::Up, ..default() });
+
+        // Opening ItemModMenu (1061) must publish the target weapon ref and swap the live world
+        // BEFORE OnMenuOpen(1061) fires, even when publish_menu_picks has not run yet.
+        world.run_system_once(report_menu).unwrap();
+        {
+            let rt = world.resource::<crate::script::ScriptState>().rt.as_ref().unwrap();
+            assert_eq!(rt.game.menu, Some(menus::ITEM_MOD));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenRef"), Some(1.0));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenStr"), Some(3.0));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenMods"), Some(5.0));
+        }
+        // Verify with_world restored SimState::world cleanly after the handler ran.
+        assert_eq!(world.resource_mut::<crate::sim::SimState>().world.item_count(FormId::PLAYER_REF, TEST_WEAPON), Ok(1));
+
+        // Closing ItemModMenu must let OnMenuClose(1061) still read GetMenuTargetRef 1061,
+        // then clear the closed menu's picks afterwards.
+        world.resource_mut::<item_mod::PipItemMod>().0 = None;
+        world.run_system_once(report_menu).unwrap();
+        {
+            let mut state = world.resource_mut::<crate::script::ScriptState>();
+            let rt = state.rt.as_mut().unwrap();
+            assert_eq!(rt.game.menu, Some(menus::INVENTORY));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_CloseRef"), Some(1.0));
+            assert_eq!(
+                rt.game.run_query("Begin Function {}\nSetFunctionValue (GetMenuTargetRef 1061)\nEnd", RunCtx::default()).unwrap(),
+                XVal::Ref(0)
+            );
+        }
+    }
+
+    #[test]
+    fn repair_menu_open_and_close_handlers_see_target_and_selected_part_refs() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+        use fnv_sim::inventory::Extra;
+        use fnv_sim::FormId;
+
+        const TARGET_ITEM: FormId = FormId(0x0000_5101);
+        const PART_ITEM: FormId = FormId(0x0000_5102);
+        let mut script = crate::script::ScriptState::over_no_plugins();
+        {
+            let rt = script.rt.as_mut().unwrap();
+            let files = fnv_ui::MemSource::default().with(
+                "menus/hud.xml",
+                r#"<menu name="HUDMainMenu"><class>&HUDMainMenu;</class><_OpenTarget>0</_OpenTarget><_OpenSelected>0</_OpenSelected><_CloseTarget>0</_CloseTarget></menu>"#,
+            );
+            fnv_game::ui_loading::load(&mut rt.game, Box::new(files), ["menus/hud.xml".to_owned()]);
+            rt.game.run_query(
+                r#"Begin Function {}
+                    SetOnMenuOpenEventHandler (Begin Function {int menu}
+                        ref rTarget
+                        ref rSelected
+                        rTarget = GetMenuTargetRef 1035
+                        rSelected = GetSelectedItemRef
+                        SetUIFloat "HUDMainMenu/_OpenTarget" (IsFormValid rTarget)
+                        SetUIFloat "HUDMainMenu/_OpenSelected" (IsFormValid rSelected)
+                    End) 1 1035
+                    SetOnMenuCloseEventHandler (Begin Function {int menu}
+                        ref rTarget
+                        rTarget = GetMenuTargetRef 1035
+                        SetUIFloat "HUDMainMenu/_CloseTarget" (IsFormValid rTarget)
+                    End) 1 1035
+                End"#,
+                RunCtx::default(),
+            ).unwrap();
+            rt.game.open_menu(menus::INVENTORY);
+        }
+
+        let target_base = crate::sim::test_world::item_base(TARGET_ITEM.0);
+        let part_base = crate::sim::test_world::item_base(PART_ITEM.0);
+        let mut sim = crate::sim::test_world::sim(vec![target_base, part_base], vec![]);
+        sim.world.add_item(FormId::PLAYER_REF, TARGET_ITEM, 1).unwrap();
+        sim.world.add_item(FormId::PLAYER_REF, PART_ITEM, 1).unwrap();
+
+        let mut world = World::new();
+        world.insert_resource(sim);
+        world.insert_resource(script);
+        world.insert_resource(item_mod::PipItemMod::default());
+        world.insert_resource(repair::PipRepair(Some(repair::Session {
+            offer: repair::Offer {
+                item: TARGET_ITEM,
+                extra: Extra::default(),
+                name: "Test Gear".into(),
+                gear: fnv_game::repair::Gear::Weapon,
+                condition: 0.5,
+                icon: None,
+                parts: vec![repair::Part {
+                    item: PART_ITEM,
+                    extra: Extra::default(),
+                    name: "Test Spare".into(),
+                    condition: 0.6,
+                    kit: false,
+                }],
+            },
+            skill: 50.0,
+            settings: fnv_game::repair::MergeSettings::default(),
+            first: 0,
+            selected: 1,
+            preview: false,
+        })));
+        world.insert_resource(PipBoy { page: Page::Items, phase: Phase::Up, ..default() });
+
+        world.run_system_once(report_menu).unwrap();
+        {
+            let rt = world.resource::<crate::script::ScriptState>().rt.as_ref().unwrap();
+            assert_eq!(rt.game.menu, Some(menus::REPAIR));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenTarget"), Some(1.0));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenSelected"), Some(1.0));
+        }
+        {
+            let mut sim = world.resource_mut::<crate::sim::SimState>();
+            assert_eq!(sim.world.item_count(FormId::PLAYER_REF, TARGET_ITEM), Ok(1));
+            assert_eq!(sim.world.item_count(FormId::PLAYER_REF, PART_ITEM), Ok(1));
+        }
+
+        world.resource_mut::<repair::PipRepair>().0 = None;
+        world.run_system_once(report_menu).unwrap();
+        {
+            let mut state = world.resource_mut::<crate::script::ScriptState>();
+            let rt = state.rt.as_mut().unwrap();
+            assert_eq!(rt.game.menu, Some(menus::INVENTORY));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_CloseTarget"), Some(1.0));
+            assert_eq!(
+                rt.game.run_query("Begin Function {}\nSetFunctionValue (GetMenuTargetRef 1035)\nEnd", RunCtx::default()).unwrap(),
+                XVal::Ref(0)
+            );
+        }
+    }
+
+    #[test]
     fn the_screen_camera_stops_after_a_hidden_warm() {
         use bevy::ecs::system::RunSystemOnce;
         let mut world = World::new();
@@ -1533,6 +2001,53 @@ mod tests {
         p.lower();
         assert!(p.advance(1.0));
         assert_eq!((p.phase, p.clip_time), (Phase::Down, 0.0));
+    }
+
+    #[test]
+    fn custom_pipboy_clip_timing_scales_raise_and_lower_speed() {
+        // Default timing matches vanilla 0.3333 s raise / 0.4000 s lower.
+        let vanilla = PipBoyTiming::default();
+        assert!((vanilla.raise_rate() - 1.0).abs() < 1e-6);
+        assert!((vanilla.lower_rate() - 1.0).abs() < 1e-6);
+
+        // 3x faster custom clip: stop = 0.244444 s, Hit = 0.111111 s.
+        let fast = PipBoyTiming::from_clip(0.0, CLIP_SECONDS / 3.0, Some(HOLD_SECONDS / 3.0));
+        assert!((fast.raise_rate() - 3.0).abs() < 1e-4);
+        assert!((fast.lower_rate() - 3.0).abs() < 1e-4);
+
+        let mut p = PipBoy { timing: fast, ..Default::default() };
+        p.raise();
+        assert!(!p.advance(0.05));
+        assert_eq!(p.phase, Phase::Raising);
+        // Finishes raise in ~0.111 s (well under vanilla 0.333 s).
+        assert!(p.advance(0.07));
+        assert_eq!((p.phase, p.clip_time), (Phase::Up, HOLD_SECONDS));
+
+        p.lower();
+        assert!(!p.advance(0.06));
+        assert_eq!(p.phase, Phase::Lowering);
+        // Finishes lower in ~0.133 s (well under vanilla 0.400 s).
+        assert!(p.advance(0.08));
+        assert_eq!((p.phase, p.clip_time), (Phase::Down, 0.0));
+    }
+
+    #[test]
+    fn malformed_and_tiny_pipboy_clip_timings_are_clamped_safely() {
+        // Zero / reversed / non-finite spans fall back to vanilla defaults without NaN or div-by-zero.
+        assert_eq!(PipBoyTiming::from_clip(0.0, 0.0, None), PipBoyTiming::default());
+        assert_eq!(PipBoyTiming::from_clip(1.0, 0.5, Some(0.2)), PipBoyTiming::default());
+        assert_eq!(PipBoyTiming::from_clip(0.0, f32::NAN, None), PipBoyTiming::default());
+
+        // Very tiny positive clips clamp to MIN_PHASE_SECONDS and stay finite.
+        let tiny = PipBoyTiming::from_clip(0.0, 0.002, Some(0.001));
+        assert_eq!(tiny.raise_seconds, MIN_PHASE_SECONDS);
+        assert_eq!(tiny.lower_seconds, MIN_PHASE_SECONDS);
+        assert!(tiny.raise_rate().is_finite() && tiny.lower_rate().is_finite());
+
+        // Missing or out-of-range Hit falls back to the vanilla split ratio of the clip.
+        let no_hit = PipBoyTiming::from_clip(0.0, CLIP_SECONDS / 2.0, None);
+        assert!((no_hit.raise_seconds - HOLD_SECONDS / 2.0).abs() < 1e-5);
+        assert!((no_hit.lower_seconds - (CLIP_SECONDS - HOLD_SECONDS) / 2.0).abs() < 1e-5);
     }
 
     /// Under `--menu-pause original` the inventory stops the virtual clock: the Pip-Boy

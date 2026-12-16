@@ -40,10 +40,7 @@ fn authored_save(path: &Path) -> Vec<u8> {
     let refs = Box::leak(Box::new(fnv_sim::RefTable::build(&lo, &schema)));
     let data = Box::leak(Box::new(fnv_game::GameData::build(&lo, &schema, fnv_script::FunctionTable::load(&functions).unwrap(), &json, refs)));
     let game = fnv_game::Game::new(data, fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()), fnv_game::GameConfig::default());
-    let body = nvf_play::save::SaveBody {
-        format: nvf_play::save::BODY_FORMAT.into(), game: game.snapshot(),
-        engine: nvf_play::save::EngineSnapshot { format: nvf_play::save::ENGINE_FORMAT.into(), ..Default::default() },
-    };
+    let body = nvf_play::save::SaveBody::new(game.snapshot(), nvf_play::save::EngineSnapshot::new());
     let mut header = fnv_save::SaveHeader::new(fnv_save::SaveKind::Auto);
     header.player_name = "Authored living recovery sentinel".into();
     header.place.feet = [123.0, -45.0, 67.0];
@@ -144,7 +141,7 @@ fn unaided_successor_child() {
     let pending = crate::start_from_save(&parsed.load.clone().unwrap(), &opened, &mut parsed, None).unwrap();
     assert_eq!(pending.path.canonicalize().unwrap(), selected);
     assert_eq!(parsed.heading, 81.0);
-    assert_eq!(parsed.hour, 13.0);
+    assert_eq!(parsed.hour, Some(13.0));
     assert_eq!(parsed.pos.as_deref(), Some(format!("123,-45,{}", 67.0 + nvf_play::player::EYE_HEIGHT).as_str()));
     let (header, body, _) = nvf_play::save::read_for_load(&selected, &[]).unwrap();
     assert_eq!(header.player_name, "Authored living recovery sentinel");

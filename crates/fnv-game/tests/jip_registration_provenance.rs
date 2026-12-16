@@ -17,6 +17,9 @@ use std::{collections::BTreeMap, sync::{Arc, Mutex, OnceLock}};
 use tracing::{field::{Field, Visit}, Event, Subscriber};
 use tracing_subscriber::{layer::{Context, Layer}, prelude::*};
 
+#[path = "jip_registration_provenance/main_loop_session.rs"]
+mod main_loop_session;
+
 const REGISTRAR: u32 = 0x900;
 const CALLBACK: u32 = 0x901;
 const OUTER: u32 = 0x902;
@@ -314,7 +317,7 @@ fn actual_source_provenance_preserves_the_unusable_error_gate_and_neighbor_frequ
     let errors: Vec<_> = g.events.iter().filter_map(|event| match &event.kind {
         EventKind::ScriptError { unit, error } => Some((unit.as_str(), error.as_str())), _ => None,
     }).collect();
-    assert_eq!(errors, [("JIP hit handler", "0x00000000 is not a function script")]);
+    assert_eq!(errors, [("JIP hit handler (0x00000000)", "0x00000000 is not a function script")]);
 }
 
 #[test]

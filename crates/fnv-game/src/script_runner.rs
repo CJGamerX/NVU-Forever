@@ -21,9 +21,19 @@ use crate::data::Compiled;
 use fnv_script::vm::XVal;
 use std::collections::HashMap;
 
+/// Where CompileScript reads user-defined functions from.
+pub const UDF_FOLDER: &str = "nvse\\user_defined_functions";
+
 /// The folder under Data the files are read from [documented: RegisterSRScript, "relative
 /// to ..\Data\NVSE\plugins\scripts\"].
 pub const FOLDER: &str = "nvse\\plugins\\scripts";
+
+/// Step budget for one-shot Script Runner files (`gr_`, `gl_`, `gn_`, `ln_`, `gx_`)
+/// [design: startup/load scripts routinely iterate all 30,000–60,000+ loaded `CELL`,
+/// `LIGH`, or item forms in a single finite loop (~160k–1.5M+ VM statements on FNV/TTW),
+/// exceeding the 100,000-statement per-frame guard while still bounding runaway infinite
+/// loops cleanly].
+pub const SCRIPT_RUNNER_MAX_STEPS: u64 = 5_000_000;
 
 /// A file that takes this long to compile and run is named in the log [engineering choice:
 /// 219 files of Nuclear Sunset held the loading screen ~80 s on 2026-11-25 (log
@@ -107,6 +117,14 @@ struct SrFile {
     prefix: Prefix,
 }
 
+/// One user-defined-function file compiled without running (`Game::compile_udf_files`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdfRow {
+    pub path: String,
+    /// The functions it calls that nothing knows, or what the compiler said.
+    pub result: Result<Vec<String>, String>,
+}
+
 /// What one file did at a moment, for the engine's log and the tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SrRun {
@@ -149,13 +167,18 @@ impl SrState<'_> {
     }
 }
 
+/// Realtime Pip-Boy Map's Script Runner file [documented: Realtime Pip-Boy Map, installed
+/// `Data\NVSE\plugins\scripts\ln_RealtimePipBoyMap.txt`; no DLL or source code consulted].
+const REALTIME_PIP_BOY_MAP: &str = "ln_RealtimePipBoyMap.txt";
+
 fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
 impl<'a> Game<'a> {
-    /// Run the Script Runner files of `m`: the folder's, in the order of their names
-    /// [hypothesis: the order is not documented], then the registered ones in the order
+    /// Run the Script Runner files of `m`: first the folder's matching `ln_` files, then
+    /// its other matching files, case-insensitive by name within each group. Then run
+    /// the registered ones in the order
     /// they were registered; a file registered while the Restart files run, with the gr_
     /// prefix, runs after them [hypothesis]. A file that does not compile is skipped and
     /// traced (`Skipped`), as are the errors of one that runs; nothing here stops the game.
@@ -173,15 +196,27 @@ impl<'a> Game<'a> {
         if !self.sr_has_files_for(m) {
             return Vec::new();
         }
+        let mut listed: Vec<_> = self.sr.files.iter().flatten()
+            .filter(|f| f.prefix.runs_at(m)).cloned().collect();
+        // The list is already alphabetical. Stable sorting moves ln_ ahead of gn_/gl_.
+        listed.sort_by_key(|f| f.prefix != Prefix::LoadOrNew);
+        let mut listed = listed.into_iter();
         self.sr.running = Some(m);
         let mut runs = Vec::new();
         let mut i = 0;
         loop {
-            let listed = self.sr.files.as_ref().map_or(0, Vec::len);
-            let file = if i < listed { self.sr.files.as_ref().map(|f| f[i].clone()) } else { self.sr.registered.get(i - listed).cloned() };
+            let file = listed.next().or_else(|| {
+                let file = self.sr.registered.get(i).cloned();
+                i += 1;
+                file
+            });
             let Some(file) = file else { break };
-            i += 1;
             if !file.prefix.runs_at(m) {
+                continue;
+            }
+            if let Some(why) = self.sr_withheld(&file.path) {
+                self.emit(crate::trace::EventKind::Skipped { unit: format!("Script Runner {}", file.path), what: why.into() });
+                runs.push(SrRun { path: file.path, result: Err(why.into()) });
                 continue;
             }
             let started = std::time::Instant::now();
@@ -222,6 +257,14 @@ impl<'a> Game<'a> {
         self.run_script_runner(Moment::Exit)
     }
 
+    /// Why a file is left unrun, when it is: Realtime Pip-Boy Map's file while this tree
+    /// withheld the window override it is written for
+    /// ([`crate::ui_loading::realtime_pip_boy_map_withheld`]) [design].
+    fn sr_withheld(&self, path: &str) -> Option<&'static str> {
+        (file_name(path).eq_ignore_ascii_case(REALTIME_PIP_BOY_MAP) && crate::ui_loading::realtime_pip_boy_map_withheld(&self.ui_tree))
+            .then_some("Realtime Pip-Boy Map's Modern Minimap override is withheld (Depth Resolve unavailable)")
+    }
+
     /// Whether any discovered or registered Script Runner file matches `m`.
     fn sr_has_files_for(&self, m: Moment) -> bool {
         self.sr.files.iter().flatten().chain(&self.sr.registered).any(|f| f.prefix.runs_at(m))
@@ -233,6 +276,33 @@ impl<'a> Game<'a> {
         self.sr_list();
         let files: Vec<String> = self.sr.files.iter().flatten().map(|f| f.path.clone()).collect();
         files.into_iter().map(|path| SrRun { result: self.sr_unit(&path).map(|_| ()), path }).collect()
+    }
+
+    /// Compile every loose file under `nvse\user_defined_functions` as CompileScript does,
+    /// without running any (`fnvtool ext script-runner --udf`): each file with the
+    /// functions it calls that nothing knows, or what the compiler said.
+    pub fn compile_udf_files(&mut self) -> Vec<UdfRow> {
+        let mut rows = Vec::new();
+        for rel in crate::mod_files::files_under(UDF_FOLDER) {
+            let Some(bytes) = crate::mod_files::read_data_file(&format!("{UDF_FOLDER}\\{rel}")) else {
+                rows.push(UdfRow { path: rel, result: Err("the file could not be read".into()) });
+                continue;
+            };
+            let src = std::str::from_utf8(&bytes).map_or_else(|_| fnv_util::text::decode(&bytes), str::to_owned);
+            let result = self.compile_statements(&src, &format!("UDF\\{rel}"), "UDF").map(|(_, warnings)| {
+                let mut unknown: Vec<String> = Vec::new();
+                for w in warnings {
+                    if let Some(n) = w.strip_prefix("unknown function: ") {
+                        if !unknown.iter().any(|u| u.eq_ignore_ascii_case(n)) {
+                            unknown.push(n.to_string());
+                        }
+                    }
+                }
+                unknown
+            });
+            rows.push(UdfRow { path: rel, result });
+        }
+        rows
     }
 
     /// The folder's files with a known prefix, by name, read once a game.
@@ -259,8 +329,18 @@ impl<'a> Game<'a> {
             Some(bytes) => {
                 let src = std::str::from_utf8(&bytes).map_or_else(|_| fnv_util::text::decode(&bytes), str::to_owned);
                 self.compile_statements(&src, &format!("ScriptRunner\\{path}"), "SR").map(|(unit, warnings)| {
-                    for warning in warnings {
-                        tracing::warn!(script = path, %warning, "script runner: compilation warning");
+                    // The names the compiler added are one line a file (each at debug);
+                    // every other warning its own WARN line.
+                    let added = AddedNames::of(&warnings);
+                    for warning in &warnings {
+                        if AddedNames::is_added(warning) {
+                            tracing::debug!(script = path, %warning, "script runner: compilation warning");
+                        } else {
+                            tracing::warn!(script = path, %warning, "script runner: compilation warning");
+                        }
+                    }
+                    if let Some(summary) = added.summary() {
+                        tracing::info!(script = path, %summary, "script runner: names the compiler added");
                     }
                     unit
                 })
@@ -299,6 +379,59 @@ impl<'a> Game<'a> {
     }
 }
 
+/// The compiler's notes that a file's source used a name it then added: a reference
+/// ("reference added: Form(N) as Name") or a variable ("variable added: name"), as
+/// `Game::compile_statements` words them. script-compiler.md §6 counts them as warnings,
+/// and its 2026-11-17 note calls them informational, not faults of the file
+/// [documented: docs/spec-notes/script-compiler.md]. One log line a file gives their
+/// counts and first names [design: about 5,300 such WARN lines at one 300+ plugin list's
+/// start hid the other warnings, observed in that run's log].
+#[derive(Debug, Default, PartialEq)]
+struct AddedNames<'w> {
+    refs: Vec<&'w str>,
+    vars: Vec<&'w str>,
+}
+
+/// How many names of each kind the line shows [design].
+const ADDED_SHOWN: usize = 3;
+const REF_ADDED: &str = "reference added: ";
+const VAR_ADDED: &str = "variable added: ";
+
+impl<'w> AddedNames<'w> {
+    fn is_added(warning: &str) -> bool {
+        warning.starts_with(REF_ADDED) || warning.starts_with(VAR_ADDED)
+    }
+
+    fn of(warnings: &'w [String]) -> Self {
+        let mut out = Self::default();
+        for w in warnings {
+            if let Some(r) = w.strip_prefix(REF_ADDED) {
+                out.refs.push(r);
+            } else if let Some(v) = w.strip_prefix(VAR_ADDED) {
+                out.vars.push(v);
+            }
+        }
+        out
+    }
+
+    /// "2 references added (Form(20) as player, ...), 1 variable added (x)", the kinds
+    /// with none left out; `None` with neither.
+    fn summary(&self) -> Option<String> {
+        let part = |names: &[&str], one: &str, many: &str| -> Option<String> {
+            if names.is_empty() {
+                return None;
+            }
+            let mut shown = names.iter().take(ADDED_SHOWN).copied().collect::<Vec<_>>().join(", ");
+            if names.len() > ADDED_SHOWN {
+                shown.push_str(", ...");
+            }
+            Some(format!("{} {} added ({shown})", names.len(), if names.len() == 1 { one } else { many }))
+        };
+        let parts: Vec<String> = [part(&self.refs, "reference", "references"), part(&self.vars, "variable", "variables")].into_iter().flatten().collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+}
+
 /// The Script Runner's script function.
 pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVal, String>> {
     match name {
@@ -315,7 +448,36 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
 
 #[cfg(test)]
 mod tests {
-    use super::{Moment, Prefix};
+    use super::{AddedNames, Moment, Prefix};
+
+    #[test]
+    fn added_names_are_one_summary_and_other_warnings_stay_apart() {
+        let warnings: Vec<String> = [
+            "reference added: Form(20) as player",
+            "variable added: iCount",
+            "line too long: 600 characters",
+            "reference added: Form(4660) as MadeUpRef",
+            "variable added: fTimer",
+            "reference added: Form(4661) as OtherRef",
+            "reference added: Form(4662) as FourthRef",
+        ]
+        .map(String::from)
+        .to_vec();
+        let added = AddedNames::of(&warnings);
+        assert_eq!(added.refs, ["Form(20) as player", "Form(4660) as MadeUpRef", "Form(4661) as OtherRef", "Form(4662) as FourthRef"]);
+        assert_eq!(added.vars, ["iCount", "fTimer"]);
+        // Only the added names are folded into the summary; any other warning is its own line.
+        let others: Vec<&String> = warnings.iter().filter(|w| !AddedNames::is_added(w)).collect();
+        assert_eq!(others, ["line too long: 600 characters"]);
+        assert_eq!(
+            added.summary().as_deref(),
+            Some("4 references added (Form(20) as player, Form(4660) as MadeUpRef, Form(4661) as OtherRef, ...), 2 variables added (iCount, fTimer)")
+        );
+        let one = vec!["variable added: x".to_string()];
+        assert_eq!(AddedNames::of(&one).summary().as_deref(), Some("1 variable added (x)"));
+        let none = vec!["line too long: 600 characters".to_string()];
+        assert_eq!(AddedNames::of(&none).summary(), None);
+    }
 
     #[test]
     fn prefixes_and_their_moments() {

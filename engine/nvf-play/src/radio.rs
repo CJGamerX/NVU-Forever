@@ -173,6 +173,13 @@ pub struct RadioSound {
 const METER_SAMPLES: u32 = 2048;
 
 impl RadioSound {
+    #[cfg(test)]
+    pub(crate) fn test_tone() -> Self {
+        // Mono 8 kHz PCM WAV with two samples, opened through the real radio decoder.
+        let wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x04\0\0\0\x01\0\xff\xff";
+        Self::new(Arc::from(&wav[..]), 0.0, false).unwrap().0
+    }
+
     fn new(bytes: Arc<[u8]>, start: f64, looping: bool) -> Option<(RadioSound, Arc<AtomicU32>)> {
         let d = open(&bytes)?;
         let level = Arc::new(AtomicU32::new(0));
@@ -375,11 +382,14 @@ enum Track {
 /// Something sounding.
 struct Playing {
     entity: Entity,
+    file: String,
     level: Arc<AtomicU32>,
     meter: Arc<AtomicU32>,
     track: Track,
     /// A song (a response with a sound form), not talk or a loop.
     song: bool,
+    /// Whether this audio came from ITR's injected track queue.
+    injected: bool,
     /// The station (base) it plays.
     station: u32,
 }
@@ -673,6 +683,7 @@ fn pipboy_controls(
     mut radio: ResMut<Radio>,
     places: Option<Res<RadioPlaces>>,
     mut script: ResMut<ScriptState>,
+    (capture, live_tool): (Option<Res<crate::bindings::KeyboardCapture>>, Option<Res<crate::live_tool::LiveTool>>),
 ) {
     let keys = keys.snapshot();
     let (Some(places), Some(rt)) = (places, script.rt.as_mut()) else { return };
@@ -695,7 +706,9 @@ fn pipboy_controls(
     }
     let radio = &mut *radio;
     let mut steps: Vec<(RadioAid, &str)> = Vec::new();
-    if *state.get() == PlayState::Playing && !locks.is_some_and(|l| l.pipboy) {
+    // Not while a text field has the keys or a live tool holds the controls.
+    let held = capture.is_some_and(|c| c.0) || live_tool.is_some_and(|t| t.holds());
+    if *state.get() == PlayState::Playing && !locks.is_some_and(|l| l.pipboy) && !held {
         if keys.just_pressed(KeyCode::BracketRight) {
             steps.push((RadioAid::Next, "key"));
         }
@@ -785,6 +798,7 @@ fn play(
     // The sinks held with the radios: not those fading out after a stop (audio_out).
     (sinks, mut placed): (Query<&AudioSink, (With<RadioEntity>, Without<Retiring>)>, Query<&mut SoundAt, With<RadioEntity>>),
     (tweaks, second): (Option<Res<crate::tweaks::TweakSettings>>, Option<Res<SecondListener>>),
+    mut pipeline: Option<ResMut<crate::audio_decide::AudioPipeline>>,
 ) {
     let second = second.as_deref();
     // The player's tweak turns the radio down in a conversation [design: docs/design/tweaks.md].
@@ -1093,7 +1107,7 @@ fn play(
 
     let mut sounding: HashSet<u32> = HashSet::new();
     let cover_now = std::time::Instant::now();
-    for w in &wants {
+    for w in &mut wants {
         let gain = w.level * volume;
         sounding.insert(w.key);
         // A radio at a place, heard at the listener (`crate::sound_cover`).
@@ -1131,14 +1145,51 @@ fn play(
         };
         level.store(gain.to_bits(), Ordering::Relaxed);
         let meter = sound.meter.clone();
+        let sound_id = crate::audio_decide::next_sound_id();
+        let radio_info = crate::audio_decide::SoundInfo {
+            id: sound_id,
+            form: Some(fnv_sim::FormId(w.station)),
+            path: w.path.clone(),
+            category: "radio".to_string(),
+            source: None,
+            position: w.at,
+            looping,
+            reverb_control: 100,
+            min_distance: 0.0,
+            max_distance: 1500.0,
+            distance_gain: gain,
+        };
+        let radio_params = crate::audio_decide::decide(
+            &radio_info,
+            &crate::audio_decide::DecideCtx {
+                room_preset: sfx.room_reverb.clone(),
+                room_wet_scale: sfx.room_reverb_wet_scale,
+                reverb_enabled: settings.reverb,
+                voice_reverb_enabled: false,
+                occlusion_muffle: 0.0,
+                is_voice: false,
+                is_placed: w.at.is_some(),
+                skip_reverb: true,
+                initial_decision: None,
+                category_rules: pipeline.as_deref().map(|p| &p.category_rules),
+            },
+        );
         let entity = match w.at {
             // Panned where the receiver or actor is (`crate::sfx`).
             Some(at) => {
                 let at = SoundAt::new(at, Some(&player), second);
-                let handle = panned.add(Panned::new(sound, at.pan.clone()));
-                commands.spawn((AudioPlayer::<Panned<RadioSound>>(handle), PlaybackSettings::DESPAWN, at, RadioEntity, SoundCategory::Radio)).id()
+                let ctrl = at.pan.clone();
+                let handle = panned.add(Panned {
+                    reverb: radio_params.reverb.clone(),
+                    ..Panned::new(sound, ctrl.clone())
+                });
+                let e = commands.spawn((AudioPlayer::<Panned<RadioSound>>(handle), PlaybackSettings::DESPAWN, at, RadioEntity, SoundCategory::Radio, crate::audio_decide::SoundEntityId(sound_id))).id();
+                if let Some(pipe) = pipeline.as_deref_mut() {
+                    pipe.register_started(e, radio_info, ctrl, &radio_params, false);
+                }
+                e
             }
-            None => commands.spawn((AudioPlayer::<RadioSound>(assets.add(sound)), PlaybackSettings::DESPAWN, RadioEntity, SoundCategory::Radio)).id(),
+            None => commands.spawn((AudioPlayer::<RadioSound>(assets.add(sound)), PlaybackSettings::DESPAWN, RadioEntity, SoundCategory::Radio, crate::audio_decide::SoundEntityId(sound_id))).id(),
         };
         let who = match w.key {
             PIPBOY => "the Pip-Boy".to_string(),
@@ -1167,7 +1218,10 @@ fn play(
         if looping {
             radio.loops += 1;
         }
-        radio.playing.insert(w.key, Playing { entity, level, meter, track: w.track.clone(), song: w.response.is_some_and(|(_, _, song)| song), station: w.station });
+        radio.playing.insert(w.key, Playing {
+            entity, level, meter, file: std::mem::take(&mut w.path), track: w.track.clone(),
+            song: w.response.is_some_and(|(_, _, song)| song), injected: false, station: w.station,
+        });
     }
     // The Pip-Boy station's loudness as played, for the exit summary (#1077).
     if let Some((song, loud)) = radio.playing.get(&PIPBOY).map(|p| (p.song, f32::from_bits(p.meter.load(Ordering::Relaxed)) * f32::from_bits(p.level.load(Ordering::Relaxed)))).filter(|(_, l)| *l > 0.0) {
@@ -1192,6 +1246,15 @@ fn play(
     // tweak at 0, or the station all static.
     let muted = volume <= 0.0 || radio_volume <= 0.0 || pip_share.is_some_and(|s| s >= 1.0);
     let line_gain = pipboy_line_gain(&radio.playing, tuned, radio_volume);
+    if !held {
+        let active_tuning = tuned.filter(|_| !muted && table.is_none());
+        let track = if settings.play && volume > 0.0 {
+            active_radio_track(&rt.game, active_tuning, &places.station_ref, &wants, &radio.playing, radio_volume)
+        } else {
+            None
+        };
+        with_world(rt, &mut sim, |rt| rt.game.report_itr_radio_track(track));
+    }
     radio.pipboy_line_at = pipboy_line_seen(radio.pipboy_line_at, tuned.map(|(s, _)| s), line_gain, muted, now);
     radio.pipboy_playing = pipboy_holds_music(tuned.map(|(s, _)| s), held, radio_volume, radio.pipboy_line_at, now);
     for sink in &sinks {
@@ -1201,6 +1264,42 @@ fn play(
             _ => {}
         }
     }
+}
+
+/// Prefer the Pip-Boy's audible programme, then the table radio, then the
+/// lowest audible receiver ID. Ignore the Pip-Boy's separate static channel.
+/// A muted Radio category silences every receiver.
+fn active_radio_track<'a>(
+    game: &fnv_game::Game,
+    tuned: Option<(FormId, u32)>,
+    stations: &HashMap<u32, u32>,
+    wants: &[Want],
+    playing: &'a HashMap<u32, Playing>,
+    radio_volume: f32,
+) -> Option<(FormId, FormId, &'a str, bool)> {
+    if radio_volume <= 0.0 {
+        return None;
+    }
+    let (want, station, played) = wants.iter().filter_map(|w| {
+        let played = playing.get(&w.key)?;
+        if w.level <= 0.0 || w.key == PIPBOY_STATIC || played.track != w.track {
+            return None;
+        }
+        let station = if w.key == PIPBOY {
+            tuned.filter(|&(_, base)| base == w.station && (w.response.is_some() || played.injected))?.0
+        } else {
+            FormId(*stations.get(&w.station)?)
+        };
+        Some((w, station, played))
+    }).min_by_key(|(w, _, _)| (w.key != PIPBOY, w.key != TABLE, w.key))?;
+    let form = want.response.map_or(FormId(0), |(info, response, song)| {
+        if song {
+            game.data.infos.get(&info).and_then(|d| d.responses.get(response)).and_then(|r| r.sound).unwrap_or(info)
+        } else {
+            info
+        }
+    });
+    Some((station, form, played.file.as_str(), played.injected))
 }
 
 /// The level the Pip-Boy plays a line or song of the station it is tuned to (`tuned`:
@@ -1342,6 +1441,8 @@ pub const RECEIVED_SAVE_HOOK: crate::save::SaveHook = crate::save::SaveHook {
 
 #[cfg(test)]
 mod tests {
+    mod itr_track_tests;
+
     use super::*;
 
     /// A skipped line is put on its last part with that part's time run out at once.
@@ -1432,10 +1533,12 @@ mod tests {
     fn playing_line(station: u32, level: f32) -> Playing {
         Playing {
             entity: Entity::PLACEHOLDER,
+            file: "radio/a.wav".into(),
             level: Arc::new(AtomicU32::new(level.to_bits())),
             meter: Arc::new(AtomicU32::new(0)),
             track: Track::Line { info: FormId(1), part: 0 },
             song: true,
+            injected: false,
             station,
         }
     }

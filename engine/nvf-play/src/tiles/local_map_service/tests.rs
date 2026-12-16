@@ -677,3 +677,133 @@ fn external_sink_write_racing_rebind_restores_unmodified_filename_without_clobbe
     );
     assert!(runtime.get(&first_name).is_none());
 }
+
+#[test]
+fn engine_outline_matches_sample_ray_without_refreshing_actor_volumes() {
+    use bevy::tasks::{ComputeTaskPool, TaskPoolBuilder};
+    use fnv_phys::{Filter, HitVolume, Owner};
+
+    ComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(4).build());
+    let mut phys = PhysState::default();
+    let feet = [128.0, 128.0, 0.0];
+    let cell = phys.cell_at(feet);
+    phys.cells.insert(cell, Default::default());
+    let side = fnv_world::land::SIDE;
+    phys.world.add_terrain((0, 0), &vec![12.5; side * side]);
+    let actor = |x| HitVolume { feet: [x, 128.0, 0.0], radius: 24.0, height: 128.0, dead: false };
+    phys.world.set_actor_volume(42, actor(128.0));
+    phys.world.update_queries();
+    let before = phys.world.refresh_stats().refreshes;
+    phys.world.set_actor_volume(42, actor(192.0));
+
+    let player = Player { heading: 0.0, pitch: 0.0, eye_height: 128.0, feet, body_eye: None, body_view: None, placed: None };
+    let loc = Location { world: 1, interior: None };
+    let mut lands = HashMap::new();
+    let mut land_world = None;
+    {
+        let mut provider = EngineProvider::new(Some(&mut phys), None, Some(&loc), Some(&player), None, None, &mut lands, &mut land_world);
+        assert!(matches!(provider.state(), ProviderState::Ready(_)));
+        let new_outline = || Outline {
+            key: (loc.interior, loc.world, [0; 3]),
+            origin: [-512.0, 512.0],
+            step: 64.0,
+            size: [19, 19],
+            interior: false,
+            feet: feet[2],
+            heights: Vec::new(),
+            preseeded: Vec::new(),
+            image: None,
+        };
+        let mut expected = new_outline();
+        let mut actual = new_outline();
+        expected.advance(usize::MAX, |p, reach| provider.sample_ray(p, reach));
+        for count in [128, 129, usize::MAX] {
+            provider.sample_outline(&mut actual, count);
+        }
+        assert!(actual.done());
+        assert!(actual.heights.iter().any(Option::is_some));
+        assert!(actual.heights.iter().any(Option::is_none));
+        for (actual, expected) in actual.heights.iter().zip(&expected.heights) {
+            assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+        }
+    }
+
+    assert_eq!(phys.world.refresh_stats().refreshes, before);
+    let hit = phys.world.queries().ray([192.0, 128.0, 200.0], [0.0, 0.0, -1.0], 200.0, &Filter::default()).unwrap();
+    assert!(matches!(hit.owner, Owner::Actor { form_id: 42, .. }));
+    assert_eq!(phys.world.refresh_stats().refreshes, before + 1);
+}
+
+/// #7555 (GAP-0178): an equal-size refresh `touch`es the bound name, and every way that
+/// name's entry goes (release, an external sink write, a new session) takes the binding with
+/// it, so a refresh never touches a name with no entry. Driven through `tick` only: each
+/// completed refresh moves the runtime pictures' revision (the HUD cache key's
+/// `runtime_rev`) by exactly one, on an entry that is there.
+#[test]
+fn an_equal_size_refresh_only_touches_a_bound_name_that_still_has_its_entry() {
+    let (mut ui, _) = load_ui(&menu_xml(""));
+    let mut service = LocalMapService::default();
+    let id = RecipientId::new("touch_map").unwrap();
+    service.register(panel_config("touch_map")).unwrap();
+    let mut runtime = RuntimeImages::default();
+    let mut images = Assets::<Image>::default();
+    let epoch = SessionEpoch { load_epoch: 0, tree: ui.screen() };
+
+    let bound = |service: &mut LocalMapService, ui: &mut Ui, runtime: &mut RuntimeImages, images: &mut Assets<Image>, provider: &mut SyntheticProvider, epoch: SessionEpoch, after: u64| {
+        for _ in 0..64 {
+            service.tick(epoch, ui, provider, runtime, images);
+            if let RecipientDiagnostic::Bound { image_name, revision, .. } = service.diagnostic(&id) {
+                if revision > after {
+                    return (image_name, revision);
+                }
+            }
+        }
+        panic!("no new binding, last {:?}", service.diagnostic(&id));
+    };
+
+    let mut floor_0 = SyntheticProvider::interior(1, [0.0, 0.0, 0.0], 1);
+    let (name, first) = bound(&mut service, &mut ui, &mut runtime, &mut images, &mut floor_0, epoch, 0);
+    let size = runtime.stamp(&name).unwrap().size;
+
+    // Equal-size refreshes (another floor, then back): the same name, touched in place.
+    let mut last = first;
+    for feet in [300.0, 0.0] {
+        let before = runtime.revision();
+        let mut provider = SyntheticProvider::interior(1, [0.0, 0.0, feet], 1);
+        let (again, revision) = bound(&mut service, &mut ui, &mut runtime, &mut images, &mut provider, epoch, last);
+        assert_eq!(again, name, "equal size keeps the name");
+        let stamp = runtime.stamp(&name).expect("the touched name still has its entry");
+        assert_eq!((stamp.size, stamp.revision), (size, revision));
+        assert_eq!(runtime.revision(), before + 1, "one completed refresh, one revision");
+        assert_eq!(runtime.revision(), revision, "the touch landed on the entry");
+        last = revision;
+    }
+
+    // An external write to a sink unbinds: the name goes together with the binding, and the
+    // next refresh gives a fresh name (set), never a touch of the removed one.
+    ui.set_float("OwnedHud/Panel/_OriginX", 4242.0);
+    ui.update();
+    let mut floor_2 = SyntheticProvider::interior(1, [0.0, 0.0, 300.0], 1);
+    for _ in 0..64 {
+        service.tick(epoch, &mut ui, &mut floor_2, &mut runtime, &mut images);
+        if matches!(service.diagnostic(&id), RecipientDiagnostic::CompletedUnbound { .. }) {
+            break;
+        }
+    }
+    assert!(matches!(service.diagnostic(&id), RecipientDiagnostic::CompletedUnbound { reason: BindFailure::SinkChanged, .. }));
+    assert!(runtime.get(&name).is_none());
+    let removed_at = runtime.revision();
+    // The next session binds again (the external write stays the script's).
+    ui.set_float("OwnedHud/Panel/_ForceUpdate", 1.0);
+    ui.update();
+    let next = SessionEpoch { load_epoch: 1, tree: ui.screen() };
+    let (fresh, revision) = bound(&mut service, &mut ui, &mut runtime, &mut images, &mut floor_0, next, removed_at);
+    assert_ne!(fresh, name);
+    assert!(runtime.get(&name).is_none() && runtime.get(&fresh).is_some());
+    assert_eq!(runtime.revision(), revision);
+
+    // A name with no entry is not a change: touching it leaves the revision.
+    let before = runtime.revision();
+    assert!(!runtime.touch(&name));
+    assert_eq!(runtime.revision(), before);
+}

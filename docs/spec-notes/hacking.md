@@ -38,6 +38,14 @@ lock data (XLOC). 342 DNAM are 4 bytes, 2 are 3 (no unused byte).
 NOTE: TNAM is the text of a text note (DATA 1) or a topic of a voice note [documented:
 xEdit union]; kept as bytes in the schema and read by type in `GameData::notes`.
 
+[observed: Hard Luck Blues, #5321] A `fnvtool esm decode` record read of
+`FalloutNV.esm` from Fallout: New Vegas 1.4.0.525 Steam Ultimate Edition shows
+REFR `0x0013E318` with `NAME` pointing to TERM `0x0015A35B`
+(`V34MasterOverrideTerminal`). The terminal's `DNAM` has difficulty Requires Key
+and its `PNAM` points to NOTE `0x0013A727` (`V34OverseerPassword`).
+[design] Both walkthrough routes use `player.AddNote V34OverseerPassword` to stand
+in for collecting that note before the override sequence.
+
 ## 2. The hacking screen
 
 [documented: hacking_menu.xml] Font 5 (`fixedsys_comp_uniform_width`, every character
@@ -270,8 +278,15 @@ words (§8) are NVForever's own and are shown in the chosen language (`lang/READ
   script) runs the block instead of opening; ShowHackingMiniGame; Lock / Unlock and
   GetLocked / GetLockLevel on terminals (they use the reference's lock data, which
   terminals do not have); the hacking XP (`iXPRewardHackComputer*` are in the plugins);
-  the typing-out's sounds (the typing itself, §7); image notes; the Alternate Colors and Hide Welcome
-  flags; saving which terminals were hacked.
+  the typing-out's sounds (the typing itself, §7); the Alternate Colors flag; saving which
+  terminals were hacked.
+- An image note (NOTE DATA 2 "Image") chosen from the menu shows its picture (XNAM, under
+  `textures\`) on the screen instead of its name, as large as fits under the welcome text,
+  centred, in the screen's colour; with the terminal's "Hide Welcome Text when displaying
+  Image" flag the welcome text and its separator are left off and the picture stands under
+  the header [documented: the flag's name, xEdit TERM DNAM; design: size, place, tint;
+  observer check `docs/handoff/observer-checks/6147-terminal-image-note.md`]. A picture
+  that cannot be read leaves the note's name, as before (#6147).
 
 ## 7. Drawing and keys
 

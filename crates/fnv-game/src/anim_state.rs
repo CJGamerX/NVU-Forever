@@ -260,6 +260,11 @@ fn is_reload_action(action: Option<AnimAction>) -> bool {
 }
 
 impl Game<'_> {
+    /// Drain Code Mods 0.2 Phase 2B reload/jam events captured at `set_anim_state`.
+    pub fn take_codemod_reload_events(&mut self) -> Vec<(FormId, FormId, bool)> {
+        std::mem::take(&mut self.other.codemod_reload_events)
+    }
+
     /// The engine tells what an actor's body does now (every frame, for the actors it
     /// draws and the player). Entering a reload action (`Reload` or `ReloadOpen`) from a
     /// non-reload action fires JIP's `SetOnReloadWeaponEventHandler` event once per
@@ -285,6 +290,9 @@ impl Game<'_> {
                 .or_else(|| self.extra.get(&actor).and_then(|e| e.held_weapon));
             if let Some(weapon) = weapon {
                 self.weapon_reloaded(actor, weapon);
+                if self.other.codemod_reload_events.len() < 256 {
+                    self.other.codemod_reload_events.push((actor, weapon, enter_jam));
+                }
             }
         }
         if next_action != prev_action {
@@ -375,7 +383,7 @@ pub fn is_player_action_active(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Val
         4 => yes(s.is_some_and(|s| s.throwing && s.mine)),
         9 => {
             let sights = s.is_some_and(|s| s.iron_sights);
-            yes(sights && !g.awareness.hunted(FormId::PLAYER_REF))
+            yes(sights && !g.player_in_combat())
         }
         _ => none(),
     }

@@ -39,10 +39,13 @@ page below].
 - SetOnQuestStageEventHandler returns success 0/1. The others return nothing
   [documented: their pages].
 - **Lifetime.** SetOnRagdollEventHandler's registrations are flushed on every game
-  load, so they must be made again after a load [documented: SetOnRagdollEventHandler].
-  For the other events the pages say nothing [hypothesis: the same, as JIP keeps them in
-  memory only; NVForever clears every JIP registration on load and on return to the main
-  menu, matching the one documented case].
+  load, so they must be made again after a load [documented: GECK Wiki
+  SetOnRagdollEventHandler]. Registrations are not written to saves; for the other JIP
+  `SetOn*EventHandler` events, loaded-`SCPT` registrations carry across same-session
+  loads [hypothesis: mods commonly register JIP event handlers inside `GetGameRestarted`
+  blocks that run once per process session, so flushing them on a same-session load drops
+  active mod handlers; design: excludes lambdas, `CompileScript` handles, array filters,
+  and dynamic `0xFF` ref filters].
 
 ## 2. The events
 
@@ -115,6 +118,18 @@ default 3]` [documented: SetGameMainLoopCallback].
   `take_session`/`put_session` handoff) for runtime dispatch errors; direct
   `Game::event_call` registrations without an executing script unit report
   `registrar_kind = "unavailable"`.
+
+- [design] Main-loop registration requires a live lambda or an actual script with a
+  Function block. A non-callable value, unresolved ID, non-function record, or lambda
+  whose defining unit is unavailable is diagnosed before the callback can enter the queue.
+  A rejected addition leaves existing registrations intact.
+- [design] The callback queue is session state outside `GameSnapshot`. Save-file
+  FormID remapping never visits the queue. Missing plugin FormIDs in the save payload
+  use the gone slot, and no callback can be restored from those values directly. During
+  session handoff, a carried callback is diagnosed and dropped if its original function
+  script is unavailable, including if another script occupies the old ID. Authored
+  scripts are matched by record identity. Runtime-compiled scripts require the
+  original compiled unit because their numeric handles and synthetic keys can be reused.
 
 ## 4. Evidence still to get
 

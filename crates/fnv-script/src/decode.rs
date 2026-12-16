@@ -37,9 +37,10 @@ pub mod op {
     pub const X_CONTINUE: u16 = 0x00F5;
     /// NVForever's own expression statement (body: the expression as JSON).
     pub const X_EVAL: u16 = 0x00F6;
-    /// NVForever's own `Label n` / `GoTo n` (body: n as i32).
+    /// NVForever's own `Label n` / `GoTo n` / `GoTo <expr>` (body: n as i32, or JSON XExpr).
     pub const X_LABEL: u16 = 0x00F7;
     pub const X_GOTO: u16 = 0x00F8;
+    pub const X_GOTO_EXPR: u16 = 0x00F9;
 }
 
 /// Something the decoder noticed that is not an unknown encoding: a skip count or block
@@ -219,6 +220,7 @@ impl LoopFrame {
 
 struct Ctx<'t> {
     table: &'t FunctionTable,
+    from_source: bool,
     report: Report,
     stmt: usize,
 }
@@ -339,7 +341,7 @@ fn params_from(
         out.truncate(save.1);
         return false;
     }
-    let enc = opcode.map(|o| table.param_enc(o, k)).unwrap_or(ParamEnc::Value);
+    let enc = opcode.map(|o| table.classic_param_enc(o, k)).unwrap_or(ParamEnc::Value);
     let tries: &[bool] = if enc == ParamEnc::Value && r.peek() == Some(b'r') && matches!(r.peek_at(3), Some(b's' | b'f'))
     {
         &[true, false]
@@ -383,7 +385,7 @@ fn params(c: &mut Ctx<'_>, blob: &[u8], opcode: Option<u16>) -> Option<Vec<Arg>>
     r.i = 2;
     let mut out = Vec::new();
     for k in 0..count as usize {
-        let enc = opcode.map(|o| c.table.param_enc(o, k)).unwrap_or(ParamEnc::Value);
+        let enc = opcode.map(|o| c.table.classic_param_enc(o, k)).unwrap_or(ParamEnc::Value);
         match one_param(&mut r, &enc, false) {
             Some(a) => out.push(a),
             None => break,
@@ -399,8 +401,21 @@ fn params(c: &mut Ctx<'_>, blob: &[u8], opcode: Option<u16>) -> Option<Vec<Arg>>
 
 fn call(c: &mut Ctx<'_>, on: Option<RefIndex>, opcode: u16, blob: &[u8]) -> Call {
     c.report.calls += 1;
-    if c.table.get(opcode).is_none() {
-        c.issue("unknown_opcode", format!("0x{opcode:04X}"));
+    match c.table.get(opcode) {
+        Some(function) if !c.from_source && function.native_decode_deferred => {
+            c.issue("native_decode_deferred", format!("{} (0x{opcode:04X})", function.name));
+            c.report.raw_args += 1;
+            return Call { on, opcode, has_params: true, args: vec![Arg::Raw(blob.to_vec())] };
+        }
+        None if c.table.classic_extender(opcode).is_none() => {
+            c.issue("unknown_opcode", format!("0x{opcode:04X}"));
+            if opcode == 0x40DE || c.table.ext_name(opcode).is_some() {
+                // Preserve known extender payloads whose classic encoding is deferred.
+                c.report.raw_args += usize::from(!blob.is_empty());
+                return Call { on, opcode, has_params: !blob.is_empty(), args: (!blob.is_empty()).then(|| Arg::Raw(blob.to_vec())).into_iter().collect() };
+            }
+        }
+        _ => {}
     }
     let args = params(c, blob, Some(opcode));
     Call { on, opcode, has_params: args.is_some(), args: args.unwrap_or_default() }
@@ -556,6 +571,10 @@ fn piece(c: &mut Ctx<'_>, f: &Flat<'_>) -> Piece {
             let n = i32::from_le_bytes([f.body[0], f.body[1], f.body[2], f.body[3]]);
             Piece::Stmt(if f.opcode == op::X_LABEL { Stmt::Label { n } } else { Stmt::GoTo { n } })
         }
+        op::X_GOTO_EXPR => match serde_json::from_slice(f.body) {
+            Ok(expr) => Piece::Stmt(Stmt::GoToExpr { expr }),
+            Err(_) => raw(c, "unreadable extended statement"),
+        },
         op::X_LOOP if empty => Piece::Loop,
         op::X_BREAK if empty => Piece::Stmt(Stmt::Break),
         op::X_CONTINUE if empty => Piece::Stmt(Stmt::Continue),
@@ -609,8 +628,16 @@ impl Frame {
 
 /// Decode compiled script bytes.
 pub fn decode(bytes: &[u8], table: &FunctionTable) -> Decoded {
+    decode_bytes(bytes, table, false)
+}
+
+pub(crate) fn decode_source(bytes: &[u8], table: &FunctionTable) -> Decoded {
+    decode_bytes(bytes, table, true)
+}
+
+fn decode_bytes(bytes: &[u8], table: &FunctionTable, from_source: bool) -> Decoded {
     let flats = split(bytes);
-    let mut c = Ctx { table, report: Report::default(), stmt: 0 };
+    let mut c = Ctx { table, from_source, report: Report::default(), stmt: 0 };
     let mut prog = Program::default();
     let mut block: Option<(Block, usize, u32, usize)> = None; // block, start stmt, stored len, byte offset after Begin
     let mut stack: Vec<Frame> = Vec::new();
@@ -660,9 +687,48 @@ pub fn decode(bytes: &[u8], table: &FunctionTable) -> Decoded {
         }
     };
 
+    // Blocks opened past `MAX_NESTING` and not yet closed: everything until the outermost
+    // one's close is left out (#7909).
+    let mut skipping = 0usize;
     for (i, f) in flats.iter().enumerate() {
         c.stmt = i;
         let p = piece(&mut c, f);
+        if skipping > 0 {
+            match &p {
+                Piece::If { .. } | Piece::While(_) | Piece::ForEach(_) => {
+                    skipping += 1;
+                    continue;
+                }
+                Piece::EndIf | Piece::Loop => {
+                    skipping -= 1;
+                    continue;
+                }
+                // A block's edge ends what was left out with it.
+                Piece::Begin { .. } | Piece::End => skipping = 0,
+                _ => continue,
+            }
+        }
+        // A block opened inside `MAX_NESTING` open ones is not rebuilt: rebuilt, the tree
+        // would be as deep as the bytes say, and every walk over it (the VM, the checks,
+        // the decompiler, dropping it) recurses once per level, so a unit nested deep
+        // enough would overflow the stack (#7909). It stays one undecoded statement, which
+        // the VM skips with a logged error, and what it holds is left out.
+        let opens = match p {
+            Piece::If { .. } => Some(op::IF),
+            Piece::While(_) => Some(op::X_WHILE),
+            Piece::ForEach(_) => Some(op::X_FOREACH),
+            _ => None,
+        };
+        if let Some(opcode) = opens {
+            let nesting = stack.len() + loops.iter().map(|l| l.ifs.len() + 1).sum::<usize>();
+            if nesting >= crate::MAX_NESTING {
+                c.issue("nested_too_deep", format!("blocks nested deeper than {} levels", crate::MAX_NESTING));
+                c.report.raw_statements += 1;
+                push(&mut stack, &mut loops, &mut block, &mut prog.top, Stmt::Raw { opcode, body: vec![] });
+                skipping = 1;
+                continue;
+            }
+        }
         match p {
             Piece::ScriptName => {
                 if i != 0 || prog.script_name {

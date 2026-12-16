@@ -186,6 +186,34 @@ fn bodies_through_the_view() {
     assert!(g.collision_off(r));
 }
 
+/// The engine's physics, lent for a tick (`fnv_game::phys_ask`): the box's view.
+struct BoxPhysics;
+impl fnv_game::phys_ask::PhysAsk for BoxPhysics {
+    fn view(&self, r: FormId) -> Option<PhysView> {
+        (r == FormId(BOX_REF)).then(box_view)
+    }
+}
+
+#[test]
+fn the_first_question_is_answered_at_once_while_the_engines_physics_is_lent() {
+    // #7900: with the engine's answerer lent (as it is for every script tick), the first
+    // ask reads the real value, not 0 and the value a frame later.
+    let f = fixture();
+    let mut g = game(&f);
+    let first = fnv_game::phys_ask::with_phys(&BoxPhysics, || n(&mut g, "BoxRef.GetCollisionObjLayerType \"Box\""));
+    assert_eq!(first, 4.0);
+    assert!(g.phys_watched().any(|r| r == FormId(BOX_REF)), "and the engine tells it every frame from now on");
+    // The engine's frame view arriving early (a fast machine) or never yet (a slow one)
+    // gives the same answers.
+    let mut fast = game(&f);
+    fast.set_phys_view(FormId(BOX_REF), Some(box_view()));
+    let slow_mass = fnv_game::phys_ask::with_phys(&BoxPhysics, || n(&mut game(&f), "BoxRef.GetRigidBodyMass"));
+    assert_eq!(slow_mass, fnv_game::phys_ask::with_phys(&BoxPhysics, || n(&mut fast, "BoxRef.GetRigidBodyMass")));
+    assert_eq!(slow_mass, 12.0);
+    // A reference the engine says is not in the physics world: nothing, as before.
+    assert_eq!(fnv_game::phys_ask::with_phys(&BoxPhysics, || n(&mut g, "OtherRef.GetRigidBodyMass")), 0.0);
+}
+
 #[test]
 fn ground_materials_and_gravity() {
     let f = fixture();
@@ -264,6 +292,39 @@ fn moves_and_rotations() {
     q(&mut g, "BoxRef.MoveToReticle 1000 0 0 10");
     assert_eq!(g.world.get(FormId(BOX_REF)).unwrap().pos, [0.0, 50.0, 110.0]);
     assert_eq!(n(&mut g, "BoxRef.MoveToReticle 10"), 0.0, "beyond the range");
+    // Explicit maxRange 0 places the reference at the reticle origin (camera) plus offsets,
+    // even when a hit lies further out or when the reticle points at open sky.
+    assert_eq!(n(&mut g, "BoxRef.MoveToReticle 0"), 1.0);
+    assert_eq!(g.world.get(FormId(BOX_REF)).unwrap().pos, [0.0, 0.0, 100.0]);
+    assert_eq!(n(&mut g, "BoxRef.MoveToReticle 0 3 -4 5"), 1.0);
+    assert_eq!(g.world.get(FormId(BOX_REF)).unwrap().pos, [3.0, -4.0, 105.0]);
+    // Omitted maxRange uses 10,000 forward raycast.
+    assert_eq!(n(&mut g, "BoxRef.MoveToReticle"), 1.0);
+    assert_eq!(g.world.get(FormId(BOX_REF)).unwrap().pos, [0.0, 50.0, 100.0]);
+    // Negative finite range casts backward (-dir) up to |range| units.
+    let caster = |from: [f32; 3], to: [f32; 3], kind: fnv_game::ray::CastKind| {
+        assert_eq!(from, [0.0, 0.0, 100.0]);
+        assert_eq!(kind, fnv_game::ray::CastKind::World);
+        if (to[1] - (-100.0)).abs() < 1e-3 {
+            Some(fnv_game::ray::Hit { distance: 68.777, point: [0.0, -68.777, 100.0], form: None, material: None })
+        } else {
+            None
+        }
+    };
+    fnv_game::ray::with_caster(&caster, || {
+        assert_eq!(n(&mut g, "BoxRef.MoveToReticle -100"), 1.0);
+        assert_eq!(g.world.get(FormId(BOX_REF)).unwrap().pos, [0.0, -68.777, 100.0]);
+        assert_eq!(n(&mut g, "BoxRef.MoveToReticle -100 1 2 3"), 1.0);
+        assert_eq!(g.world.get(FormId(BOX_REF)).unwrap().pos, [1.0, -66.777, 103.0]);
+        assert_eq!(n(&mut g, "BoxRef.MoveToReticle -10"), 0.0, "backward cast miss returns 0");
+    });
+    assert_eq!(n(&mut g, "BoxRef.MoveToReticle ((Pow 10 400) - (Pow 10 400))"), 0.0, "NaN rejected");
+    g.senses.reticle = Some(fnv_game::functions::senses::Reticle { start: [12.0, 34.0, 56.0], dir: [0.0, 1.0, 0.0], hit: Some(10_001.0), limb: None });
+    assert_eq!(n(&mut g, "BoxRef.MoveToReticle"), 0.0, "omitted range caps at 10,000");
+    g.senses.reticle = Some(fnv_game::functions::senses::Reticle { start: [12.0, 34.0, 56.0], dir: [0.0, 1.0, 0.0], hit: None, limb: None });
+    assert_eq!(n(&mut g, "BoxRef.MoveToReticle"), 0.0, "omitted range still requires a hit");
+    assert_eq!(n(&mut g, "BoxRef.MoveToReticle 0"), 1.0, "explicit 0 works without a reticle hit");
+    assert_eq!(g.world.get(FormId(BOX_REF)).unwrap().pos, [12.0, 34.0, 56.0]);
 }
 
 fn s_of(g: &mut Game, body: &str) -> String {

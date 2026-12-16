@@ -516,6 +516,7 @@ fn close_container(g: &mut Game) {
 
 /// [`Action::SaveLoad`]: the save's size in bytes.
 fn save_and_load(g: &mut Game) -> Result<usize, String> {
+    g.code_mod_before_save();
     let snap = g.checked_snapshot()?;
     let body = serde_json::to_vec(&snap).map_err(|e| e.to_string())?;
     let bytes = fnv_save::encode(&fnv_save::SaveHeader::new(fnv_save::SaveKind::Quick), &[], &body);
@@ -525,11 +526,13 @@ fn save_and_load(g: &mut Game) -> Result<usize, String> {
     let mut n = Game::restore(g.data, world, g.cfg, &back)?;
     n.world.put_session(g.world.take_session());
     n.put_session(g.take_session());
+    n.set_code_mod_runtime(g.code_mod_runtime.take());
     n.voice = g.voice.take();
     n.coverage = g.coverage.take();
     n.events = std::mem::take(&mut g.events);
     n.unhandled = std::mem::take(&mut g.unhandled);
     n.stubbed = std::mem::take(&mut g.stubbed);
+    n.code_mod_game_loaded();
     *g = n;
     Ok(bytes.len())
 }
@@ -1009,6 +1012,9 @@ fn apply_given(g: &mut Game, gv: &Given) -> Result<(), String> {
             if let Some(t) = talked_to_pc {
                 g.extra.entry(r).or_default().talked_to_pc = *t;
             }
+            // As script Lock/Unlock do: Lock writes the reference's own lock, Unlock the
+            // source lock (`World::lock_source`) [hypothesis, #2538]; a package's lock
+            // flag locks the source instead (#7050), but this input stands for a script's.
             match locked {
                 Some(true) => g.world.lock(r, None).map_err(|e| e.to_string())?,
                 Some(false) => g.world.unlock(r).map_err(|e| e.to_string())?,
@@ -1028,7 +1034,7 @@ fn apply_given(g: &mut Game, gv: &Given) -> Result<(), String> {
         }
         Given::Name { of, name } => {
             let f = resolve(g, of)?;
-            g.name_overrides.insert(f, name.clone());
+            g.set_name_override(f, name.clone());
         }
         Given::ActiveQuest { quest: name } => {
             let q = quest(g, name)?;
@@ -1254,9 +1260,15 @@ fn waited(g: &Game, st: &RunState, obs: &mut Map<String, Json>, found: bool, sto
     Ok(())
 }
 
-/// Run frames until the conversation offers choices or has ended. A menu that is open
-/// (a message box a result script showed) holds the conversation: that is an error here,
-/// the input has to close it. A Goodbye greeting said at the player opens no
+/// Run frames until the conversation offers choices or has ended, or its line is over and
+/// what follows waits for a menu that line's end script opened (`Game::finish_line` holds
+/// the follow-up or the choices until the menu closes, #6331): the line has been heard out
+/// and the next move is the input's, which closes the menu (`dismiss_message_boxes`,
+/// `close_menus`), as before #6331 it did with the choices already offered under the menu
+/// (issue #7324: the Sink Jukebox's samples line shows four message boxes from its end
+/// script). Any other open menu (one opened while a line is said, a box from elsewhere)
+/// holds the conversation: that is an error here, the input has to close it. A Goodbye
+/// greeting said at the player opens no
 /// conversation (`Game::start_dialogue`): the wait goes on until its line has ended and
 /// its end script has run, as the player hears it out (issue #1114). The same for a
 /// chosen Goodbye line under `GameConfig::goodbye_at_once`, which closes its
@@ -1269,11 +1281,22 @@ fn wait_talk(g: &mut Game, max: u64) -> Result<(), String> {
             _ => {}
         }
         if let Some(m) = g.menu {
+            if held_for_line_menu(g) {
+                return Ok(());
+            }
             return Err(format!("menu {m} is open and holds the conversation"));
         }
         frame(g);
     }
     Err(format!("the actor was still speaking after {max} frames"))
+}
+
+/// Whether the player's conversation is between lines, its last line over, and what follows
+/// that line (a follow-up or the choices) waits for a menu the line's end script opened
+/// (`Game::finish_line`, `Game::resume_after_menu`): `wait_talk` stops there, the next move
+/// being the input's, which closes the menu (issue #7324).
+fn held_for_line_menu(g: &Game) -> bool {
+    g.menu.is_some() && g.line_after_menu.is_some_and(|(actor, ..)| g.dialogue.as_ref().is_some_and(|c| c.actor == actor && c.line.is_none() && c.choices.is_empty()))
 }
 
 /// Whether a Goodbye line is being said at the player outside a conversation: a greeting
@@ -1693,7 +1716,7 @@ fn step(g: &mut Game, st: &mut RunState, a: &Action) -> Result<Observed, String>
             let target = match def.target.map(|t| t.kind) {
                 Some(TargetKind::Reference(Some(r))) => r,
                 Some(TargetKind::LinkedReference) => {
-                    g.world.placed.get(a).and_then(|r| r.linked).ok_or_else(|| format!("{} has no linked reference to talk to", g.data.name(a)))?
+                    g.linked_ref(a).ok_or_else(|| format!("{} has no linked reference to talk to", g.data.name(a)))?
                 }
                 _ => return Err(format!("{} names no reference to talk to", g.data.name(p))),
             };
@@ -1774,10 +1797,14 @@ fn step(g: &mut Game, st: &mut RunState, a: &Action) -> Result<Observed, String>
             // As the play loop answers a box (nvf-play script.rs `answer`/`finish_answer`):
             // the button is set, one frame runs with the box still open, so MenuMode 1001
             // blocks read it with GetButtonPressed, then the box closes.
-            let m = g.message_box.as_mut().ok_or("no message box is open")?;
-            m.can_press(*button)?;
-            m.pressed = Some(*button);
-            let message = m.message;
+            let front = g.front_box_identity();
+            if g.menu == Some(menus::MESSAGE) && front.is_some() {
+                g.set_front_box_button(*button)?;
+            } else {
+                let m = g.message_box.as_mut().ok_or("no message box is open")?;
+                m.can_press(*button)?;
+                m.pressed = Some(*button);
+            }
             // A box the input left modeless (no `given` menu) is shown without a menu: the
             // press frame runs with menu 1001 open all the same, as on screen.
             let modeless = g.menu.is_none();
@@ -1785,7 +1812,7 @@ fn step(g: &mut Game, st: &mut RunState, a: &Action) -> Result<Observed, String>
                 g.open_menu(menus::MESSAGE);
             }
             frame(g);
-            if g.menu == Some(menus::MESSAGE) && (modeless || g.boxes.first() == Some(&message)) {
+            if g.menu == Some(menus::MESSAGE) && (modeless || front.is_some() && g.front_box_identity() == front) {
                 g.close_menu();
             }
         }
@@ -1896,15 +1923,7 @@ fn step(g: &mut Game, st: &mut RunState, a: &Action) -> Result<Observed, String>
         }
         Action::GetRef { fields: None, of, reference, label: l } => {
             let name = reference.as_ref().or(of.as_ref()).ok_or("get_ref needs 'of'")?;
-            let r = resolve(g, name)?;
-            let enabled = g.world.is_enabled(r).map_err(|e| e.to_string())?;
-            let s = g.world.get(r).map_err(|e| e.to_string())?.clone();
-            obs.insert("disabled".into(), json!(!enabled));
-            obs.insert("cell".into(), json!(s.cell));
-            obs.insert("pos".into(), json!(s.pos));
-            let x = g.extra.get(&r).cloned().unwrap_or_default();
-            obs.insert("dead".into(), json!(x.dead));
-            obs.insert("destroyed".into(), json!(x.destroyed));
+            obs.extend(reference_summary(g, name)?);
             lab = l.clone();
         }
         Action::Hit { target, attacker, weapon, damage, label: l } => {
@@ -2148,6 +2167,9 @@ fn step(g: &mut Game, st: &mut RunState, a: &Action) -> Result<Observed, String>
             wait_talk(g, *max_frames)?;
             obs.insert("state".into(), json!(if g.dialogue.is_some() { "choosing" } else { "ended" }));
             obs.insert("choices".into(), json!(g.dialogue_choices().len()));
+            if held_for_line_menu(g) {
+                obs.insert("held_by_menu".into(), json!(g.menu));
+            }
             lab = l.clone();
         }
         Action::EndTalk {} => {
@@ -2616,6 +2638,21 @@ pub fn quest_field(g: &Game, q: &str, f: &str) -> Result<Json, String> {
 pub fn reference_field(g: &mut Game, r: &str, f: &str) -> Result<Json, String> {
     let r = resolve(g, r)?;
     ref_field(g, r, f)
+}
+
+/// The standard observation for `get_ref` without a field list.
+pub fn reference_summary(g: &mut Game, name: &str) -> Result<Map<String, Json>, String> {
+    let reference = resolve(g, name)?;
+    let enabled = g.world.is_enabled(reference).map_err(|e| e.to_string())?;
+    let state = g.world.get(reference).map_err(|e| e.to_string())?;
+    let extra = g.extra.get(&reference);
+    Ok(Map::from_iter([
+        ("disabled".into(), json!(!enabled)),
+        ("cell".into(), json!(state.cell)),
+        ("pos".into(), json!(state.pos)),
+        ("dead".into(), json!(extra.is_some_and(|e| e.dead))),
+        ("destroyed".into(), json!(extra.is_some_and(|e| e.destroyed))),
+    ]))
 }
 
 /// Where `go_to_cell` puts the player in a cell: the cell and the point.

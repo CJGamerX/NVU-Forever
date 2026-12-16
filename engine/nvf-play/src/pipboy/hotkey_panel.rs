@@ -28,7 +28,7 @@
 
 use super::frame::{Align, Ctx, Kit, LINE, MAIN, THICK};
 use crate::bindings::Bindings;
-use crate::hotkeys::{Hotkeys, Refused, Slot, AMMO_SWAP};
+use crate::hotkeys::{Hotkeys, Refused, Slot};
 use crate::interface::{amber, at};
 use crate::menu::model::Row;
 use crate::sim::SimState;
@@ -101,7 +101,7 @@ impl HotkeyHold {
     fn assign_controller(&mut self, hotkeys: &mut Hotkeys, deselect: bool) {
         let (Some(row), Some(slot)) = (self.controller.as_ref(), self.slot) else { return };
         self.said = Some(assign_row(hotkeys, slot, row, deselect));
-        if slot != AMMO_SWAP && row.kind.is_some_and(crate::hotkeys::can_hold) {
+        if !hotkeys.is_ammo_swap(slot) && row.kind.is_some_and(crate::hotkeys::can_hold) {
             self.close_controller();
         }
     }
@@ -218,7 +218,7 @@ pub fn panel_icons(hotkeys: &Hotkeys, hold: &HotkeyHold, pointed: Option<&Row>, 
     let pointed = hold.controller.as_ref().or(pointed);
     let centre = pointed.and_then(|r| icon_of(r.item, sim, combat, script));
     let slots = std::array::from_fn(|slot| {
-        if slot == AMMO_SWAP {
+        if hotkeys.is_ammo_swap(slot) {
             None
         } else {
             hotkeys.0[slot].and_then(|s| icon_of(FormId(s.item), sim, combat, script))
@@ -261,7 +261,7 @@ pub fn track(
 
 /// Put a row's item in the held slot; returns the line the panel then shows.
 pub fn assign_row(hotkeys: &mut Hotkeys, slot: usize, r: &Row, deselect: bool) -> String {
-    let s = Slot { item: r.item.0, mods: r.mods };
+    let s = Slot { item: r.item.0, mods: r.mods, condition: r.condition };
     // The player's tweak: the slot it has already takes it off [design: docs/design/tweaks.md].
     if deselect && hotkeys.clear_if_holding(slot, s) {
         info!("hotkeys: slot {} emptied ({} was in it)", slot + 1, r.name);
@@ -270,7 +270,7 @@ pub fn assign_row(hotkeys: &mut Hotkeys, slot: usize, r: &Row, deselect: bool) -
     match hotkeys.assign(slot, s, r.kind) {
         Ok(from) => {
             let moved = from.map_or_else(String::new, |f| format!(" (moved from slot {})", f + 1));
-            info!("hotkeys: slot {} holds {} ({}){moved}", slot + 1, r.name, r.item);
+            info!("hotkeys: slot {} holds {} ({}){moved}{}", slot + 1, r.name, r.item, s.condition_note());
             r.name.clone()
         }
         Err(Refused::AmmoSwap) => {
@@ -298,7 +298,7 @@ pub fn draw(p: &mut ChildSpawnerCommands, c: &mut Ctx, hotkeys: &Hotkeys, hold: 
     }
     for (slot, &key) in hotkeys.0.iter().enumerate() {
         let b = o + box_at(slot);
-        if slot == AMMO_SWAP {
+        if hotkeys.is_ammo_swap(slot) {
             if hold.slot == Some(slot) {
                 c.boxed(p, Rect::from_corners(b, b + Vec2::splat(SWAP_SIDE)), line, Some(bright.with_alpha(CHOSEN_ALPHA)));
             }
@@ -376,19 +376,20 @@ pub fn draw_over_tiles(
 pub fn panel_line(hotkeys: &Hotkeys, hold: &HotkeyHold, sim: &SimState) -> Option<String> {
     hold.said.clone().or_else(|| {
         let slot = hold.slot?;
-        if slot == AMMO_SWAP {
+        if hotkeys.is_ammo_swap(slot) {
             return Some("Ammo Swap".into());
         }
-        Some(hotkeys.0[slot].map_or_else(|| "Empty".into(), |s| sim.name(FormId(s.item)).unwrap_or("?").to_string()))
+        Some(hotkeys.0[slot].map_or_else(|| "Empty".into(), |s| sim.name(FormId(s.item)).as_deref().unwrap_or("?").to_string()))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hotkeys::AMMO_SWAP;
 
     fn row(kind: ItemKind) -> Row {
-        Row { item: FormId(1), at: None, name: "Test tool".into(), count: 1, weight: None, value: None, kind: Some(kind), equipped: false, quest: false, condition: None, icon: None, price: None, bartered: false, loaded: false, dim: false, mods: 3, mods_value: 0, folder: None, reference: None, live: false, ysi: None }
+        Row { item: FormId(1), at: None, name: "Test tool".into(), count: 1, weight: None, value: None, kind: Some(kind), equipped: false, quest: false, condition: None, icon: None, price: None, bartered: false, loaded: false, dim: false, mods: 3, mods_value: 0, folder: None, reference: None, live: false, source: None, ysi: None }
     }
 
     #[test]
@@ -411,14 +412,14 @@ mod tests {
         let item = row(ItemKind::Weapon);
         hold.open_controller(&item);
         hold.assign_controller(&mut keys, false);
-        assert_eq!(keys.0[0], Some(Slot { item: 1, mods: 3 }));
+        assert_eq!(keys.0[0], Some(Slot::new(1, 3)));
         assert!(hold.controller.is_none());
         hold.open_controller(&item);
         hold.step_controller(true);
         hold.step_controller(true);
         hold.assign_controller(&mut keys, false);
         assert_eq!(keys.0[0], None);
-        assert_eq!(keys.0[2], Some(Slot { item: 1, mods: 3 }));
+        assert_eq!(keys.0[2], Some(Slot::new(1, 3)));
         assert_eq!(hold.slot, None);
     }
 
@@ -515,7 +516,7 @@ mod tests {
         press(&mut app, pad, DPadRight);
         press(&mut app, pad, South);
         let assigned = app.world().resource::<Hotkeys>().clone();
-        assert_eq!(assigned.0[2], Some(Slot { item: 1, mods: 3 }));
+        assert_eq!(assigned.0[2], Some(Slot::new(1, 3)));
         assert!(app.world().resource::<HotkeyHold>().controller.is_none());
         press(&mut app, pad, RightTrigger);
         press(&mut app, pad, DPadLeft);
@@ -608,8 +609,8 @@ mod tests {
         let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(fnv_sim::RefTable::default()));
         let sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) };
         let mut hotkeys = Hotkeys::default();
-        hotkeys.0[0] = Some(Slot { item: WEAPON.0, mods: 0 });
-        hotkeys.0[3] = Some(Slot { item: AID.0, mods: 0 });
+        hotkeys.0[0] = Some(Slot::new(WEAPON.0, 0));
+        hotkeys.0[3] = Some(Slot::new(AID.0, 0));
         let pointed = Row { item: WEAPON, ..row(ItemKind::Weapon) };
         let hold = HotkeyHold { slot: Some(0), ..default() };
         let mut script = crate::script::ScriptState::over_no_plugins();

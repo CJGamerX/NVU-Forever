@@ -10,6 +10,7 @@ use fnv_sim::FormId;
 
 fn is_item(g: &Game, base: FormId) -> bool {
     g.world.forms.item(base).is_some()
+        || g.clones.get(&base).and_then(|&original| g.world.forms.sig(original)).is_some_and(|sig| &sig == b"MISC")
 }
 
 /// Record a reference created at run time: traced, and its script (if any) runs from
@@ -23,7 +24,7 @@ pub fn note_created(g: &mut Game, r: FormId) {
     // An actor whose base stands for another's carried items (a leveled actor list, a
     // template's Inventory source) carries that actor's, as a placed one does
     // (`GameData::inventory_sources`): the pick follows the reference as the engine draws it.
-    if let Some(source) = g.template_source(base, r, |d| d.template_inventory).map(|(s, _)| s).filter(|&s| s != base) {
+    if let Some(source) = g.template_source_id(base, r, |d| d.template_inventory).filter(|&s| s != base) {
         if let Err(e) = g.world.give_items_of(r, source) {
             tracing::warn!("created {r}: the items of {source}: {e}");
         }
@@ -159,6 +160,7 @@ pub fn drop_me(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let Some(key @ InstKey::Item { holder, item }) = ctx.inst else {
         return Err("DropMe outside the script of an inventory item".into());
     };
+    g.itr_before_weapon_stack_drop(holder, item, 1, fnv_sim::inventory::Pick::ANY);
     let made = g.world.drop_item_fresh(holder, item, 1).map_err(|e| e.to_string())?;
     if !made.is_empty() {
         g.emit(EventKind::ItemRemoved { from: holder, item, count: 1, silent: false });
@@ -184,6 +186,7 @@ pub fn drop(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if n <= 0 {
         return none();
     }
+    g.itr_before_weapon_stack_drop(actor, item, n, fnv_sim::inventory::Pick::ANY);
     let made = g.world.drop_item(actor, item, n).map_err(|e| e.to_string())?;
     g.emit(EventKind::ItemRemoved { from: actor, item, count: n, silent: false });
     for r in made {
@@ -280,10 +283,20 @@ pub fn damage_object(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String>
     none()
 }
 
-/// Disable a reference as `Disable` does (a destruction stage's Disable flag).
+/// Disable a reference for a destruction stage's Disable flag. Unlike the script function
+/// (which does nothing on a reference with an enable parent [documented: GECK wiki
+/// Disable]), the stage disables such a reference too, and its own flag counts from then
+/// on (`World::keep_own_enable`) [hypothesis from the data, #5329: Point Lookout's
+/// DLC04ManMasterTrigSCRIPT goes on with The Local Flavor (stages 165 and 170) once
+/// `DLC04ManGasHack01REF.GetDisabled` and `DLC04ManGasHack02REF.GetDisabled` answer 1;
+/// both are TrapGasFire01 (last stage: Disable) with an enable parent the script has
+/// enabled by then, and nothing else disables them. With the script function's rule the
+/// wait never ended: the gas blew up and the mansion's wing never came down].
 pub(crate) fn disable_ref(g: &mut Game, r: FormId) {
-    let ctx = Ctx { unit: "destruction".into(), opcode: 0, on: Some(r), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
-    let _ = super::refs::disable(g, &ctx, &Args(&[]));
+    if g.world.enable_parent(r).is_some() {
+        g.world.keep_own_enable(r);
+    }
+    let _ = super::refs::disable_ref(g, r, false);
 }
 
 pub fn get_destruction_stage(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
@@ -497,10 +510,19 @@ pub fn get_container(_g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Strin
     })
 }
 
-/// `SetMinimalUse flag` on a door, kept for the engine.
+/// A number no other Minimal Use state of this process had ([`Game::minimal_use_serial`]).
+pub fn next_minimal_use_serial() -> u64 {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `SetMinimalUse flag` on a door: kept for the engine, and for NPC paths, which leave a
+/// Minimal Use door out while another way leads there (`fnv_nav::NavGraph::minimal_use_doors`,
+/// synced by `fnv_ai::Ai::apply_minimal_use`).
 pub fn set_minimal_use(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     g.extra.entry(r).or_default().minimal_use = Some(a.num_or(0, 1.0) != 0.0);
+    g.minimal_use_serial = next_minimal_use_serial();
     none()
 }
 
@@ -561,7 +583,12 @@ pub fn set_broadcast_state(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, S
 pub fn set_talking_activator_actor(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let e = g.extra.entry(r).or_default();
-    e.talking_actor = a.opt_form(0);
+    let actor = a.opt_form(0);
+    if e.talking_actor != actor {
+        // A new actor has not yet been made to speak for the activator by a force greet.
+        e.dead_voice = false;
+    }
+    e.talking_actor = actor;
     e.talking_actor_set = true;
     none()
 }

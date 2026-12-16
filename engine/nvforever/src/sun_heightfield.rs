@@ -42,6 +42,27 @@
 //! highest point (by up to the relief inside one texel). The distant terrain drawn from the
 //! game's own LOD meshes is simplified and may differ from LAND by more [hypothesis].
 //!
+//! **Object occluders** (Physical lighting, #6074): each cell's tile is raised by its Level-4
+//! object LOD stand-ins ([`run_request`]), but never in the cells the sun's cascades reach
+//! (#6482): the grid keeps the LAND tile beside the merged one, and a publication takes the
+//! LAND alone in the cells an [`ObjectCut`] covers (docs/design/terrain-shadows.md).
+//!
+//! **The far map** (docs/design/far-shadows.md): a second heightfield of the same kind
+//! ([`FarSunHeightfield`], [`far_spec`]): the near map's side, [`FAR_TEXEL_RATIO`] times its
+//! texel (128 × 128 cells), moved past [`FAR_RECENTRE_CELLS`], its own loader thread and block
+//! cache, raised by the object blocks in both lighting modes and published under an
+//! [`ObjectRule`] that also keeps them within the blocks' drawn reach ([`far_object_rings`]).
+//! Behind [`FarHeightfieldWanted`] (the Terrain shadows row alone); its publications log at
+//! debug level, and one line once per build: `sun heightfield (far): built: span …`.
+//!
+//! **Placed statics** (docs/design/far-shadows.md §9): with the Terrain shadows row on
+//! ([`StaticsWanted`]), the near map's cells are also raised by the full models of their
+//! placed STAT and SCOL references (and their neighbours' reaching in), read from the records
+//! on the loader threads ([`RecordSource::cell_statics_tiles`], [`rasterize_casters`]); those
+//! not "visible when distant" are kept only within their drawn reach ([`ObjectRule::statics`],
+//! [`statics_drawn_rings`]), all of them out of the cascades' cells. One line once per build:
+//! `sun heightfield: statics: …`.
+//!
 //! **Validity**: a texel is valid only when its cell's LAND was read and has heights. A cell
 //! with no LAND, not loaded yet, or outside the worldspace (no cell record in its grid) is
 //! invalid: its heights are [`INVALID_HEIGHT`], far below any terrain, and `valid` is 0, so
@@ -82,30 +103,92 @@
 use crate::world::{bevy_to_game, Streamer, WorldData};
 use bevy::asset::RenderAssetUsages;
 use bevy::image::ImageSampler;
+use bevy::light::CascadeShadowConfig;
+use bevy::math::Affine3A;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use fnv_esm::{LoadOrder, Schema};
 use fnv_world::land::{load_land, LandParts, SIDE as LAND_SIDE, SPACING};
 use fnv_world::{cell_of, WorldIndex, CELL_SIZE};
-use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 /// World units per texel [engineering choice: two LAND vertex steps, 16 texels a cell].
 pub const TEXEL: f32 = 256.0;
 /// Texels per side [engineering choice: 32 × 32 cells, 131,072 units across].
 pub const SIDE: usize = 512;
+/// Finer heightfield resolution under Physical lighting [design]: one LAND vertex step per
+/// texel (`128` units, 32 texels/cell) over the same 32 × 32 cell (`131,072`-unit) footprint,
+/// halving slope bias and sharpening distant cliff/mesa/building shadow edges.
+pub const PHYSICAL_TEXEL: f32 = 128.0;
+pub const PHYSICAL_SIDE: usize = 1024;
+/// Loader threads under Physical lighting (LAND + cached Level-4 object LOD block rasterization).
+pub const PHYSICAL_LOADER_THREADS: usize = 2;
 /// The window moves when the camera's cell is more than this many cells from its centre
 /// cell (Chebyshev distance) [engineering choice: at least 11 cells, 45,056 units, of map
 /// beyond the camera on every side, while a move happens at most every 4 cells].
 pub const RECENTRE_CELLS: i32 = 4;
-/// Finished cells taken per frame [engineering choice; each is a 256-height copy].
+/// Finished cells taken per frame [engineering choice; each is a 256-height copy]. Only cells
+/// with heights accepted into the window count; answers with no heights (no LAND, outside the
+/// worldspace) and answers refused (another worldspace's, a cell the window left) cost no copy
+/// and are taken beside them, up to [`RESULTS_SCANNED_PER_FRAME`] in all (review of the far
+/// map, finding 3: refused answers counted against the 64 held a worldspace change or a fast
+/// travel up for seconds behind the far map's thousands of quick empty answers).
 pub const RESULTS_PER_FRAME: usize = 64;
+/// The most loader answers looked at in a frame, refused and empty ones included [design].
+pub const RESULTS_SCANNED_PER_FRAME: usize = 4_096;
 /// While cells keep arriving, a publication at most this often (seconds) [engineering
 /// choice; each costs a copy of the map and its image, about 3.3 MB].
 pub const PUBLISH_INTERVAL_SECS: f32 = 0.5;
 /// Threads reading LAND [engineering choice: one, at the lowest priority].
 pub const LOADER_THREADS: usize = 1;
+/// The far map's texel as a multiple of the near map's, in both lighting modes, its side the
+/// near map's: 1,024 units (display value) or 512 (Physical), 128 cells across
+/// (docs/design/far-shadows.md §4) [design: the receivers find the far map from the near
+/// map's uniform alone].
+pub const FAR_TEXEL_RATIO: u32 = 4;
+/// The far window moves when the camera's cell is more than this many cells from its centre
+/// cell [design: the camera stays at least 55 cells, 225,280 units, from the far map's edge (63 cells east and north of the centre cell less 8)].
+pub const FAR_RECENTRE_CELLS: i32 = 8;
+/// Threads reading the far map's cells [design: one, at the lowest priority].
+pub const FAR_LOADER_THREADS: usize = 1;
+/// Squares the far map's block cache keeps [design: its 128 × 128-cell window touches at most
+/// 33 × 33 = 1,089 Level-4 squares; at 4 or 8 texels a cell a square is 16² or 32² heights].
+pub const FAR_LOD_BLOCK_CACHE_SQUARES: usize = 1_200;
+/// A placed static casts into the maps only when its placed bounds are at least this tall
+/// ... (docs/design/far-shadows.md §9) [design: about 3.7 m at 70 units a metre; clutter,
+/// signs and small rocks cast nothing at 128- to 1,024-unit texels that the cascades do not
+/// already draw near the camera] ...
+pub const STATICS_MIN_HEIGHT: f32 = 256.0;
+/// ... and at least this wide along one horizontal axis [design: poles, posts, fences and
+/// thin signs would cast a stripe a whole texel wide].
+pub const STATICS_MIN_WIDTH: f32 = 256.0;
+/// The statics' model cache holds at most this many triangles; past it the least-recently-used
+/// models are evicted [design: 1,000,000 indexed triangles, ~20 MiB].
+pub const STATICS_MODEL_CACHE_TRIS: usize = 1_000_000;
+/// Conservative margin (game units) subtracted from [`STATICS_MIN_HEIGHT`] /
+/// [`STATICS_MIN_WIDTH`] when pre-filtering placed statics against ESM `OBND` bounds before
+/// reading their `.nif` [design: `OBND` stores integer `i16` bounds, so rounding can be a
+/// couple of units below the mesh's exact extent; exact solid mesh bounds are checked once
+/// the mesh is loaded].
+const STATICS_OBND_MARGIN: f32 = 4.0;
+/// Safety bound on parent-chain depth in [`nif_indexed_with`] (matches
+/// `nvf_assets::nif_spawn::shape_props`).
+const NIF_PARENT_CAP: usize = 512;
+/// The statics' model cache holds at most this many models [design: a bound on its entries,
+/// models without triangles included].
+pub const STATICS_MODELS: usize = 16_384;
+/// The bases' answers kept (a STAT's or SCOL's model, or none); past it they start over
+/// [design: a worldspace's distinct bases, with room; about 100 bytes each].
+pub const STATICS_BASES: usize = 65_536;
+/// The statics' per-cell caster lists kept; past it the lists start over [design: the near
+/// window's 32 × 32 cells and their neighbours, 34 × 34 = 1,156, with room].
+pub const STATICS_LIST_CELLS: usize = 2_048;
+/// Grid steps from the camera's cell the loaded cells reach (the 5 × 5 loaded grid)
+/// [documented: world.rs streams the 5 × 5 cells around the camera's cell by default].
+pub const LOADED_RINGS: i32 = 2;
 /// Height of an invalid texel: no terrain is anywhere near it, and it is finite, so a
 /// march subtracting distances from it stays finite (no infinities in shaders).
 pub const INVALID_HEIGHT: f32 = -1.0e30;
@@ -120,6 +203,9 @@ pub type Cell = (i32, i32);
 enum CellState {
     /// Asked for, not answered yet: invalid.
     Pending,
+    /// Loaded without near-only statics (valid heights kept in place), awaiting an upgraded
+    /// load with near-only statics included.
+    Upgrading,
     /// No LAND or no heights there (or outside the worldspace): invalid for good.
     Empty,
     /// Its heights are in.
@@ -139,10 +225,26 @@ pub struct HeightGrid {
     /// The window's south-west cell; `None` until placed.
     origin_cell: Option<Cell>,
     heights: Vec<f32>,
+    /// The LAND heights alone, without the object occluders merged into `heights`
+    /// ([`run_request`]); equal to `heights` wherever no occluder rose above LAND.
+    land: Vec<f32>,
     valid: Vec<u8>,
     state: Vec<CellState>,
+    /// Per cell: its tile was raised by object occluders (`land` differs from `heights`).
+    raised: Vec<bool>,
+    /// The heights without the placed statics that are drawn only near the camera (LAND,
+    /// the object LOD blocks and the "visible when distant" statics: docs/design/far-shadows.md
+    /// §9); empty until a cell whose statics raised it arrives (`split`).
+    objects: Vec<f32>,
+    /// Per cell: `objects` differs from `heights` there.
+    split: Vec<bool>,
+    /// Per cell: loaded with near-only statics included (`Request::near_statics`).
+    near_loaded: Vec<bool>,
     /// Contents (or the origin) changed since the last [`HeightGrid::mark_published`].
     changed: bool,
+    /// The window moves when the camera's cell is more than this many cells from its centre
+    /// ([`RECENTRE_CELLS`]; the far map's [`FAR_RECENTRE_CELLS`]).
+    recentre: i32,
 }
 
 impl HeightGrid {
@@ -163,10 +265,27 @@ impl HeightGrid {
             cells,
             origin_cell: None,
             heights: vec![INVALID_HEIGHT; side * side],
+            land: vec![INVALID_HEIGHT; side * side],
             valid: vec![0; side * side],
             state: vec![CellState::Pending; cells * cells],
+            raised: vec![false; cells * cells],
+            objects: Vec::new(),
+            split: vec![false; cells * cells],
+            near_loaded: vec![false; cells * cells],
             changed: false,
+            recentre: RECENTRE_CELLS,
         }
+    }
+
+    /// The same grid moving when the camera is more than `cells` cells from its centre.
+    pub fn with_recentre(mut self, cells: i32) -> HeightGrid {
+        self.recentre = cells.max(0);
+        self
+    }
+
+    /// Cells per window side.
+    pub fn cells(&self) -> usize {
+        self.cells
     }
 
     pub fn texel(&self) -> f32 {
@@ -193,6 +312,7 @@ impl HeightGrid {
         self.origin_cell.map(|(x, y)| (x + half, y + half))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // published through `heights_cut` since #6482
     pub fn heights(&self) -> &[f32] {
         &self.heights
     }
@@ -232,11 +352,12 @@ impl HeightGrid {
     }
 
     /// Follow the camera's cell `at`: place the window around it, or move it there when
-    /// `at` is more than [`RECENTRE_CELLS`] cells from the centre. True when it was placed
-    /// or moved (new cells are pending).
+    /// `at` is more than [`RECENTRE_CELLS`] cells (the grid's own count,
+    /// [`HeightGrid::with_recentre`]) from the centre. True when it was placed or moved (new
+    /// cells are pending).
     pub fn follow(&mut self, at: Cell) -> bool {
         let half = (self.cells / 2) as i32;
-        if self.centre().is_some_and(|c| (at.0 - c.0).abs().max((at.1 - c.1).abs()) <= RECENTRE_CELLS) {
+        if self.centre().is_some_and(|c| (at.0 - c.0).abs().max((at.1 - c.1).abs()) <= self.recentre) {
             return false;
         }
         self.move_to((at.0 - half, at.1 - half));
@@ -247,8 +368,13 @@ impl HeightGrid {
     fn move_to(&mut self, origin: Cell) {
         let n = self.side * self.side;
         let mut heights = vec![INVALID_HEIGHT; n];
+        let mut land = vec![INVALID_HEIGHT; n];
         let mut valid = vec![0u8; n];
         let mut state = vec![CellState::Pending; self.cells * self.cells];
+        let mut raised = vec![false; self.cells * self.cells];
+        let mut split = vec![false; self.cells * self.cells];
+        let mut near_loaded = vec![false; self.cells * self.cells];
+        let mut objects = if self.objects.is_empty() { Vec::new() } else { vec![INVALID_HEIGHT; n] };
         if let Some(old) = self.origin_cell {
             let per = self.per_cell;
             for (slot, &st) in self.state.iter().enumerate() {
@@ -256,24 +382,45 @@ impl HeightGrid {
                     continue;
                 }
                 let Some(to) = self.slot_in(origin, self.cell_of_slot(old, slot)) else { continue };
-                state[to] = st;
+                // An in-flight upgrade keeps its valid heights; if the cell still needs
+                // near-only statics after the shift, `upgrade_near_statics` re-queues it.
+                state[to] = if st == CellState::Upgrading { CellState::Loaded } else { st };
+                raised[to] = self.raised[slot];
+                split[to] = self.split[slot];
+                near_loaded[to] = self.near_loaded[slot];
                 for (from, dst) in self.rows_of_slot(slot).zip(self.rows_of_slot(to)) {
                     heights[dst..dst + per].copy_from_slice(&self.heights[from..from + per]);
+                    land[dst..dst + per].copy_from_slice(&self.land[from..from + per]);
                     valid[dst..dst + per].copy_from_slice(&self.valid[from..from + per]);
+                    if !objects.is_empty() {
+                        objects[dst..dst + per].copy_from_slice(&self.objects[from..from + per]);
+                    }
                 }
             }
         }
+        self.objects = objects;
+        self.split = split;
+        self.near_loaded = near_loaded;
         self.origin_cell = Some(origin);
         self.heights = heights;
+        self.land = land;
         self.valid = valid;
         self.state = state;
+        self.raised = raised;
         self.changed = true;
     }
 
-    /// The window's cells not answered yet, nearest the centre first.
+    /// The window's cells not answered yet (including in-flight near-statics upgrades),
+    /// nearest the centre first.
     pub fn pending_cells(&self) -> Vec<Cell> {
         let (Some(origin), Some(c)) = (self.origin_cell, self.centre()) else { return Vec::new() };
-        let mut out: Vec<Cell> = self.state.iter().enumerate().filter(|(_, &s)| s == CellState::Pending).map(|(i, _)| self.cell_of_slot(origin, i)).collect();
+        let mut out: Vec<Cell> = self
+            .state
+            .iter()
+            .enumerate()
+            .filter(|(_, &s)| matches!(s, CellState::Pending | CellState::Upgrading))
+            .map(|(i, _)| self.cell_of_slot(origin, i))
+            .collect();
         out.sort_by_key(|&(x, y)| {
             let (dx, dy) = (x - c.0, y - c.1);
             (dx.abs().max(dy.abs()), dx * dx + dy * dy, y, x)
@@ -281,49 +428,171 @@ impl HeightGrid {
         out
     }
 
-    /// Cells of the window not answered yet.
+    /// Cells of the window not answered yet (including in-flight near-statics upgrades).
     pub fn pending(&self) -> usize {
-        self.state.iter().filter(|&&s| s == CellState::Pending).count()
+        self.state.iter().filter(|&&s| matches!(s, CellState::Pending | CellState::Upgrading)).count()
+    }
+
+    /// Mark any loaded cell that `rule` publishes with [`Layer::All`] and that has not yet
+    /// loaded its near-only statics as [`CellState::Upgrading`] (keeping its valid heights
+    /// visible until the upgraded tile arrives), returning those cells nearest-first.
+    pub fn upgrade_near_statics(&mut self, rule: ObjectRule) -> Vec<Cell> {
+        let (Some(origin), Some(c)) = (self.origin_cell, self.centre()) else { return Vec::new() };
+        if !rule.wants_near_statics() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        match rule.statics {
+            Some(s) => {
+                for dy in -s.rings..=s.rings {
+                    for dx in -s.rings..=s.rings {
+                        let cell = (s.at.0 + dx, s.at.1 + dy);
+                        let Some(slot) = self.slot_in(origin, cell) else { continue };
+                        if self.state[slot] == CellState::Loaded && !self.near_loaded[slot] && rule.layer(cell) == Layer::All {
+                            self.state[slot] = CellState::Upgrading;
+                            out.push(cell);
+                        }
+                    }
+                }
+            }
+            None => {
+                for slot in 0..self.state.len() {
+                    if self.state[slot] == CellState::Loaded && !self.near_loaded[slot] {
+                        let cell = self.cell_of_slot(origin, slot);
+                        if rule.layer(cell) == Layer::All {
+                            self.state[slot] = CellState::Upgrading;
+                            out.push(cell);
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|&(x, y)| {
+            let (dx, dy) = (x - c.0, y - c.1);
+            (dx.abs().max(dy.abs()), dx * dx + dy * dy, y, x)
+        });
+        out
     }
 
     /// Take a cell's answer: its downsampled tile (`per_cell²` heights, rows south to
     /// north), or `None` for no LAND. False (and nothing changes) when the cell is not in
     /// the window or not pending.
+    #[cfg_attr(not(test), allow(dead_code))] // the loader uses `apply_layers` since the statics
     pub fn apply(&mut self, cell: Cell, tile: Option<&[f32]>) -> bool {
+        self.apply_tiles(cell, tile, None)
+    }
+
+    /// [`HeightGrid::apply`] with the cell's LAND-only tile beside it (`land`, the same
+    /// size), when object occluders raised `tile` above LAND ([`CellResult::land`]).
+    #[cfg_attr(not(test), allow(dead_code))] // the loader uses `apply_layers` since the statics
+    pub fn apply_tiles(&mut self, cell: Cell, tile: Option<&[f32]>, land: Option<&[f32]>) -> bool {
+        self.apply_layers(cell, tile, land, None)
+    }
+
+    /// [`HeightGrid::apply_tiles`] with the cell's tile without its near-only statics beside it
+    /// (`objects`, the same size), when those statics raised `tile` ([`CellResult::objects`]).
+    pub fn apply_layers(&mut self, cell: Cell, tile: Option<&[f32]>, land: Option<&[f32]>, objects: Option<&[f32]>) -> bool {
+        self.apply_layers_with(cell, tile, land, objects, true)
+    }
+
+    /// [`HeightGrid::apply_layers`], recording whether near-only statics were included in the
+    /// load (`near_statics`). An [`CellState::Upgrading`] slot ignores results without them.
+    pub fn apply_layers_with(&mut self, cell: Cell, tile: Option<&[f32]>, land: Option<&[f32]>, objects: Option<&[f32]>, near_statics: bool) -> bool {
         let Some(slot) = self.slot(cell) else { return false };
-        if self.state[slot] != CellState::Pending {
-            return false;
+        match self.state[slot] {
+            CellState::Pending => {}
+            CellState::Upgrading if near_statics => {}
+            _ => return false,
         }
         let Some(tile) = tile.filter(|t| t.len() == self.per_cell * self.per_cell) else {
             self.state[slot] = CellState::Empty;
+            self.near_loaded[slot] = near_statics;
             return true;
         };
+        let land = land.filter(|l| l.len() == tile.len());
+        let objects = objects.filter(|o| o.len() == tile.len() && land.is_some());
+        if objects.is_some() && self.objects.is_empty() {
+            self.objects = vec![INVALID_HEIGHT; self.side * self.side];
+        }
         let per = self.per_cell;
         let (cx, cy) = (slot % self.cells, slot / self.cells);
         for (r, src) in tile.chunks_exact(per).enumerate() {
             let dst = (cy * per + r) * self.side + cx * per;
             self.heights[dst..dst + per].copy_from_slice(src);
+            self.land[dst..dst + per].copy_from_slice(land.map_or(src, |l| &l[r * per..(r + 1) * per]));
+            if let Some(o) = objects {
+                self.objects[dst..dst + per].copy_from_slice(&o[r * per..(r + 1) * per]);
+            }
             self.valid[dst..dst + per].fill(1);
         }
         self.state[slot] = CellState::Loaded;
+        self.raised[slot] = land.is_some();
+        self.split[slot] = objects.is_some();
+        self.near_loaded[slot] = near_statics;
         self.changed = true;
         true
     }
 
     /// Valid texels, and the lowest and highest valid height (0, 0 when none).
+    #[cfg_attr(not(test), allow(dead_code))] // published through `heights_cut` since #6482
     pub fn stats(&self) -> (usize, f32, f32) {
-        let mut n = 0;
-        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-        for (&h, _) in self.heights.iter().zip(&self.valid).filter(|(_, &v)| v != 0) {
-            n += 1;
-            lo = lo.min(h);
-            hi = hi.max(h);
+        height_stats(&self.heights, &self.valid)
+    }
+
+    /// The heights to publish, into `out`: [`HeightGrid::heights`], except that every cell
+    /// `cut` covers holds its LAND heights alone, without the object occluders (#6482:
+    /// the cascades already shade the objects there).
+    #[cfg_attr(not(test), allow(dead_code))] // published through `heights_rule` since the far map
+    pub fn heights_cut(&self, cut: Option<ObjectCut>, out: &mut Vec<f32>) {
+        self.heights_rule(ObjectRule { cut, ..ObjectRule::default() }, out);
+    }
+
+    /// The heights to publish under `rule`, into `out`: [`HeightGrid::heights`], except that
+    /// every cell the rule leaves without objects ([`ObjectRule::land_only`]) holds its LAND
+    /// heights alone, and every cell the rule leaves without its near-only statics
+    /// ([`Layer::Objects`]) holds its heights without them.
+    pub fn heights_rule(&self, rule: ObjectRule, out: &mut Vec<f32>) {
+        out.clear();
+        out.extend_from_slice(&self.heights);
+        let Some(origin) = self.origin_cell else { return };
+        if rule == ObjectRule::default() {
+            return;
         }
-        if n == 0 {
-            (0, 0.0, 0.0)
-        } else {
-            (n, lo, hi)
+        let per = self.per_cell;
+        for slot in (0..self.raised.len()).filter(|&s| self.raised[s]) {
+            let from = match self.layer_of(rule, origin, slot) {
+                Layer::Land => &self.land,
+                Layer::Objects => &self.objects,
+                Layer::All => continue,
+            };
+            for row in self.rows_of_slot(slot) {
+                out[row..row + per].copy_from_slice(&from[row..row + per]);
+            }
         }
+    }
+
+    /// The layer `rule` publishes for the cell in `slot` (window south-west cell `origin`):
+    /// [`ObjectRule::layer`], with [`Layer::Objects`] the whole tile where the cell has no
+    /// near-only statics.
+    fn layer_of(&self, rule: ObjectRule, origin: Cell, slot: usize) -> Layer {
+        match rule.layer(self.cell_of_slot(origin, slot)) {
+            Layer::Objects if !self.split[slot] || self.objects.is_empty() => Layer::All,
+            layer => layer,
+        }
+    }
+
+    /// Whether publishing with cut `b` instead of `a` changes any height: a cell raised by
+    /// object occluders is covered by one and not the other.
+    #[cfg_attr(not(test), allow(dead_code))] // compared through `rule_differs` since the far map
+    pub fn cut_differs(&self, a: Option<ObjectCut>, b: Option<ObjectCut>) -> bool {
+        self.rule_differs(ObjectRule { cut: a, ..ObjectRule::default() }, ObjectRule { cut: b, ..ObjectRule::default() })
+    }
+
+    /// Whether publishing with rule `b` instead of `a` changes any height: a cell raised by
+    /// object occluders keeps them under one and not the other.
+    pub fn rule_differs(&self, a: ObjectRule, b: ObjectRule) -> bool {
+        let Some(origin) = self.origin_cell else { return false };
+        a != b && (0..self.raised.len()).any(|s| self.raised[s] && self.layer_of(a, origin, s) != self.layer_of(b, origin, s))
     }
 
     /// Whether contents or origin changed since the last publication.
@@ -339,10 +608,104 @@ impl HeightGrid {
     pub fn clear(&mut self) {
         self.origin_cell = None;
         self.heights.fill(INVALID_HEIGHT);
+        self.land.fill(INVALID_HEIGHT);
         self.valid.fill(0);
         self.state.fill(CellState::Pending);
+        self.raised.fill(false);
+        self.objects = Vec::new();
+        self.split.fill(false);
+        self.near_loaded.fill(false);
         self.changed = false;
     }
+}
+
+/// Valid texels of `heights`, and the lowest and highest valid height (0, 0 when none).
+pub fn height_stats(heights: &[f32], valid: &[u8]) -> (usize, f32, f32) {
+    let mut n = 0;
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for (&h, _) in heights.iter().zip(valid).filter(|(_, &v)| v != 0) {
+        n += 1;
+        lo = lo.min(h);
+        hi = hi.max(h);
+    }
+    if n == 0 {
+        (0, 0.0, 0.0)
+    } else {
+        (n, lo, hi)
+    }
+}
+
+/// The cells whose object occluders are left out of the published map (#6482; design
+/// note `terrain-shadows.md`, "object occluders"): those within `rings` cells (Chebyshev)
+/// of `at`, the camera's cell. The sun's cascades shade the objects there, so the coarse
+/// Level-4 stand-ins would shade them a second time (`Vsolid = min(C, T)`); their LAND stays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectCut {
+    pub at: Cell,
+    pub rings: i32,
+}
+
+impl ObjectCut {
+    pub fn covers(&self, cell: Cell) -> bool {
+        (cell.0 - self.at.0).abs().max((cell.1 - self.at.1).abs()) <= self.rings
+    }
+}
+
+/// Which cells of a publication keep their object occluders: not those `cut` covers (#6482,
+/// the cascades' cells), and, when `reach` is set, only those it covers (the far map: the
+/// object blocks' drawn reach, docs/design/far-shadows.md §4); and, when `statics` is set,
+/// the placed statics drawn only near the camera (not "visible when distant") only in the
+/// cells it covers (their drawn reach, docs/design/far-shadows.md §9) [design].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObjectRule {
+    pub cut: Option<ObjectCut>,
+    pub reach: Option<ObjectCut>,
+    pub statics: Option<ObjectCut>,
+}
+
+/// A cell's layer in a publication: LAND alone, LAND with the objects drawn at any distance
+/// (the LOD blocks and the "visible when distant" statics), or everything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    Land,
+    Objects,
+    All,
+}
+
+impl ObjectRule {
+    /// Whether `cell` is published with its LAND heights alone.
+    pub fn land_only(&self, cell: Cell) -> bool {
+        self.cut.is_some_and(|c| c.covers(cell)) || self.reach.is_some_and(|r| !r.covers(cell))
+    }
+
+    /// The layer `cell` is published with.
+    pub fn layer(&self, cell: Cell) -> Layer {
+        if self.land_only(cell) {
+            Layer::Land
+        } else if self.statics.is_some_and(|s| !s.covers(cell)) {
+            Layer::Objects
+        } else {
+            Layer::All
+        }
+    }
+
+    /// Whether any cell can publish [`Layer::All`] (near-only statics visible outside `cut`).
+    /// False when `statics` sits entirely inside `cut` (e.g. default `full_detail = Off` under
+    /// 8,000-unit sun shadows, where `statics_drawn_rings(0) == 2 <= cut_rings == 2`).
+    pub fn wants_near_statics(&self) -> bool {
+        match (self.statics, self.cut) {
+            (Some(s), Some(c)) if s.at == c.at => s.rings > c.rings,
+            _ => true,
+        }
+    }
+}
+
+/// The rings of cells around the camera's cell that hold every point within `reach` units
+/// (the last cascade's far bound) of the camera wherever it stands in its cell:
+/// ⌈reach / CELL_SIZE⌉ [design: whole cells, so the cut changes only when the camera's
+/// cell or the cascades do]. `None` when nothing is in reach (no sun shadow maps).
+pub fn object_cut_rings(reach: f32) -> Option<i32> {
+    (reach.is_finite() && reach > 0.0).then(|| (reach / CELL_SIZE).ceil().min(1024.0) as i32)
 }
 
 /// A cell's texels from its LAND heights (`land::SIDE²`, rows south to north): each texel
@@ -371,6 +734,8 @@ pub struct Request {
     pub generation: u64,
     pub world: u32,
     pub cell: Cell,
+    /// Whether to include near-only placed statics (not "visible when distant") in this load.
+    pub near_statics: bool,
 }
 
 /// The loader's answer: the cell's texels, `None` for no LAND.
@@ -379,6 +744,13 @@ pub struct CellResult {
     pub generation: u64,
     pub cell: Cell,
     pub tile: Option<Vec<f32>>,
+    /// The cell's LAND texels alone, when object occluders raised `tile` above them.
+    pub land: Option<Vec<f32>>,
+    /// The cell's texels without its near-only statics (not "visible when distant"), when
+    /// those raised `tile` above them (docs/design/far-shadows.md §9).
+    pub objects: Option<Vec<f32>>,
+    /// Whether this load included near-only placed statics.
+    pub near_statics: bool,
 }
 
 /// Where LAND heights come from (the records; synthetic grids in tests).
@@ -386,13 +758,660 @@ pub trait HeightSource: Send + Sync {
     /// The `land::SIDE²` LAND heights of `cell` in worldspace `world`; `None` when it has
     /// no cell record, no LAND or no heights.
     fn cell_heights(&self, world: u32, cell: Cell) -> Option<Vec<f32>>;
+
+    /// Optional static cliff/mesa/building maximum heights (`per_cell × per_cell`, rows south
+    /// to north) rasterized from Level-4 object LOD blocks under Physical lighting [design].
+    /// `None` leaves the cell purely `LAND`-driven (display-value mode and synthetic tests).
+    fn cell_occluder_tile(&self, _world: u32, _cell: Cell, _per_cell: usize) -> Option<Vec<f32>> {
+        None
+    }
+
+    /// Optional placed statics' maximum heights over the cell (docs/design/far-shadows.md §9):
+    /// the "visible when distant" statics' `per_cell × per_cell` tile (rows south to north),
+    /// and when `include_near` is true, optionally the near-only statics' tile beside it.
+    /// `None`: no statics (switched off, the far map, synthetic tests).
+    fn cell_statics_tiles(&self, _world: u32, _cell: Cell, _per_cell: usize, _include_near: bool) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
+        None
+    }
 }
 
-/// LAND heights through the world index, as `lodgen::GenJob::gather` reads them.
+/// Cached metadata for a worldspace's Level-4 object LOD blocks.
+#[derive(Clone)]
+struct LodWorldMeta {
+    /// The LOD world's name (`lod::lod_world_name`).
+    name: String,
+    /// Its LOD grid origin (`lod::named_grid_origin`).
+    origin: Cell,
+}
+
+/// The south-west cell of the Level-4 object LOD square holding `cell`, on the LOD grid
+/// starting at `origin` (`lod::grid_origin`; not always a multiple of 4: Freeside's is
+/// (-10, -8)).
+pub fn lod_square_of(cell: Cell, origin: Cell) -> Cell {
+    (crate::lod::align(cell.0, origin.0, crate::lod::LEVEL), crate::lod::align(cell.1, origin.1, crate::lod::LEVEL))
+}
+
+/// Cell `cell`'s `per_cell × per_cell` tile (rows south to north) out of the rasterised
+/// heights of the Level-4 square whose south-west cell is `square` (`block`: `LEVEL ·
+/// per_cell` texels a side, rows south to north). `None` when the cell is not in that
+/// square or `block` is not that size.
+pub fn slice_cell_tile(block: &[f32], square: Cell, cell: Cell, per_cell: usize) -> Option<Vec<f32>> {
+    let level = crate::lod::LEVEL as usize;
+    let block_side = per_cell * level;
+    if block.len() != block_side * block_side {
+        return None;
+    }
+    let dx = usize::try_from(cell.0 - square.0).ok().filter(|&d| d < level)?;
+    let dy = usize::try_from(cell.1 - square.1).ok().filter(|&d| d < level)?;
+    let mut out = Vec::with_capacity(per_cell * per_cell);
+    for r in 0..per_cell {
+        let start = (dy * per_cell + r) * block_side + dx * per_cell;
+        out.extend_from_slice(&block[start..start + per_cell]);
+    }
+    Some(out)
+}
+
+/// Rasterised Level-4 object LOD squares kept by [`RecordSource`]: at most
+/// [`LOD_BLOCK_CACHE_SQUARES`]. The window of 32 × 32 cells touches at most 9 × 9 = 81
+/// squares (8 × 8 when it lines up with the LOD grid), so the cap keeps the whole window
+/// with room to spare. At Physical lighting's 32 texels a cell a square is 128 × 128 heights
+/// (64 KiB), so a full cache holds at most 8 MiB; squares without a block cost only their
+/// entry.
+pub const LOD_BLOCK_CACHE_SQUARES: usize = 128;
+
+/// A square's key: worldspace, then the square's south-west cell.
+type BlockKey = (u32, i32, i32);
+/// A square's rasterised heights, `None` where it has no block (or none could be read).
+type BlockHeights = Option<Arc<Vec<f32>>>;
+
+/// The cache behind [`RecordSource::cell_occluder_tile`] [engineering choice]: an entry
+/// answers only for the texel size it was made at (another is a miss and is made again),
+/// and when full, the entry evicted is one of another worldspace if any, otherwise the
+/// one farthest (Chebyshev, in cells) from the square being added, so the squares around
+/// the camera stay. It holds at most `cap` squares ([`LOD_BLOCK_CACHE_SQUARES`] by default;
+/// the far map's [`FAR_LOD_BLOCK_CACHE_SQUARES`]).
+struct BlockCache {
+    entries: HashMap<BlockKey, (usize, BlockHeights)>,
+    cap: usize,
+}
+
+impl Default for BlockCache {
+    fn default() -> BlockCache {
+        BlockCache::with_cap(LOD_BLOCK_CACHE_SQUARES)
+    }
+}
+
+impl BlockCache {
+    /// An empty cache of at most `cap` squares (at least one).
+    fn with_cap(cap: usize) -> BlockCache {
+        BlockCache { entries: HashMap::new(), cap: cap.max(1) }
+    }
+
+    /// The square's rasterised heights made at `side` texels a side: `Some(None)` for a
+    /// square known to have no block, `None` when not cached at that side.
+    pub fn get(&self, key: BlockKey, side: usize) -> Option<BlockHeights> {
+        self.entries.get(&key).filter(|(s, _)| *s == side).map(|(_, h)| h.clone())
+    }
+
+    /// Keep a square's heights (`None`: no block there), evicting first when full.
+    pub fn insert(&mut self, key: BlockKey, side: usize, heights: BlockHeights) {
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.cap {
+            let (world, x, y) = key;
+            let victim = self
+                .entries
+                .keys()
+                .copied()
+                .max_by_key(|&(w, kx, ky)| (w != world, (kx - x).abs().max((ky - y).abs()), kx, ky, w));
+            if let Some(victim) = victim {
+                self.entries.remove(&victim);
+            }
+        }
+        self.entries.insert(key, (side, heights));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, key: BlockKey) -> bool {
+        self.entries.contains_key(&key)
+    }
+}
+
+fn nif_affine(t: &fnv_nif::scene::Transform) -> Affine3A {
+    let m = Mat3::from_cols_array(&t.rotation).transpose();
+    Affine3A::from_mat3_translation(m * t.scale, Vec3::from_array(t.translation))
+}
+
+/// Rasterize one world-space triangle `(v0, v1, v2)` (game axes: x east, y north, z up) into a
+/// top-down max-height grid `out` (`side × side`, `texel` world units per texel, south-west
+/// corner at `origin_xy`). Skips vertical/paper-thin cards (trees, fences, lattice billboards)
+/// whose horizontal projection or upward normal is tiny so only solid cliffs, mesas, canyons,
+/// roofs, and buildings cast heightfield shadows [design].
+pub fn rasterize_triangle_max(
+    v0: Vec3,
+    v1: Vec3,
+    v2: Vec3,
+    origin_xy: Vec2,
+    texel: f32,
+    side: usize,
+    out: &mut [f32],
+) {
+    if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() || side == 0 || texel <= 0.0 {
+        return;
+    }
+    let min_x = v0.x.min(v1.x).min(v2.x);
+    let max_x = v0.x.max(v1.x).max(v2.x);
+    let min_y = v0.y.min(v1.y).min(v2.y);
+    let max_y = v0.y.max(v1.y).max(v2.y);
+    let span = side as f32 * texel;
+    // Reject triangles wholly outside the grid before computing cross products or stamping.
+    if max_x < origin_xy.x || min_x > origin_xy.x + span || max_y < origin_xy.y || min_y > origin_xy.y + span {
+        return;
+    }
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let normal = e1.cross(e2);
+    let n_len = normal.length();
+    // Twice the signed horizontal (XY) area of the triangle in game units².
+    let area2 = normal.z;
+    // Skip near-vertical billboards (crossed tree/bush cards, fences) and sub-pixel slivers.
+    if n_len <= 1e-4 || area2.abs() < 64.0 || normal.z.abs() < 0.14 * n_len {
+        return;
+    }
+    let inv_texel = 1.0 / texel;
+    let max_idx = (side - 1) as i32;
+
+    // Also stamp each finite vertex's own texel so narrow cliff crests/spires are never missed
+    // between texel centres.
+    for v in [v0, v1, v2] {
+        if !(-100_000.0..=100_000.0).contains(&v.z) {
+            continue;
+        }
+        let ix = ((v.x - origin_xy.x) * inv_texel).floor() as i32;
+        let iy = ((v.y - origin_xy.y) * inv_texel).floor() as i32;
+        if (0..=max_idx).contains(&ix) && (0..=max_idx).contains(&iy) {
+            let idx = iy as usize * side + ix as usize;
+            if v.z > out[idx] {
+                out[idx] = v.z;
+            }
+        }
+    }
+
+    let raw_x0 = ((min_x - origin_xy.x) * inv_texel).floor() as i32;
+    let raw_x1 = ((max_x - origin_xy.x) * inv_texel).floor() as i32;
+    let raw_y0 = ((min_y - origin_xy.y) * inv_texel).floor() as i32;
+    let raw_y1 = ((max_y - origin_xy.y) * inv_texel).floor() as i32;
+    if raw_x1 < 0 || raw_x0 > max_idx || raw_y1 < 0 || raw_y0 > max_idx {
+        return;
+    }
+    let x0 = raw_x0.max(0);
+    let x1 = raw_x1.min(max_idx);
+    let y0 = raw_y0.max(0);
+    let y1 = raw_y1.min(max_idx);
+
+    // Ensure positive orientation for barycentric inside test.
+    let (a, b, c, inv_area2) = if area2 > 0.0 {
+        (v0, v1, v2, 1.0 / area2)
+    } else {
+        (v0, v2, v1, -1.0 / area2)
+    };
+    let eps = -1e-4 * area2.abs();
+    for iy in y0..=y1 {
+        let py = origin_xy.y + (iy as f32 + 0.5) * texel;
+        let row = iy as usize * side;
+        for ix in x0..=x1 {
+            let px = origin_xy.x + (ix as f32 + 0.5) * texel;
+            let w0 = (b.x - px) * (c.y - py) - (b.y - py) * (c.x - px);
+            let w1 = (c.x - px) * (a.y - py) - (c.y - py) * (a.x - px);
+            let w2 = (a.x - px) * (b.y - py) - (a.y - py) * (b.x - px);
+            if w0 >= eps && w1 >= eps && w2 >= eps {
+                let z = (w0 * a.z + w1 * b.z + w2 * c.z) * inv_area2;
+                if (-100_000.0..=100_000.0).contains(&z) {
+                    let idx = row + ix as usize;
+                    if z > out[idx] {
+                        out[idx] = z;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parse a Level-4 object LOD block `.nif` and rasterize its solid cliff/mesa/structure
+/// triangles into a `side × side` top-down max-height grid (`INVALID_HEIGHT` where empty).
+///
+/// A shape's vertices go to game space through every node above it, its tree's root
+/// included, the same product as `lod.rs` draws blocks with (`PreparedModel::root ∘
+/// PreparedShape::transform`, nvf_assets model.rs) for a file with one root. Shapes hidden
+/// in the file (flag bit 0 on the shape or a node above it) are left out, as the drawn model
+/// leaves them out; unlike the model loader, it keeps editor markers and helper shapes, and
+/// gives a shape under a second root its own root's transform rather than the first's. (The
+/// shapes kept and the triangles stamped are the same as before the triangles were read by
+/// [`nif_triangles`]: the same objects, transforms, order and hidden test.)
+pub fn rasterize_lod_block_heights(
+    bytes: &[u8],
+    schema: &fnv_nif::Schema,
+    origin_xy: Vec2,
+    texel: f32,
+    side: usize,
+) -> Option<Vec<f32>> {
+    let (verts, indices) = nif_indexed_with(bytes, schema, false)?;
+    if indices.is_empty() {
+        return None;
+    }
+    let mut grid = vec![INVALID_HEIGHT; side * side];
+    for &[i0, i1, i2] in &indices {
+        rasterize_triangle_max(verts[i0 as usize], verts[i1 as usize], verts[i2 as usize], origin_xy, texel, side, &mut grid);
+    }
+    Some(grid)
+}
+
+/// Walk `start` up through `parent` links, stopping on a cycle or past [`NIF_PARENT_CAP`]
+/// hops (defense-in-depth matching `nvf_assets::nif_spawn::shape_props`).
+fn ancestor_chain(start: usize, parent_of: impl Fn(usize) -> Option<usize>) -> Vec<usize> {
+    let mut chain = Vec::with_capacity(8);
+    let mut cur = Some(start);
+    while let Some(b) = cur {
+        if chain.len() >= NIF_PARENT_CAP || chain.contains(&b) {
+            break;
+        }
+        chain.push(b);
+        cur = parent_of(b);
+    }
+    chain
+}
+
+/// Extract a `.nif`'s solid shapes as indexed vertices and triangle indices in the file's
+/// own space. `None` when the file does not parse or holds no scene object.
+///
+/// When `statics` is true (placed static models, docs/design/far-shadows.md §9), also leaves
+/// out shapes that cast nothing solid [design, from the shape data]:
+/// - under a node named `EditorMarker…` [documented: nif.xml BSXFlags bit 5 "EditorMarkers
+///   present"; `nvf_assets::nif_spawn::is_editor_marker`];
+/// - under a `NiBillboardNode` [documented: nif.xml: a camera-facing card];
+/// - whose effective `NiAlphaProperty` (inherited from ancestors down to the shape, matching
+///   `nvf_assets::nif_spawn::shape_props`) resolves through `nvf_assets::nif_spawn::alpha_mode`
+///   to a translucent mode (`Blend`, `Add`, `Multiply`; opaque and alpha-tested `Mask`
+///   cut-outs, including blended+tested shapes above `BLEND_TEST_CUT`, are kept).
+pub fn nif_indexed_with(bytes: &[u8], schema: &fnv_nif::Schema, statics: bool) -> Option<(Vec<Vec3>, Vec<[u32; 3]>)> {
+    let nif = fnv_nif::NifFile::parse(bytes, Some(schema)).ok()?;
+    let dec = fnv_nif::scene::Decoded::new(&nif, bytes, schema);
+    let objects = fnv_nif::scene::scene_objects(&nif, &dec);
+    if objects.is_empty() {
+        return None;
+    }
+    let by_block: HashMap<usize, &fnv_nif::scene::SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
+    let parent_of = |b: usize| by_block.get(&b).and_then(|obj| obj.parent);
+    let mut world_xforms: HashMap<usize, Affine3A> = HashMap::with_capacity(objects.len());
+    for o in &objects {
+        let mut chain = Vec::new();
+        let mut cur = Some(o.block);
+        while let Some(b) = cur {
+            if let Some(&cached) = world_xforms.get(&b) {
+                let mut acc = cached;
+                for &node in chain.iter().rev() {
+                    if let Some(obj) = by_block.get(&node) {
+                        acc *= nif_affine(&obj.transform);
+                        world_xforms.insert(node, acc);
+                    }
+                }
+                chain.clear();
+                break;
+            }
+            if chain.len() >= NIF_PARENT_CAP || chain.contains(&b) {
+                break;
+            }
+            chain.push(b);
+            cur = parent_of(b);
+        }
+        if !chain.is_empty() {
+            let mut acc = Affine3A::IDENTITY;
+            for &node in chain.iter().rev() {
+                if let Some(obj) = by_block.get(&node) {
+                    acc *= nif_affine(&obj.transform);
+                    world_xforms.insert(node, acc);
+                }
+            }
+        }
+    }
+
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+    for o in &objects {
+        if o.is_node {
+            continue;
+        }
+        let chain = ancestor_chain(o.block, parent_of);
+        // Hidden in the file (flags bit 0, on the shape or a node above it): the drawn model
+        // leaves these out (nvf_assets model.rs), so they cast nothing here either.
+        if chain.iter().any(|&n| dec.get(n as i32).and_then(|s| s.int("flags")).unwrap_or(0) & 1 != 0) {
+            continue;
+        }
+        if statics {
+            let mut non_solid = false;
+            let mut alpha: Option<(i64, i64)> = None;
+            // Walk root-to-shape so child NiAlphaProperty overrides an ancestor's, matching
+            // `nvf_assets::nif_spawn::shape_props`.
+            for &n in chain.iter().rev() {
+                if let Some(obj) = by_block.get(&n) {
+                    if nvf_assets::nif_spawn::is_editor_marker(obj.name.as_deref()) || dec.is_a(n, "NiBillboardNode") {
+                        non_solid = true;
+                        break;
+                    }
+                }
+                if let Some(refs) = dec.get(n as i32).and_then(|s| s.refs("properties")) {
+                    for &r in refs {
+                        if nif.blocks.get(r as usize).is_some_and(|p| p.type_name == "NiAlphaProperty") {
+                            if let Some(a) = dec.get(r) {
+                                alpha = Some((a.int("flags").unwrap_or(0), a.int("threshold").unwrap_or(128)));
+                            }
+                        }
+                    }
+                }
+            }
+            if non_solid
+                || alpha.is_some_and(|(flags, threshold)| {
+                    !matches!(nvf_assets::nif_spawn::alpha_mode(flags, threshold), AlphaMode::Opaque | AlphaMode::Mask(_))
+                })
+            {
+                continue;
+            }
+        }
+        let Some(shape) = dec.get(o.block as i32) else { continue };
+        let Some(data_ref) = shape.int("data") else { continue };
+        let Some(data) = dec.get(data_ref as i32) else { continue };
+        let mesh = fnv_nif::scene::mesh_data(data);
+        if mesh.positions.is_empty() || mesh.triangles.is_empty() {
+            continue;
+        }
+        let Ok(base) = u32::try_from(verts.len()) else { continue };
+        let count = mesh.positions.len();
+        let xform = world_xforms.get(&o.block).copied().unwrap_or(Affine3A::IDENTITY);
+        verts.extend(mesh.positions.iter().map(|&p| xform.transform_point3(Vec3::from_array(p))));
+        for [i0, i1, i2] in mesh.triangles {
+            let (u0, u1, u2) = (i0 as usize, i1 as usize, i2 as usize);
+            if u0 < count && u1 < count && u2 < count {
+                indices.push([base + i0, base + i1, base + i2]);
+            }
+        }
+    }
+    Some((verts, indices))
+}
+
+/// Parse a `.nif` into an indexed [`ModelMesh`] using [`nif_indexed_with`].
+pub fn nif_mesh_with(bytes: &[u8], schema: &fnv_nif::Schema, statics: bool) -> Option<ModelMesh> {
+    let (verts, indices) = nif_indexed_with(bytes, schema, statics)?;
+    ModelMesh::from_indexed(verts, indices)
+}
+
+/// A `.nif`'s triangles in the file's own space: every shape's vertices through every node
+/// above it, shapes hidden in the file (flag bit 0 on the shape or a node above it) left out
+/// ([`rasterize_lod_block_heights`]'s rules; also the placed statics' models, §9 of
+/// docs/design/far-shadows.md). `None` when the file does not parse or holds no scene object.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn nif_triangles(bytes: &[u8], schema: &fnv_nif::Schema) -> Option<Vec<[Vec3; 3]>> {
+    nif_triangles_with(bytes, schema, false)
+}
+
+/// [`nif_triangles`] for a placed static's model (`statics`, docs/design/far-shadows.md §9),
+/// backed by [`nif_indexed_with`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn nif_triangles_with(bytes: &[u8], schema: &fnv_nif::Schema, statics: bool) -> Option<Vec<[Vec3; 3]>> {
+    let (verts, indices) = nif_indexed_with(bytes, schema, statics)?;
+    Some(indices.into_iter().map(|[i0, i1, i2]| [verts[i0 as usize], verts[i1 as usize], verts[i2 as usize]]).collect())
+}
+
+/// LAND heights (and under Physical lighting, cached Level-4 object LOD cliff/structure
+/// heights) through the world index and VFS.
 pub struct RecordSource {
     pub lo: &'static LoadOrder<'static>,
     pub schema: &'static Schema,
     pub index: &'static WorldIndex,
+    game: Option<nvf_assets::GameData>,
+    /// Whether the Level-4 object LOD blocks raise the cells (`GridSpec::objects`).
+    blocks: bool,
+    lod_worlds: Mutex<HashMap<u32, Option<LodWorldMeta>>>,
+    lod_blocks: Mutex<BlockCache>,
+    /// The placed statics (docs/design/far-shadows.md §9), while wanted for this map.
+    statics: Option<StaticsSource>,
+}
+
+/// Validate ESM `OBND` bounds `(min, max)` in model space: finite, ordered (`lo <= hi`),
+/// and non-degenerate (`lo != hi`). Absent or all-zero OBND returns `None`, falling back to
+/// parsed mesh bounds.
+pub fn valid_obnd(bounds: Option<([f32; 3], [f32; 3])>) -> Option<(Vec3, Vec3)> {
+    let (lo, hi) = bounds?;
+    let (lo, hi) = (Vec3::from_array(lo), Vec3::from_array(hi));
+    if !lo.is_finite() || !hi.is_finite() || lo.x > hi.x || lo.y > hi.y || lo.z > hi.z || lo == hi {
+        return None;
+    }
+    Some((lo, hi))
+}
+
+/// Conservative OBND size pre-filter before reading a `.nif`: allows [`STATICS_OBND_MARGIN`]
+/// units for `i16` OBND rounding; exact solid mesh bounds are verified with
+/// [`caster_size_passes`] once the mesh is loaded.
+pub fn obnd_may_pass(lo: Vec3, hi: Vec3) -> bool {
+    hi.z - lo.z >= STATICS_MIN_HEIGHT - STATICS_OBND_MARGIN
+        && (hi.x - lo.x).max(hi.y - lo.y) >= STATICS_MIN_WIDTH - STATICS_OBND_MARGIN
+}
+
+/// Cached static-base metadata resolved from ESM records (and VFS LOD presence check).
+#[derive(Clone, Debug)]
+struct StaticBase {
+    /// Preferred mesh path: `<model>_lod.nif` (or `<model>_lod_0.nif`) when present beside
+    /// the full model, else the full model path [design: #8226].
+    path: String,
+    /// Full model fallback when `path` is a `_lod` mesh (used if the LOD mesh fails to parse
+    /// or has no solid triangles).
+    fallback: Option<String>,
+    /// Model-space bounds `(lo, hi)` from ESM `OBND` (`from_obnd = true`) or from a previous
+    /// mesh parse (`from_obnd = false`), `None` when not yet known.
+    bounds: Option<(Vec3, Vec3)>,
+    from_obnd: bool,
+}
+
+impl RecordSource {
+    /// The persistent references of worldspace `world` by the cell they stand in (as
+    /// world.rs `WorldData::set_world` indexes them), made once per worldspace. Holds the
+    /// mutex across the one-time scan so concurrent loader threads never duplicate it.
+    fn persistent_refs(&self, st: &StaticsSource, world: u32) -> Arc<HashMap<Cell, Vec<u32>>> {
+        let mut guard = st.persistent.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((w, map)) = guard.as_ref() {
+            if *w == world {
+                return map.clone();
+            }
+        }
+        let mut map: HashMap<Cell, Vec<u32>> = HashMap::new();
+        let pc = self.index.worldspaces.get(&world).and_then(|w| w.persistent_cell).and_then(|c| self.index.cells.get(&c));
+        for &r in pc.map_or(&[][..], |c| &c.refs) {
+            if let Some(p) = self.index.placement(self.lo, self.schema, r) {
+                map.entry(cell_of(p.position[0], p.position[1])).or_default().push(r);
+            }
+        }
+        let map = Arc::new(map);
+        *guard = Some((world, map.clone()));
+        map
+    }
+
+    /// The model and bounds a base shows when it may cast as a placed static: a STAT or SCOL
+    /// (not a SpeedTree), with a model that is not a marker or an effect [design: actors,
+    /// items, doors, activators, moveable and havok clutter, lights, trees and grass are other
+    /// records and never cast here; effect meshes by their folder, a hypothesis]. Prefers
+    /// `<model>_lod.nif` (or `<model>_lod_0.nif`) when present beside the full model [design].
+    fn static_base(&self, st: &StaticsSource, game: &nvf_assets::GameData, base: u32, markers: u64) -> Option<StaticBase> {
+        {
+            let mut mc = st.marker_caches.lock().unwrap_or_else(PoisonError::into_inner);
+            if mc.sync(markers) {
+                if let Some(found) = mc.bases.get(&base) {
+                    return found.clone();
+                }
+            }
+        }
+        let entry = fnv_world::placed::base_object(self.lo, self.schema, base).and_then(|b| {
+            if !matches!(&b.sig, b"STAT" | b"SCOL") || b.is_speedtree() {
+                return None;
+            }
+            let full = b.world_model_path()?;
+            if crate::world::is_drawn_marker(b.form_id, &full) || full.starts_with("meshes\\effects\\") {
+                return None;
+            }
+            let (path, fallback) = match crate::distant_objects::lod_model(&full, |p| game.vfs.exists(p)) {
+                Some(lod) => (lod, Some(full)),
+                None => (full, None),
+            };
+            let bounds = valid_obnd(b.bounds);
+            Some(StaticBase { path, fallback, from_obnd: bounds.is_some(), bounds })
+        });
+        let mut mc = st.marker_caches.lock().unwrap_or_else(PoisonError::into_inner);
+        if mc.sync(markers) {
+            if mc.bases.len() >= STATICS_BASES {
+                mc.bases.clear();
+            }
+            mc.bases.insert(base, entry.clone());
+        }
+        entry
+    }
+
+    /// Read and parse a static mesh (trying `path`, then `fallback` if `path` is a LOD model
+    /// that failed to parse or yielded no solid triangles) without touching `ModelCache`.
+    fn parse_static_mesh(game: &nvf_assets::GameData, path: &str, fallback: Option<&str>) -> Option<Arc<ModelMesh>> {
+        let parse = |p: &str| game.read(p).and_then(|bytes| nif_mesh_with(&bytes, &game.schema, true)).map(Arc::new);
+        parse(path).or_else(|| fallback.and_then(parse))
+    }
+
+    /// A model's indexed mesh, parsed once and kept in the LRU cache
+    /// ([`STATICS_MODEL_CACHE_TRIS`]).
+    ///
+    /// The cache is the only long-lived holder of a mesh (the caster lists keep paths, not
+    /// meshes), so its bound is the memory's: at most [`STATICS_MODEL_CACHE_TRIS`] triangles,
+    /// plus one model larger than that alone, plus what each loader thread holds while it
+    /// rasterises one cell. Two threads that parse the same model at once keep the first one
+    /// stored and count it once (review of the far map, finding 2).
+    fn static_mesh(&self, st: &StaticsSource, game: &nvf_assets::GameData, path: &str, fallback: Option<&str>) -> Option<Arc<ModelMesh>> {
+        if let Some(found) = st.models.lock().unwrap_or_else(PoisonError::into_inner).get(path) {
+            return found;
+        }
+        let mesh = Self::parse_static_mesh(game, path, fallback);
+        let mut cache = st.models.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(stored) = cache.get(path) {
+            return stored;
+        }
+        st.stats.models.fetch_add(1, Ordering::Relaxed);
+        cache.store(path, mesh.clone());
+        mesh
+    }
+
+    /// The casters of cell `cell`: its references and the persistent ones standing in it that
+    /// pass the filters (not deleted, drawn with the cell, enabled at the start of a game, a
+    /// static's model, at least [`STATICS_MIN_HEIGHT`] tall and [`STATICS_MIN_WIDTH`] wide),
+    /// made once per cell (single-flight across loader threads) and kept
+    /// ([`STATICS_LIST_CELLS`]).
+    fn caster_list(&self, st: &StaticsSource, game: &nvf_assets::GameData, world: u32, cell: Cell, markers: u64) -> Arc<Vec<ListedCaster>> {
+        let slot = {
+            let mut mc = st.marker_caches.lock().unwrap_or_else(PoisonError::into_inner);
+            if mc.sync(markers) {
+                if !mc.lists.contains_key(&(world, cell)) && mc.lists.len() >= STATICS_LIST_CELLS {
+                    mc.lists.clear();
+                }
+                Some(mc.lists.entry((world, cell)).or_insert_with(|| Arc::new(OnceLock::new())).clone())
+            } else {
+                None
+            }
+        };
+        let build = || {
+            let own = self.index.worldspaces.get(&world).and_then(|w| w.grid.get(&cell)).and_then(|id| self.index.cells.get(id)).map_or(&[][..], |c| &c.refs[..]);
+            let persistent = self.persistent_refs(st, world);
+            let mut out = Vec::new();
+            for &r in own.iter().chain(persistent.get(&cell).into_iter().flatten()) {
+                let Some(p) = self.index.placement(self.lo, self.schema, r) else { continue };
+                if p.deleted() || !crate::world::drawn_with_cell(&p) || !crate::world::enabled(self.lo, self.schema, &p, 0) {
+                    continue;
+                }
+                let Some(base_id) = p.base else { continue };
+                let Some(base) = self.static_base(st, game, base_id, markers) else { continue };
+                let xform = crate::world::ref_affine(&p);
+                let (lo, hi, from_obnd) = if let Some((b_lo, b_hi)) = base.bounds {
+                    let (lo, hi) = transform_bounds(b_lo, b_hi, xform);
+                    let passes = if base.from_obnd { obnd_may_pass(lo, hi) } else { caster_size_passes(lo, hi) };
+                    if !passes {
+                        continue;
+                    }
+                    // Pad OBND XY slightly so integer OBND rounding never misses a cell boundary.
+                    let pad = if base.from_obnd { Vec3::new(2.0, 2.0, 0.0) } else { Vec3::ZERO };
+                    (lo - pad, hi + pad, base.from_obnd)
+                } else {
+                    // No valid OBND on this base: parse the mesh once to learn its bounds,
+                    // store the 24-byte bounds on the base, and only insert the mesh into
+                    // `ModelCache` if this placement actually passes the size filter.
+                    let cached = st.models.lock().unwrap_or_else(PoisonError::into_inner).get(&base.path);
+                    let (mesh, from_cache) = match cached {
+                        Some(m) => (m, true),
+                        None => (Self::parse_static_mesh(game, &base.path, base.fallback.as_deref()), false),
+                    };
+                    let Some(mesh) = mesh else {
+                        if !from_cache {
+                            let mut cache = st.models.lock().unwrap_or_else(PoisonError::into_inner);
+                            if cache.get(&base.path).is_none() {
+                                st.stats.models.fetch_add(1, Ordering::Relaxed);
+                                cache.store(&base.path, None);
+                            }
+                        }
+                        let mut mc = st.marker_caches.lock().unwrap_or_else(PoisonError::into_inner);
+                        if mc.sync(markers) {
+                            mc.bases.insert(base_id, None);
+                        }
+                        continue;
+                    };
+                    {
+                        let mut mc = st.marker_caches.lock().unwrap_or_else(PoisonError::into_inner);
+                        if mc.sync(markers) {
+                            if let Some(Some(entry)) = mc.bases.get_mut(&base_id) {
+                                entry.bounds = Some((mesh.lo, mesh.hi));
+                                entry.from_obnd = false;
+                            }
+                        }
+                    }
+                    let (lo, hi) = world_bounds(&mesh, xform);
+                    if !caster_size_passes(lo, hi) {
+                        continue;
+                    }
+                    if !from_cache {
+                        let mut cache = st.models.lock().unwrap_or_else(PoisonError::into_inner);
+                        if cache.get(&base.path).is_none() {
+                            st.stats.models.fetch_add(1, Ordering::Relaxed);
+                            cache.store(&base.path, Some(mesh));
+                        }
+                    }
+                    (lo, hi, false)
+                };
+                let distant = fnv_world::placed::placement_visible_when_distant(self.lo, &p);
+                out.push(ListedCaster { xform, path: base.path, fallback: base.fallback, lo, hi, distant, from_obnd });
+            }
+            Arc::new(out)
+        };
+        match slot {
+            Some(slot) => slot.get_or_init(build).clone(),
+            None => build(),
+        }
+    }
+    fn lod_meta(&self, world: u32) -> Option<LodWorldMeta> {
+        let game = self.game.as_ref()?;
+        let mut cache = self.lod_worlds.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.get(&world) {
+            return cached.clone();
+        }
+        let name = crate::lod::lod_world_name(self.index, world);
+        let meta = (!name.is_empty()).then(|| {
+            let origin = crate::lod::named_grid_origin(game, &name);
+            LodWorldMeta { name, origin }
+        });
+        cache.insert(world, meta.clone());
+        meta
+    }
 }
 
 impl HeightSource for RecordSource {
@@ -401,12 +1420,525 @@ impl HeightSource for RecordSource {
         let land = self.index.cells.get(id)?.land?;
         load_land(self.lo, self.schema, land, LandParts::HEIGHTS)?.heights
     }
+
+    fn cell_statics_tiles(&self, world: u32, cell: Cell, per_cell: usize, include_near: bool) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
+        let (st, game) = (self.statics.as_ref()?, self.game.as_ref()?);
+        let started = Instant::now();
+        // The cell's own casters and its eight neighbours': a static standing in the next cell
+        // can reach into this one (each is rasterised only where its bounds meet the cell).
+        // A script's SetInternalMarker changes which bases are markers: sync generation under
+        // the marker-caches lock so bases and lists clear atomically and stale in-flight
+        // threads never poison the cleared maps.
+        let markers = crate::world::script_markers_generation();
+        st.marker_caches.lock().unwrap_or_else(PoisonError::into_inner).sync(markers);
+        let lists: Vec<Arc<Vec<ListedCaster>>> =
+            (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (cell.0 + dx, cell.1 + dy))).map(|c| self.caster_list(st, game, world, c, markers)).collect();
+        // Only the casters that are needed (`include_near || c.distant`) and whose bounds meet
+        // the cell fetch their mesh from the LRU cache.
+        let mut casters = Vec::new();
+        let (mut own_casters, mut own_distant) = (0u64, 0u64);
+        for (list_idx, list) in lists.iter().enumerate() {
+            let own_cell = list_idx == 4;
+            for c in list.iter() {
+                if (!include_near && !c.distant) || !c.meets(cell) {
+                    continue;
+                }
+                let Some(mesh) = self.static_mesh(st, game, &c.path, c.fallback.as_deref()) else { continue };
+                let (lo, hi) = if c.from_obnd {
+                    let (lo, hi) = world_bounds(&mesh, c.xform);
+                    if !caster_size_passes(lo, hi) || !bounds_meet_cell(lo, hi, cell) {
+                        continue;
+                    }
+                    (lo, hi)
+                } else {
+                    (c.lo, c.hi)
+                };
+                if own_cell {
+                    own_casters += 1;
+                    if c.distant {
+                        own_distant += 1;
+                    }
+                }
+                casters.push(Caster { xform: c.xform, mesh, lo, hi, distant: c.distant });
+            }
+        }
+        st.stats.casters.fetch_add(own_casters, Ordering::Relaxed);
+        st.stats.distant.fetch_add(own_distant, Ordering::Relaxed);
+        let tiles = rasterize_casters_with(casters.iter(), cell, per_cell, include_near);
+        st.stats.nanos.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        tiles
+    }
+
+    fn cell_occluder_tile(&self, world: u32, cell: Cell, per_cell: usize) -> Option<Vec<f32>> {
+        if !self.blocks {
+            return None;
+        }
+        let game = self.game.as_ref()?;
+        let meta = self.lod_meta(world)?;
+        let square = lod_square_of(cell, meta.origin);
+        let block_side = per_cell * crate::lod::LEVEL as usize;
+        let key = (world, square.0, square.1);
+
+        // The lock is taken only to look up and to store, never across the file read and
+        // the parse below. Two loader threads asking for cells of the same square at once
+        // may both miss and both make it; the second store replaces the first with the same
+        // heights, which costs one parse and nothing else [engineering choice].
+        let cached = self.lod_blocks.lock().unwrap_or_else(PoisonError::into_inner).get(key, block_side);
+        let block_heights = match cached {
+            Some(found) => found,
+            None => {
+                let path = crate::lod::block_path(&meta.name, square.0, square.1);
+                let origin_xy = Vec2::new(square.0 as f32 * CELL_SIZE, square.1 as f32 * CELL_SIZE);
+                let texel = CELL_SIZE / per_cell as f32;
+                let parsed = game
+                    .read(&path)
+                    .and_then(|bytes| rasterize_lod_block_heights(&bytes, &game.schema, origin_xy, texel, block_side))
+                    .map(Arc::new);
+                self.lod_blocks.lock().unwrap_or_else(PoisonError::into_inner).insert(key, block_side, parsed.clone());
+                parsed
+            }
+        }?;
+        slice_cell_tile(&block_heights, square, cell, per_cell)
+    }
 }
 
-/// Answer one request (what a loader thread does).
+/// Raise `dst` to `src` texel by texel (the larger wins); whether any texel rose. A tile of
+/// another length changes nothing.
+fn max_into(dst: &mut [f32], src: &[f32]) -> bool {
+    if dst.len() != src.len() {
+        return false;
+    }
+    let mut rose = false;
+    for (d, &s) in dst.iter_mut().zip(src) {
+        if s > *d {
+            *d = s;
+            rose = true;
+        }
+    }
+    rose
+}
+
+/// Answer one request (what a loader thread does): the LAND tile, raised by the object LOD
+/// blocks and the "visible when distant" statics (their full models; the block holds their
+/// LOD stand-in, and the maximum of the two counts the higher of them once, never both), then
+/// by the near-only statics; with the LAND tile and the tile before the near-only statics
+/// kept beside it where they differ.
 pub fn run_request(source: &dyn HeightSource, step: usize, req: Request) -> CellResult {
-    let tile = source.cell_heights(req.world, req.cell).filter(|h| h.len() == LAND_SIDE * LAND_SIDE).map(|h| downsample_max(&h, step));
-    CellResult { generation: req.generation, cell: req.cell, tile }
+    let (mut land, mut objects) = (None, None);
+    let tile = source.cell_heights(req.world, req.cell).filter(|h| h.len() == LAND_SIDE * LAND_SIDE).map(|h| {
+        let mut t = downsample_max(&h, step);
+        let per = (LAND_SIDE - 1) / step;
+        let base = t.clone();
+        let mut raised = false;
+        if let Some(occ) = source.cell_occluder_tile(req.world, req.cell, per) {
+            raised |= max_into(&mut t, &occ);
+        }
+        if let Some((distant, near)) = source.cell_statics_tiles(req.world, req.cell, per, req.near_statics) {
+            raised |= max_into(&mut t, &distant);
+            if let Some(near) = near {
+                let before = t.clone();
+                if max_into(&mut t, &near) {
+                    raised = true;
+                    objects = Some(before);
+                }
+            }
+        }
+        if raised {
+            land = Some(base);
+        }
+        t
+    });
+    CellResult { generation: req.generation, cell: req.cell, tile, land, objects, near_statics: req.near_statics }
+}
+
+/// A model's indexed geometry in its own space ([`nif_indexed_with`]) and its bounds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelMesh {
+    pub verts: Vec<Vec3>,
+    pub indices: Vec<[u32; 3]>,
+    pub lo: Vec3,
+    pub hi: Vec3,
+}
+
+impl ModelMesh {
+    /// Build an indexed mesh from `verts` and `indices`, dropping out-of-bounds or non-finite
+    /// triangles and computing bounds over referenced vertices. `None` without a valid triangle.
+    pub fn from_indexed(verts: Vec<Vec3>, indices: Vec<[u32; 3]>) -> Option<ModelMesh> {
+        let mut clean = Vec::with_capacity(indices.len());
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for tri in indices {
+            let (Some(&v0), Some(&v1), Some(&v2)) = (verts.get(tri[0] as usize), verts.get(tri[1] as usize), verts.get(tri[2] as usize)) else {
+                continue;
+            };
+            if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() {
+                continue;
+            }
+            lo = lo.min(v0).min(v1).min(v2);
+            hi = hi.max(v0).max(v1).max(v2);
+            clean.push(tri);
+        }
+        if clean.is_empty() {
+            return None;
+        }
+        Some(ModelMesh { verts, indices: clean, lo, hi })
+    }
+
+    /// The mesh of unindexed `tris` with their bounds; `None` without a finite triangle.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn new(tris: Vec<[Vec3; 3]>) -> Option<ModelMesh> {
+        let mut verts = Vec::with_capacity(tris.len() * 3);
+        let mut indices = Vec::with_capacity(tris.len());
+        for [a, b, c] in tris {
+            if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+                continue;
+            }
+            let base = u32::try_from(verts.len()).ok()?;
+            verts.extend([a, b, c]);
+            indices.push([base, base + 1, base + 2]);
+        }
+        ModelMesh::from_indexed(verts, indices)
+    }
+
+    /// Triangle count (for [`ModelCache`] accounting).
+    pub fn tri_count(&self) -> usize {
+        self.indices.len()
+    }
+}
+
+/// A placed static as the maps rasterise it (game space: x east, y north, z up).
+#[derive(Debug, Clone)]
+pub struct Caster {
+    /// Model to game space: the reference's place, rotation and scale (world.rs `ref_affine`).
+    pub xform: Affine3A,
+    pub mesh: Arc<ModelMesh>,
+    /// Its bounds in game space.
+    pub lo: Vec3,
+    pub hi: Vec3,
+    /// "Visible when distant" (its own flag or its base's): drawn at any distance, as its LOD
+    /// block stand-in beyond the loaded cells.
+    pub distant: bool,
+}
+
+/// A cell's caster as its list keeps it: the model's path, not its mesh, so the lists never
+/// hold meshes the model cache let go ([`Caster`] is made from it when a cell is rasterised).
+#[derive(Debug, Clone)]
+pub struct ListedCaster {
+    pub xform: Affine3A,
+    pub path: String,
+    pub fallback: Option<String>,
+    pub lo: Vec3,
+    pub hi: Vec3,
+    pub distant: bool,
+    /// True when `(lo, hi)` came from ESM `OBND` pre-filtering; exact solid mesh bounds are
+    /// re-checked once the mesh is loaded.
+    pub from_obnd: bool,
+}
+
+/// Whether game-space bounds `lo..hi` meet cell `cell`'s square.
+pub fn bounds_meet_cell(lo: Vec3, hi: Vec3, cell: Cell) -> bool {
+    let origin = Vec2::new(cell.0 as f32 * CELL_SIZE, cell.1 as f32 * CELL_SIZE);
+    !(hi.x < origin.x || hi.y < origin.y || lo.x > origin.x + CELL_SIZE || lo.y > origin.y + CELL_SIZE)
+}
+
+impl ListedCaster {
+    /// Whether its bounds meet cell `cell`'s square.
+    pub fn meets(&self, cell: Cell) -> bool {
+        bounds_meet_cell(self.lo, self.hi, cell)
+    }
+}
+
+/// Transform model-space bounds `lo..hi` into game space through `xform` (all eight corners).
+pub fn transform_bounds(lo_in: Vec3, hi_in: Vec3, xform: Affine3A) -> (Vec3, Vec3) {
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for i in 0..8 {
+        let c = Vec3::new(
+            if i & 1 == 0 { lo_in.x } else { hi_in.x },
+            if i & 2 == 0 { lo_in.y } else { hi_in.y },
+            if i & 4 == 0 { lo_in.z } else { hi_in.z },
+        );
+        let w = xform.transform_point3(c);
+        lo = lo.min(w);
+        hi = hi.max(w);
+    }
+    (lo, hi)
+}
+
+/// The game-space bounds of `mesh` placed by `xform` (its bounds' eight corners).
+pub fn world_bounds(mesh: &ModelMesh, xform: Affine3A) -> (Vec3, Vec3) {
+    transform_bounds(mesh.lo, mesh.hi, xform)
+}
+
+/// Whether a static with game-space bounds `lo..hi` casts into the maps: at least
+/// [`STATICS_MIN_HEIGHT`] tall and [`STATICS_MIN_WIDTH`] wide along x or y.
+pub fn caster_size_passes(lo: Vec3, hi: Vec3) -> bool {
+    hi.z - lo.z >= STATICS_MIN_HEIGHT && (hi.x - lo.x).max(hi.y - lo.y) >= STATICS_MIN_WIDTH
+}
+
+/// Rasterise `casters` into cell `cell`'s tile(s) (`per_cell × per_cell`, rows south to
+/// north, [`INVALID_HEIGHT`] where nothing stands): the "visible when distant" statics and,
+/// when `include_near` is true, optionally the near-only statics. Each mesh's shared vertices
+/// are transformed once per caster before triangle rasterisation. `None` when nothing rose
+/// above [`INVALID_HEIGHT`].
+pub fn rasterize_casters_with<'a>(
+    casters: impl Iterator<Item = &'a Caster>,
+    cell: Cell,
+    per_cell: usize,
+    include_near: bool,
+) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
+    let origin = Vec2::new(cell.0 as f32 * CELL_SIZE, cell.1 as f32 * CELL_SIZE);
+    let texel = CELL_SIZE / per_cell as f32;
+    let tile_len = per_cell * per_cell;
+    let mut distant: Option<Vec<f32>> = None;
+    let mut near: Option<Vec<f32>> = None;
+    let mut xformed = Vec::new();
+    for c in casters {
+        if (!include_near && !c.distant) || !bounds_meet_cell(c.lo, c.hi, cell) {
+            continue;
+        }
+        xformed.clear();
+        xformed.extend(c.mesh.verts.iter().map(|&v| c.xform.transform_point3(v)));
+        let out = if c.distant {
+            distant.get_or_insert_with(|| vec![INVALID_HEIGHT; tile_len])
+        } else {
+            near.get_or_insert_with(|| vec![INVALID_HEIGHT; tile_len])
+        };
+        for &[i0, i1, i2] in &c.mesh.indices {
+            rasterize_triangle_max(xformed[i0 as usize], xformed[i1 as usize], xformed[i2 as usize], origin, texel, per_cell, out);
+        }
+    }
+    let has_distant = distant.as_ref().is_some_and(|v| v.iter().any(|&h| h > INVALID_HEIGHT));
+    let has_near = near.as_ref().is_some_and(|v| v.iter().any(|&h| h > INVALID_HEIGHT));
+    if !has_distant && !has_near {
+        return None;
+    }
+    let distant_tile = if has_distant { distant.unwrap() } else { vec![INVALID_HEIGHT; tile_len] };
+    let near_tile = has_near.then(|| near.unwrap());
+    Some((distant_tile, near_tile))
+}
+
+/// [`rasterize_casters_with`] with `include_near = true`, returning both tiles.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn rasterize_casters<'a>(casters: impl Iterator<Item = &'a Caster>, cell: Cell, per_cell: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+    let (distant, near) = rasterize_casters_with(casters, cell, per_cell, true)?;
+    Some((distant, near.unwrap_or_else(|| vec![INVALID_HEIGHT; per_cell * per_cell])))
+}
+
+/// What the statics' loading did since it was last read (the build line).
+#[derive(Default)]
+pub struct StaticsStats {
+    /// Casters rasterised (each cell's own casters counted once), and those "visible when
+    /// distant".
+    pub casters: AtomicU64,
+    pub distant: AtomicU64,
+    /// Models read and parsed (each distinct model counted once when stored).
+    pub models: AtomicU64,
+    /// Time in the statics' loading, summed over the loader threads (nanoseconds).
+    pub nanos: AtomicU64,
+}
+
+/// One node in [`ModelCache`]'s intrusive LRU doubly-linked list.
+struct ModelNode {
+    path: String,
+    mesh: Option<Arc<ModelMesh>>,
+    tris: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// LRU cache for parsed static [`ModelMesh`]es bounded by both entry count (`max_models`) and
+/// total triangle count (`max_tris`). Evicts the least-recently-used entries one by one
+/// instead of clearing the whole cache on overflow.
+struct ModelCache {
+    index: HashMap<String, usize>,
+    nodes: Vec<Option<ModelNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    tris: usize,
+    max_models: usize,
+    max_tris: usize,
+}
+
+impl Default for ModelCache {
+    fn default() -> ModelCache {
+        ModelCache::with_caps(STATICS_MODELS, STATICS_MODEL_CACHE_TRIS)
+    }
+}
+
+impl ModelCache {
+    fn with_caps(max_models: usize, max_tris: usize) -> ModelCache {
+        ModelCache {
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+            tris: 0,
+            max_models: max_models.max(1),
+            max_tris,
+        }
+    }
+
+    fn detach(&mut self, id: usize) {
+        let (prev, next) = {
+            let n = self.nodes[id].as_ref().unwrap();
+            (n.prev, n.next)
+        };
+        if let Some(p) = prev {
+            self.nodes[p].as_mut().unwrap().next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(nx) = next {
+            self.nodes[nx].as_mut().unwrap().prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        let n = self.nodes[id].as_mut().unwrap();
+        n.prev = None;
+        n.next = None;
+    }
+
+    fn push_front(&mut self, id: usize) {
+        let old_head = self.head;
+        {
+            let n = self.nodes[id].as_mut().unwrap();
+            n.prev = None;
+            n.next = old_head;
+        }
+        if let Some(h) = old_head {
+            self.nodes[h].as_mut().unwrap().prev = Some(id);
+        } else {
+            self.tail = Some(id);
+        }
+        self.head = Some(id);
+    }
+
+    fn evict_lru(&mut self) -> bool {
+        let Some(id) = self.tail else { return false };
+        self.detach(id);
+        if let Some(node) = self.nodes[id].take() {
+            self.index.remove(&node.path);
+            self.tris = self.tris.saturating_sub(node.tris);
+            self.free.push(id);
+        }
+        true
+    }
+
+    /// Look up `path`, promoting it to most-recently-used on hit.
+    fn get(&mut self, path: &str) -> Option<Option<Arc<ModelMesh>>> {
+        let &id = self.index.get(path)?;
+        if self.head != Some(id) {
+            self.detach(id);
+            self.push_front(id);
+        }
+        Some(self.nodes[id].as_ref().unwrap().mesh.clone())
+    }
+
+    /// Store `mesh` for `path`, evicting least-recently-used entries until within `max_tris`
+    /// and `max_models`. A single model larger than `max_tris` is stored alone.
+    fn store(&mut self, path: &str, mesh: Option<Arc<ModelMesh>>) {
+        let tris = mesh.as_ref().map_or(0, |m| m.tri_count());
+        if let Some(&id) = self.index.get(path) {
+            let old_tris = self.nodes[id].as_ref().unwrap().tris;
+            self.tris = self.tris.saturating_sub(old_tris);
+            {
+                let n = self.nodes[id].as_mut().unwrap();
+                n.mesh = mesh;
+                n.tris = tris;
+            }
+            self.tris += tris;
+            if self.head != Some(id) {
+                self.detach(id);
+                self.push_front(id);
+            }
+            while self.index.len() > 1 && self.tris > self.max_tris {
+                if self.tail == Some(id) {
+                    break;
+                }
+                self.evict_lru();
+            }
+            return;
+        }
+        while !self.index.is_empty() && (self.tris + tris > self.max_tris || self.index.len() >= self.max_models) {
+            self.evict_lru();
+        }
+        let key = path.to_string();
+        let node = ModelNode { path: key.clone(), mesh, tris, prev: None, next: None };
+        let id = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.index.insert(key, id);
+        self.tris += tris;
+        self.push_front(id);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, path: &str) -> bool {
+        self.index.contains_key(path)
+    }
+}
+
+/// Marker-generation-scoped caches (`bases` and single-flight per-cell `lists`). Kept under
+/// one lock so a `SetInternalMarker` generation bump clears both atomically and stale threads
+/// cannot insert outdated entries after a clear.
+#[derive(Default)]
+struct MarkerCaches {
+    generation: u64,
+    bases: HashMap<u32, Option<StaticBase>>,
+    lists: CasterLists,
+}
+
+impl MarkerCaches {
+    /// Advance to `markers` if newer (clearing `bases` and `lists` atomically). Returns true
+    /// iff `markers` is still the current generation.
+    fn sync(&mut self, markers: u64) -> bool {
+        if markers > self.generation {
+            self.generation = markers;
+            self.bases.clear();
+            self.lists.clear();
+        }
+        self.generation == markers
+    }
+}
+
+/// The placed statics' caches behind [`RecordSource::cell_statics_tiles`] [design]: the
+/// bases' models, the models' indexed meshes, each cell's casters and the worldspace's
+/// persistent references by cell. Locks are taken to look up and to store, never across a
+/// NIF read or parse.
+#[derive(Default)]
+struct StaticsSource {
+    marker_caches: Mutex<MarkerCaches>,
+    models: Mutex<ModelCache>,
+    persistent: Mutex<Option<PersistentRefs>>,
+    stats: Arc<StaticsStats>,
+}
+
+/// Each cell's casters, by worldspace and cell, single-flight via [`OnceLock`].
+type CasterLists = HashMap<(u32, Cell), Arc<OnceLock<Arc<Vec<ListedCaster>>>>>;
+/// A worldspace's persistent references by the cell they stand in.
+type PersistentRefs = (u32, Arc<HashMap<Cell, Vec<u32>>>);
+
+/// The rings of cells around the camera's cell whose placed statics that are not "visible
+/// when distant" are surely drawn: the loaded cells and the full-detail ring (`ring`: 0, 3 or
+/// 4), whichever reaches further [design: docs/design/far-shadows.md §9; no shadow without its
+/// caster]. The Distant objects row's band is left out: it draws a static by its size against
+/// its distance, its triangle budget and the blocks' answers (distant_objects.rs `choose`,
+/// `fit_budget`), which a cell's tile made once cannot follow (review of the far map, finding 5).
+pub fn statics_drawn_rings(ring: i32) -> i32 {
+    LOADED_RINGS.max(ring)
 }
 
 /// The grid with the worldspace and generation its requests belong to.
@@ -417,8 +1949,14 @@ pub struct HeightTracker {
 }
 
 impl HeightTracker {
+    #[cfg_attr(not(test), allow(dead_code))] // the game makes its trackers with `with_recentre`
     pub fn new(texel: f32, side: usize) -> HeightTracker {
         HeightTracker { generation: 0, world: None, grid: HeightGrid::new(texel, side) }
+    }
+
+    /// [`HeightTracker::new`] with a grid that moves past `recentre` cells.
+    pub fn with_recentre(texel: f32, side: usize, recentre: i32) -> HeightTracker {
+        HeightTracker { generation: 0, world: None, grid: HeightGrid::new(texel, side).with_recentre(recentre) }
     }
 
     pub fn world(&self) -> Option<u32> {
@@ -439,18 +1977,43 @@ impl HeightTracker {
 
     /// Follow the camera's cell; when the window was placed or moved, the requests for all
     /// its pending cells, nearest first (they replace the loader's queue).
+    #[cfg_attr(not(test), allow(dead_code))] // production callers use `follow_for_rule`
     pub fn follow(&mut self, at: Cell) -> Option<Vec<Request>> {
+        self.follow_for_rule(at, ObjectRule::default())
+    }
+
+    /// [`HeightTracker::follow`], marking each request `near_statics = true` only when `rule`
+    /// publishes that cell with [`Layer::All`].
+    pub fn follow_for_rule(&mut self, at: Cell, rule: ObjectRule) -> Option<Vec<Request>> {
         let world = self.world?;
         if !self.grid.follow(at) {
             return None;
         }
         let generation = self.generation;
-        Some(self.grid.pending_cells().into_iter().map(|cell| Request { generation, world, cell }).collect())
+        Some(
+            self.grid
+                .pending_cells()
+                .into_iter()
+                .map(|cell| Request { generation, world, cell, near_statics: rule.layer(cell) == Layer::All })
+                .collect(),
+        )
+    }
+
+    /// Request upgraded loads (with near-only statics) for any already-loaded cell that `rule`
+    /// now publishes with [`Layer::All`] and that was previously loaded without them.
+    pub fn upgrade_near_statics(&mut self, rule: ObjectRule) -> Option<Vec<Request>> {
+        let world = self.world?;
+        let cells = self.grid.upgrade_near_statics(rule);
+        if cells.is_empty() {
+            return None;
+        }
+        let generation = self.generation;
+        Some(cells.into_iter().map(|cell| Request { generation, world, cell, near_statics: true }).collect())
     }
 
     /// Take a loader result; false when it is of an earlier generation or no longer wanted.
     pub fn accept(&mut self, r: CellResult) -> bool {
-        r.generation == self.generation && self.grid.apply(r.cell, r.tile.as_deref())
+        r.generation == self.generation && self.grid.apply_layers_with(r.cell, r.tile.as_deref(), r.land.as_deref(), r.objects.as_deref(), r.near_statics)
     }
 }
 
@@ -496,9 +2059,28 @@ impl Loader {
         self.shared.wake.notify_all();
     }
 
+    /// Push `want` ahead of any waiting requests (preserving `want`'s own priority order).
+    pub fn prepend(&self, want: Vec<Request>) {
+        if want.is_empty() {
+            return;
+        }
+        let mut q = self.shared.queue();
+        for req in want.into_iter().rev() {
+            q.waiting.push_front(req);
+        }
+        drop(q);
+        self.shared.wake.notify_all();
+    }
+
     /// A finished request, if any.
     pub fn try_recv(&self) -> Option<CellResult> {
         self.shared.queue().done.pop_front()
+    }
+
+    /// Drop every finished request not taken yet (a worldspace change: all of them are of
+    /// the earlier one).
+    pub fn clear_done(&self) {
+        self.shared.queue().done.clear();
     }
 }
 
@@ -603,8 +2185,77 @@ impl SunHeightfield {
     }
 }
 
+/// Texel size, texels per side and loader threads: Physical lighting's finer grid, or the
+/// display-value one.
+fn grid_layout(physical: bool) -> (f32, usize, usize) {
+    if physical {
+        (PHYSICAL_TEXEL, PHYSICAL_SIDE, PHYSICAL_LOADER_THREADS)
+    } else {
+        (TEXEL, SIDE, LOADER_THREADS)
+    }
+}
+
+/// What a heightfield is built as: the near map's layout ([`grid_layout`]) or the far map's
+/// (docs/design/far-shadows.md §4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridSpec {
+    pub texel: f32,
+    pub side: usize,
+    pub threads: usize,
+    /// [`HeightGrid::with_recentre`].
+    pub recentre: i32,
+    /// Whether the Level-4 object LOD blocks raise the cells.
+    pub objects: bool,
+    /// The block cache's size in squares.
+    pub cache_squares: usize,
+    /// The far map: its log lines are tagged, its objects kept within the blocks' drawn reach.
+    pub far: bool,
+}
+
+/// The near map's spec: [`grid_layout`], objects under Physical lighting only.
+pub fn near_spec(physical: bool) -> GridSpec {
+    let (texel, side, threads) = grid_layout(physical);
+    GridSpec { texel, side, threads, recentre: RECENTRE_CELLS, objects: physical, cache_squares: LOD_BLOCK_CACHE_SQUARES, far: false }
+}
+
+/// The far map's spec [design: docs/design/far-shadows.md §4]: the near map's side, its texel
+/// times [`FAR_TEXEL_RATIO`] (1,024 units display value, 512 Physical, 128 cells across), its
+/// own recentring, one loader thread, and the object blocks in both lighting modes.
+pub fn far_spec(physical: bool) -> GridSpec {
+    let (texel, side, _) = grid_layout(physical);
+    GridSpec {
+        texel: texel * FAR_TEXEL_RATIO as f32,
+        side,
+        threads: FAR_LOADER_THREADS,
+        recentre: FAR_RECENTRE_CELLS,
+        objects: true,
+        cache_squares: FAR_LOD_BLOCK_CACHE_SQUARES,
+        far: true,
+    }
+}
+
+impl GridSpec {
+    /// The log lines' tag.
+    fn tag(&self) -> &'static str {
+        if self.far {
+            "sun heightfield (far)"
+        } else {
+            "sun heightfield"
+        }
+    }
+}
+
+/// The far map keeps its object occluders within this many cells (Chebyshev) of the camera's
+/// cell: the object blocks' drawn reach, `fBlockLoadDistance` (`lod::DEFAULT_FAR`, 125,000
+/// units: 31 cells) [design: no shadow without its caster; a changed `--lod-distance` is not
+/// followed].
+pub fn far_object_rings() -> Option<i32> {
+    object_cut_rings(crate::lod::DEFAULT_FAR)
+}
+
 /// What runs while wanted outdoors.
 struct Work {
+    spec: GridSpec,
     tracker: HeightTracker,
     loader: Loader,
     /// Address of the world index the loader reads (a new one restarts it).
@@ -612,19 +2263,78 @@ struct Work {
     /// When the footprint was placed or last moved (for the log).
     placed: Instant,
     last_publish: Option<Instant>,
+    /// The cells published without their object occluders ([`ObjectRule`]).
+    rule: ObjectRule,
+    /// The far map's "built" line (the statics' line, for the near map) was logged since the
+    /// footprint was placed or moved.
+    built_told: bool,
+    /// The placed statics are loaded (docs/design/far-shadows.md §9), and what their loading did.
+    statics: bool,
+    stats: Option<Arc<StaticsStats>>,
 }
 
 impl Work {
-    fn new(world: &WorldData) -> Work {
-        let tracker = HeightTracker::new(TEXEL, SIDE);
-        let source = Arc::new(RecordSource { lo: world.lo, schema: world.schema, index: world.index });
-        let loader = Loader::new(source, tracker.grid.step(), LOADER_THREADS);
-        Work { tracker, loader, index: world.index as *const WorldIndex as usize, placed: Instant::now(), last_publish: None }
+    fn new(world: &WorldData, game: Option<nvf_assets::GameData>, far: bool, statics: bool) -> Work {
+        let physical = nvf_assets::authored::physical_pbr();
+        let spec = if far { far_spec(physical) } else { near_spec(physical) };
+        let tracker = HeightTracker::with_recentre(spec.texel, spec.side, spec.recentre);
+        let statics_source = statics.then(StaticsSource::default);
+        let stats = statics_source.as_ref().map(|s| s.stats.clone());
+        let source = Arc::new(RecordSource {
+            lo: world.lo,
+            schema: world.schema,
+            index: world.index,
+            game: if spec.objects || statics { game } else { None },
+            blocks: spec.objects,
+            lod_worlds: Mutex::new(HashMap::new()),
+            lod_blocks: Mutex::new(BlockCache::with_cap(spec.cache_squares)),
+            statics: statics_source,
+        });
+        let loader = Loader::new(source, tracker.grid.step(), spec.threads);
+        Work {
+            spec,
+            tracker,
+            loader,
+            index: world.index as *const WorldIndex as usize,
+            placed: Instant::now(),
+            last_publish: None,
+            rule: ObjectRule::default(),
+            built_told: false,
+            statics,
+            stats,
+        }
     }
 }
 
+/// Whether the near map loads the placed statics (docs/design/far-shadows.md §9): the Terrain
+/// shadows row (never the light in the air alone) unless the developer aid
+/// `NVF_PLAY_DEBUG_TERRAIN_SHADOWS_STATICS=off` says no; set by terrain_shadows.rs `follow_far`.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StaticsWanted(pub bool);
+
 #[derive(Resource, Default)]
 pub(crate) struct HeightWork(Option<Work>);
+
+/// Whether the far map's heightfield is built (docs/design/far-shadows.md): off by default;
+/// terrain_shadows.rs `follow_far` sets it from the Terrain shadows row (never from the light
+/// in the air alone) unless the developer aid `NVF_PLAY_DEBUG_TERRAIN_SHADOWS_FAR=off` says no.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FarHeightfieldWanted(pub bool);
+
+/// The far map's last published heightfield: a [`SunHeightfield`] of the far layout
+/// ([`far_spec`]), with its own version and generation. Empty while off.
+#[derive(Resource, Default)]
+pub struct FarSunHeightfield(pub SunHeightfield);
+
+#[derive(Resource, Default)]
+pub(crate) struct FarHeightWork(Option<Work>);
+
+/// The near map published in this frame: the far map then waits a frame, so the two
+/// publications (each a copy of the grid, a max-mip pyramid built and a full image uploaded on
+/// the main thread, about 10.7 MiB each under Physical lighting) never fall in one frame, as
+/// they did on every cell the camera crossed (review of the far map, finding 6) [design].
+#[derive(Resource, Default)]
+pub(crate) struct NearPublishedThisFrame(bool);
 
 pub struct SunHeightfieldPlugin;
 
@@ -641,6 +2351,16 @@ impl Plugin for SunHeightfieldPlugin {
                 .chain()
                 .after(crate::world::stream),
         );
+        app.init_resource::<StaticsWanted>().init_resource::<NearPublishedThisFrame>();
+        app.init_resource::<FarHeightfieldWanted>().init_resource::<FarSunHeightfield>().init_resource::<FarHeightWork>().add_systems(
+            Update,
+            (
+                stop_far_heightfield.run_if(|w: Res<FarHeightfieldWanted>| w.is_changed() && !w.0),
+                update_far_heightfield.run_if(|w: Res<FarHeightfieldWanted>| w.0),
+            )
+                .chain()
+                .after(update_heightfield),
+        );
     }
 }
 
@@ -652,66 +2372,168 @@ pub(crate) fn stop_heightfield(mut work: ResMut<HeightWork>, mut field: ResMut<S
     }
 }
 
-pub(crate) fn update_heightfield(
-    world: Option<Res<WorldData>>,
-    streamer: Option<Res<Streamer>>,
-    camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
-    mut work: ResMut<HeightWork>,
-    mut field: ResMut<SunHeightfield>,
-    mut images: ResMut<Assets<Image>>,
-) {
-    let (Some(world), Some(streamer)) = (world, streamer) else { return };
-    if streamer.interior.is_some() {
-        if work.0.take().is_some() || !field.is_empty() {
-            field.clear();
-            info!("sun heightfield: interior, nothing kept");
-        }
-        return;
+/// The far map switched off: stop its loader, free everything.
+pub(crate) fn stop_far_heightfield(mut work: ResMut<FarHeightWork>, mut field: ResMut<FarSunHeightfield>) {
+    if work.0.take().is_some() || !field.0.is_empty() {
+        field.0.clear();
+        info!("sun heightfield (far): off");
     }
-    let index = world.index as *const WorldIndex as usize;
-    if work.0.as_ref().is_none_or(|w| w.index != index) {
-        work.0 = Some(Work::new(&world));
-    }
-    let Some(w) = work.0.as_mut() else { return };
-    if w.tracker.world() != Some(world.world) {
-        w.tracker.begin(world.world);
-        w.loader.schedule(Vec::new());
-        w.last_publish = None;
-        // Always, even when nothing was published: the new generation tells the shadow
-        // producer that whatever it holds or computes was of another worldspace, and this
-        // same update can publish the new world's first heights before it runs.
-        field.clear();
-        info!("sun heightfield: worldspace {:08X}, generation {}", world.world, w.tracker.generation());
-    }
+}
+
+/// What a heightfield's update reads of the frame.
+struct Frame<'a> {
+    world: &'a WorldData,
+    game: Option<&'a nvf_assets::GameData>,
+    interior: bool,
+    /// The camera's cell (the arrival's while travelling).
+    at: Option<Cell>,
+    /// The last cascade's far bound while the sun casts shadow maps.
+    reach: Option<f32>,
+    /// The near-only statics' drawn reach in rings ([`statics_drawn_rings`]), from the settings.
+    statics_rings: Option<i32>,
+    /// Hold a due publication back this frame (the far map, after the near map published).
+    hold: bool,
+}
+
+/// The camera's cell and the sun's cascade reach for this frame.
+fn frame_inputs(streamer: &Streamer, camera: &Query<&GlobalTransform, crate::fly::WorldCamera>, suns: &Query<(&DirectionalLight, &CascadeShadowConfig), With<crate::sky::Sun>>) -> (Option<Cell>, Option<f32>) {
     let at = streamer.arrival.or_else(|| {
         camera.single().ok().map(|cam| {
             let g = bevy_to_game(cam.translation());
             cell_of(g.x, g.y)
         })
     });
-    if let Some(requests) = at.and_then(|at| w.tracker.follow(at)) {
+    let reach = suns.iter().find(|(light, _)| light.shadow_maps_enabled).and_then(|(_, config)| config.bounds.last().copied());
+    (at, reach)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_heightfield(
+    world: Option<Res<WorldData>>,
+    game: Option<Res<nvf_assets::GameData>>,
+    streamer: Option<Res<Streamer>>,
+    camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
+    suns: Query<(&DirectionalLight, &CascadeShadowConfig), With<crate::sky::Sun>>,
+    mut work: ResMut<HeightWork>,
+    mut field: ResMut<SunHeightfield>,
+    mut images: ResMut<Assets<Image>>,
+    (statics, graphics, mut published): (Option<Res<StaticsWanted>>, Option<Res<crate::graphics::Graphics>>, ResMut<NearPublishedThisFrame>),
+) {
+    published.0 = false;
+    let (Some(world), Some(streamer)) = (world, streamer) else { return };
+    let (at, reach) = frame_inputs(&streamer, &camera, &suns);
+    let statics_rings = graphics.map(|g| statics_drawn_rings(g.full_detail.radius()));
+    let frame = Frame { world: &world, game: game.as_deref(), interior: streamer.interior.is_some(), at, reach, statics_rings, hold: false };
+    let statics = statics.is_some_and(|s| s.0);
+    published.0 = drive(&mut work.0, &mut field, &mut images, (false, statics), &frame);
+}
+
+/// The far map's heightfield (docs/design/far-shadows.md): [`update_heightfield`]'s rules on
+/// the far layout.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_far_heightfield(
+    world: Option<Res<WorldData>>,
+    game: Option<Res<nvf_assets::GameData>>,
+    streamer: Option<Res<Streamer>>,
+    camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
+    suns: Query<(&DirectionalLight, &CascadeShadowConfig), With<crate::sky::Sun>>,
+    mut work: ResMut<FarHeightWork>,
+    mut field: ResMut<FarSunHeightfield>,
+    mut images: ResMut<Assets<Image>>,
+    near: Option<ResMut<NearPublishedThisFrame>>,
+) {
+    // Read and cleared, so a frame without the near map's update holds nothing back.
+    let hold = near.is_some_and(|mut n| std::mem::take(&mut n.0));
+    let (Some(world), Some(streamer)) = (world, streamer) else { return };
+    let (at, reach) = frame_inputs(&streamer, &camera, &suns);
+    let frame = Frame { world: &world, game: game.as_deref(), interior: streamer.interior.is_some(), at, reach, statics_rings: None, hold };
+    drive(&mut work.0, &mut field.0, &mut images, (true, false), &frame);
+}
+
+/// One heightfield's update (the near map's or the far map's, `far`; with the placed statics,
+/// `statics`): interiors empty it, a new world index or the statics switched restarts the
+/// loader, a worldspace change starts over, the window follows the camera, finished cells are
+/// taken and the grid is published when due (and not held back, `Frame::hold`). True when it
+/// published.
+fn drive(slot: &mut Option<Work>, field: &mut SunHeightfield, images: &mut Assets<Image>, (far, statics): (bool, bool), f: &Frame) -> bool {
+    let tag = if far { "sun heightfield (far)" } else { "sun heightfield" };
+    if slot.as_ref().is_some_and(|w| w.statics != statics) {
+        // Its heights are other heights now: start over, as for another worldspace.
+        *slot = None;
+        field.clear();
+        info!("{tag}: placed statics {}, starting over", if statics { "on" } else { "off" });
+    }
+    if f.interior {
+        if slot.take().is_some() || !field.is_empty() {
+            field.clear();
+            info!("{tag}: interior, nothing kept");
+        }
+        return false;
+    }
+    let index = f.world.index as *const WorldIndex as usize;
+    if slot.as_ref().is_none_or(|w| w.index != index) {
+        *slot = Some(Work::new(f.world, f.game.cloned(), far, statics));
+    }
+    let Some(w) = slot.as_mut() else { return false };
+    if w.tracker.world() != Some(f.world.world) {
+        w.tracker.begin(f.world.world);
+        w.loader.schedule(Vec::new());
+        w.loader.clear_done();
+        w.last_publish = None;
+        w.built_told = false;
+        // Always, even when nothing was published: the new generation tells the shadow
+        // producer that whatever it holds or computes was of another worldspace, and this
+        // same update can publish the new world's first heights before it runs.
+        field.clear();
+        info!("{tag}: worldspace {:08X}, generation {}", f.world.world, w.tracker.generation());
+    }
+    // The object occluders stay out of the cells the sun's cascades reach (#6482): the
+    // last cascade's far bound, while the sun casts shadow maps. The far map keeps them only
+    // within the object blocks' drawn reach.
+    let cut = f.at.zip(f.reach.and_then(object_cut_rings)).map(|(at, rings)| ObjectCut { at, rings });
+    let reach = if w.spec.far { f.at.zip(far_object_rings()).map(|(at, rings)| ObjectCut { at, rings }) } else { None };
+    // The statics drawn only near the camera stay within their drawn reach (§9 of
+    // docs/design/far-shadows.md); without statics loaded there are none to leave out.
+    let statics_reach = if w.statics { f.at.zip(f.statics_rings).map(|(at, rings)| ObjectCut { at, rings }) } else { None };
+    let rule = ObjectRule { cut, reach, statics: statics_reach };
+    if let Some(requests) = f.at.and_then(|at| w.tracker.follow_for_rule(at, rule)) {
         w.placed = Instant::now();
+        w.built_told = false;
         w.loader.schedule(requests);
     }
-    for _ in 0..RESULTS_PER_FRAME {
+    if w.statics {
+        if let Some(upgrades) = w.tracker.upgrade_near_statics(rule) {
+            w.loader.prepend(upgrades);
+        }
+    }
+    let mut taken = 0;
+    for _ in 0..RESULTS_SCANNED_PER_FRAME {
+        if taken >= RESULTS_PER_FRAME {
+            break;
+        }
         let Some(r) = w.loader.try_recv() else { break };
-        w.tracker.accept(r);
+        let heights = r.tile.is_some();
+        if w.tracker.accept(r) && heights {
+            taken += 1;
+        }
     }
     let pending = w.tracker.grid.pending();
     let due = pending == 0 || w.last_publish.is_none_or(|t| t.elapsed().as_secs_f32() >= PUBLISH_INTERVAL_SECS);
-    if w.tracker.grid.changed() && due {
-        publish(w, pending, &mut field, &mut images);
+    if (w.tracker.grid.changed() || w.tracker.grid.rule_differs(w.rule, rule)) && due && !f.hold {
+        publish(w, pending, rule, field, images);
+        return true;
     }
+    false
 }
 
 /// Copy the grid into [`SunHeightfield`] and its image, and log it.
-fn publish(w: &mut Work, pending: usize, field: &mut SunHeightfield, images: &mut Assets<Image>) {
+fn publish(w: &mut Work, pending: usize, rule: ObjectRule, field: &mut SunHeightfield, images: &mut Assets<Image>) {
     let started = Instant::now();
+    let tag = w.spec.tag();
     let g = &mut w.tracker.grid;
     let Some(origin) = g.origin() else { return };
-    let (valid_texels, min, max) = g.stats();
-    field.heights.clear();
-    field.heights.extend_from_slice(g.heights());
+    g.heights_rule(rule, &mut field.heights);
+    let (valid_texels, min, max) = height_stats(&field.heights, g.valid());
     field.valid.clear();
     field.valid.extend_from_slice(g.valid());
     field.origin = origin;
@@ -721,22 +2543,17 @@ fn publish(w: &mut Work, pending: usize, field: &mut SunHeightfield, images: &mu
     field.max = max;
     field.valid_texels = valid_texels;
     field.version += 1;
-    let bytes = image_bytes(&field.heights, &field.valid);
-    let side = field.side as u32;
-    let fits = field.image.as_ref().and_then(|h| images.get(h)).is_some_and(|i| i.texture_descriptor.size.width == side && i.texture_descriptor.size.height == side);
-    if !fits {
-        field.image = Some(images.add(heightfield_image(bytes, field.side)));
-    } else if let Some(mut image) = field.image.as_ref().and_then(|h| images.get_mut(h)) {
-        // A new version of the same asset: extraction uploads it again, into the same GPU
-        // texture and view (the vendored `GpuImage` preparation reuses a texture of the same
-        // descriptor with COPY_DST), not a new one.
-        image.data = Some(bytes);
-    }
+    let (bytes, mips) = image_bytes_with_mips(&field.heights, &field.valid, field.side);
+    // Replace the asset handle so Bevy uploads the full max-height mip pyramid cleanly via
+    // `create_texture_with_data` (reusing an existing COPY_DST GpuImage only writes mip 0).
+    field.image = Some(images.add(heightfield_image(bytes, field.side, mips)));
+    let cells = g.cells();
     g.mark_published();
+    w.rule = rule;
     w.last_publish = Some(Instant::now());
     let percent = 100.0 * field.valid_texels as f32 / (field.side * field.side) as f32;
-    info!(
-        "sun heightfield: origin ({:.0},{:.0}) texel {} side {} valid {:.1}% min {:.0} max {:.0} version {} in {:.2} ms; {} cells pending, {:.0} ms since the footprint was placed",
+    let line = format!(
+        "{tag}: origin ({:.0},{:.0}) texel {} side {} valid {:.1}% min {:.0} max {:.0} version {} in {:.2} ms; {} cells pending, {:.0} ms since the footprint was placed{}{}",
         field.origin.x,
         field.origin.y,
         field.texel,
@@ -747,11 +2564,107 @@ fn publish(w: &mut Work, pending: usize, field: &mut SunHeightfield, images: &mu
         field.version,
         started.elapsed().as_secs_f64() * 1000.0,
         pending,
-        w.placed.elapsed().as_secs_f64() * 1000.0
+        w.placed.elapsed().as_secs_f64() * 1000.0,
+        rule.cut.map_or(String::new(), |c| format!("; no object occluders within {} cells of ({},{})", c.rings, c.at.0, c.at.1)),
+        rule.reach.map_or(String::new(), |r| format!("; object occluders only within {} cells", r.rings))
     );
+    if !w.spec.far {
+        info!("{line}");
+        // The placed statics: one line once per build (§9 of docs/design/far-shadows.md).
+        if let Some(stats) = w.stats.as_ref().filter(|_| pending == 0 && !w.built_told) {
+            w.built_told = true;
+            info!(
+                "{tag}: statics: {} references rasterised ({} visible when distant) from {} models in {:.0} ms of the loader threads, {:.0} ms since the footprint was placed{}",
+                stats.casters.swap(0, Ordering::Relaxed),
+                stats.distant.swap(0, Ordering::Relaxed),
+                stats.models.swap(0, Ordering::Relaxed),
+                stats.nanos.swap(0, Ordering::Relaxed) as f64 / 1.0e6,
+                w.placed.elapsed().as_secs_f64() * 1000.0,
+                rule.statics.map_or(String::new(), |s| format!("; near-only statics within {} cells", s.rings))
+            );
+        }
+        return;
+    }
+    // The far map: every publication at debug level, and one line once per build (the
+    // footprint placed or moved and every cell in) [design: docs/design/far-shadows.md §4].
+    debug!("{line}");
+    if pending == 0 && !w.built_told {
+        w.built_told = true;
+        info!(
+            "{tag}: built: span {:.0} units ({} cells), texel {}, side {}, valid {:.1}%, {:.0} ms since placed",
+            field.texel * field.side as f32,
+            cells,
+            field.texel,
+            field.side,
+            percent,
+            w.placed.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
+/// Maximum exact power-of-two mip index for a `side x side` heightfield (`side >> max_mip` is exact).
+/// For 512 this is 9 (10 mip levels: 512..=1); for 96 this is 5 (6 mip levels: 96..=3).
+pub fn max_mip_level(side: usize) -> u32 {
+    if side == 0 { 0 } else { side.trailing_zeros() }
+}
+
+/// Build the Tevs 2008 maximum-height mip pyramid on the CPU: each level `m` stores
+/// `(max_valid_height, any_valid)` over the `2^m x 2^m` footprint in `heights` [documented:
+/// Tevs, Ihrke & Seidel, "Maximum Mipmaps for Fast, Accurate, and Scalable Dynamic Height Field
+/// Rendering", I3D 2008].
+pub fn build_max_mip_pyramid(heights: &[f32], valid: &[u8], side: usize) -> Vec<(usize, Vec<f32>, Vec<u8>)> {
+    let levels = max_mip_level(side) as usize + 1;
+    let mut pyramid = Vec::with_capacity(levels);
+    pyramid.push((side, heights.to_vec(), valid.to_vec()));
+    for _ in 1..levels {
+        let (prev_side, prev_h, prev_v) = pyramid.last().unwrap();
+        let next_side = prev_side / 2;
+        let mut next_h = vec![INVALID_HEIGHT; next_side * next_side];
+        let mut next_v = vec![0u8; next_side * next_side];
+        for y in 0..next_side {
+            let sy = y * 2;
+            for x in 0..next_side {
+                let sx = x * 2;
+                let mut best = INVALID_HEIGHT;
+                let mut any = 0u8;
+                for dy in 0..2 {
+                    let row = (sy + dy) * prev_side;
+                    for dx in 0..2 {
+                        let idx = row + sx + dx;
+                        if prev_v[idx] != 0 {
+                            if any == 0 || prev_h[idx] > best {
+                                best = prev_h[idx];
+                            }
+                            any = 1;
+                        }
+                    }
+                }
+                let dst = y * next_side + x;
+                next_h[dst] = best;
+                next_v[dst] = any;
+            }
+        }
+        pyramid.push((next_side, next_h, next_v));
+    }
+    pyramid
+}
+
+/// The [`IMAGE_FORMAT`] texels with full Tevs 2008 max-height mip chain packed in LayerMajor order.
+pub fn image_bytes_with_mips(heights: &[f32], valid: &[u8], side: usize) -> (Vec<u8>, u32) {
+    let pyramid = build_max_mip_pyramid(heights, valid, side);
+    let total_texels: usize = pyramid.iter().map(|(_, h, _)| h.len()).sum();
+    let mut out = Vec::with_capacity(total_texels * 8);
+    for (_, h_lvl, v_lvl) in &pyramid {
+        for (&h, &v) in h_lvl.iter().zip(v_lvl) {
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&(if v != 0 { 1.0f32 } else { 0.0 }).to_le_bytes());
+        }
+    }
+    (out, pyramid.len() as u32)
 }
 
 /// The [`IMAGE_FORMAT`] texels: height, then 1.0 valid / 0.0 invalid, little-endian.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn image_bytes(heights: &[f32], valid: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(heights.len() * 8);
     for (&h, &v) in heights.iter().zip(valid) {
@@ -761,16 +2674,25 @@ pub fn image_bytes(heights: &[f32], valid: &[u8]) -> Vec<u8> {
     out
 }
 
-fn heightfield_image(bytes: Vec<u8>, side: usize) -> Image {
-    let mut image = Image::new(
-        Extent3d { width: side as u32, height: side as u32, depth_or_array_layers: 1 },
-        TextureDimension::D2,
-        bytes,
-        IMAGE_FORMAT,
-        // The snapshot keeps the CPU copy; the main world's image data goes to the GPU.
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    image.sampler = ImageSampler::nearest();
+fn heightfield_image(bytes: Vec<u8>, side: usize, mips: u32) -> Image {
+    let mut image = Image {
+        data: Some(bytes),
+        texture_descriptor: bevy::render::render_resource::TextureDescriptor {
+            label: Some("nvf_sun_heightfield"),
+            size: Extent3d { width: side as u32, height: side as u32, depth_or_array_layers: 1 },
+            mip_level_count: mips.max(1),
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: IMAGE_FORMAT,
+            usage: bevy::render::render_resource::TextureUsages::TEXTURE_BINDING
+                | bevy::render::render_resource::TextureUsages::COPY_DST,
+            view_formats: &[],
+        },
+        sampler: ImageSampler::nearest(),
+        asset_usage: RenderAssetUsages::RENDER_WORLD,
+        ..default()
+    };
+    image.data_order = bevy::render::render_resource::TextureDataOrder::LayerMajor;
     image
 }
 
@@ -1032,7 +2954,7 @@ mod tests {
     fn height_loader_threads_return_every_request() {
         let src: Arc<dyn HeightSource> = Arc::new(Synthetic(|_, (x, _)| (x != 3).then_some(5.0)));
         let loader = Loader::new(src, 2, 1);
-        let reqs: Vec<Request> = (0..8).map(|x| Request { generation: 4, world: 1, cell: (x, -1) }).collect();
+        let reqs: Vec<Request> = (0..8).map(|x| Request { generation: 4, world: 1, cell: (x, -1), near_statics: true }).collect();
         loader.schedule(reqs);
         let mut got = Vec::new();
         let deadline = Instant::now() + std::time::Duration::from_secs(20);
@@ -1155,4 +3077,1027 @@ mod tests {
         let s = shadow_height_reference(&heights, &valid, side, TEXEL, Vec3::new(-1.0, 0.0, 0.1));
         assert!(s.iter().all(|&s| !shadowed(0.0, s)));
     }
+
+    #[test]
+    fn rasterize_triangle_max_captures_mesas_and_skips_vertical_billboards() {
+        let side = 8;
+        let texel = 128.0;
+        let origin = Vec2::ZERO;
+        let mut grid = vec![INVALID_HEIGHT; side * side];
+
+        // Vertical crossed-card billboard (tree/fence): zero horizontal area -> skipped.
+        rasterize_triangle_max(
+            Vec3::new(256.0, 256.0, 0.0),
+            Vec3::new(384.0, 256.0, 0.0),
+            Vec3::new(320.0, 256.0, 900.0),
+            origin,
+            texel,
+            side,
+            &mut grid,
+        );
+        assert!(grid.iter().all(|&h| h == INVALID_HEIGHT), "vertical billboard must not stamp heightfield");
+
+        // Horizontal mesa top at z = 640 covering texels (2..5, 2..5).
+        rasterize_triangle_max(
+            Vec3::new(256.0, 256.0, 640.0),
+            Vec3::new(640.0, 256.0, 640.0),
+            Vec3::new(256.0, 640.0, 640.0),
+            origin,
+            texel,
+            side,
+            &mut grid,
+        );
+        assert_eq!(grid[2 * side + 2], 640.0);
+        assert_eq!(grid[3 * side + 2], 640.0);
+        assert_eq!(grid[0], INVALID_HEIGHT);
+    }
+
+    /// The slope z = y over the grid's south-west: (0, 0), (1,024, 0), (0, 1,024, 1,024).
+    const SLOPE: [Vec3; 3] = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1024.0, 0.0, 0.0), Vec3::new(0.0, 1024.0, 1024.0)];
+
+    #[test]
+    fn rasterize_triangle_max_interpolates_a_slope() {
+        let (side, texel) = (8, 128.0);
+        let mut grid = vec![INVALID_HEIGHT; side * side];
+        rasterize_triangle_max(SLOPE[0], SLOPE[1], SLOPE[2], Vec2::ZERO, texel, side, &mut grid);
+        // Texel (1, 2): centre (192, 320), inside (x + y < 1,024): the height there is 320.
+        assert!((grid[2 * side + 1] - 320.0).abs() < 1e-3, "{}", grid[2 * side + 1]);
+        // Texel (3, 3): centre (448, 448), inside: 448.
+        assert!((grid[3 * side + 3] - 448.0).abs() < 1e-3, "{}", grid[3 * side + 3]);
+        // Texel (5, 5): centre (704, 704), outside (x + y > 1,024): untouched.
+        assert_eq!(grid[5 * side + 5], INVALID_HEIGHT);
+        // Texel (0, 0) holds vertex (0, 0, 0) and its centre's height 64: the larger.
+        assert!((grid[0] - 64.0).abs() < 1e-3, "{}", grid[0]);
+    }
+
+    #[test]
+    fn rasterize_triangle_max_winding_does_not_matter() {
+        let (side, texel) = (8, 128.0);
+        let mut ccw = vec![INVALID_HEIGHT; side * side];
+        let mut cw = vec![INVALID_HEIGHT; side * side];
+        rasterize_triangle_max(SLOPE[0], SLOPE[1], SLOPE[2], Vec2::ZERO, texel, side, &mut ccw);
+        rasterize_triangle_max(SLOPE[0], SLOPE[2], SLOPE[1], Vec2::ZERO, texel, side, &mut cw);
+        assert_eq!(ccw, cw);
+        assert!(ccw.iter().any(|&h| h != INVALID_HEIGHT));
+    }
+
+    #[test]
+    fn rasterize_triangle_max_clamps_to_the_grid() {
+        let (side, texel) = (4, 128.0);
+        // A flat triangle far larger than the 512-unit grid, reaching past it on every side
+        // but the north-east: every texel centre (x + y ≤ 896) is inside.
+        let mut grid = vec![INVALID_HEIGHT; side * side];
+        let big = [Vec3::new(-1000.0, -1000.0, 50.0), Vec3::new(2000.0, -1000.0, 50.0), Vec3::new(-1000.0, 2000.0, 50.0)];
+        rasterize_triangle_max(big[0], big[1], big[2], Vec2::ZERO, texel, side, &mut grid);
+        assert!(grid.iter().all(|&h| (h - 50.0).abs() < 1e-3), "{grid:?}");
+        // Wholly outside the grid: nothing changes, nothing panics.
+        let mut grid = vec![INVALID_HEIGHT; side * side];
+        let away = [Vec3::new(5000.0, 5000.0, 9.0), Vec3::new(6000.0, 5000.0, 9.0), Vec3::new(5000.0, 6000.0, 9.0)];
+        rasterize_triangle_max(away[0], away[1], away[2], Vec2::ZERO, texel, side, &mut grid);
+        let below = [Vec3::new(-6000.0, -6000.0, 9.0), Vec3::new(-5000.0, -6000.0, 9.0), Vec3::new(-6000.0, -5000.0, 9.0)];
+        rasterize_triangle_max(below[0], below[1], below[2], Vec2::ZERO, texel, side, &mut grid);
+        assert!(grid.iter().all(|&h| h == INVALID_HEIGHT));
+    }
+
+    #[test]
+    fn rasterize_triangle_max_ignores_non_finite_input() {
+        let (side, texel) = (4, 128.0);
+        let mut grid = vec![INVALID_HEIGHT; side * side];
+        for bad in [Vec3::new(f32::NAN, 0.0, 0.0), Vec3::new(0.0, f32::INFINITY, 0.0), Vec3::new(0.0, 0.0, f32::NEG_INFINITY)] {
+            rasterize_triangle_max(bad, Vec3::new(512.0, 0.0, 100.0), Vec3::new(0.0, 512.0, 100.0), Vec2::ZERO, texel, side, &mut grid);
+            rasterize_triangle_max(Vec3::new(0.0, 0.0, 100.0), Vec3::new(512.0, 0.0, 100.0), bad, Vec2::ZERO, texel, side, &mut grid);
+        }
+        // A zero or negative texel size, or an empty grid: nothing.
+        rasterize_triangle_max(Vec3::ZERO, Vec3::new(512.0, 0.0, 0.0), Vec3::new(0.0, 512.0, 0.0), Vec2::ZERO, 0.0, side, &mut grid);
+        rasterize_triangle_max(Vec3::ZERO, Vec3::new(512.0, 0.0, 0.0), Vec3::new(0.0, 512.0, 0.0), Vec2::ZERO, -128.0, side, &mut grid);
+        rasterize_triangle_max(Vec3::ZERO, Vec3::new(512.0, 0.0, 0.0), Vec3::new(0.0, 512.0, 0.0), Vec2::ZERO, texel, 0, &mut []);
+        assert!(grid.iter().all(|&h| h == INVALID_HEIGHT));
+    }
+
+    #[test]
+    fn rasterize_triangle_max_stamps_a_thin_spire() {
+        let (side, texel) = (4, 128.0);
+        let mut grid = vec![INVALID_HEIGHT; side * side];
+        // A small steep face inside texel (1, 1) that misses its centre (192, 192): only its
+        // vertices mark it, the highest (300) kept. Its horizontal area (2,496 doubled) and
+        // slope (normal z 0.16 of its length) pass the billboard test.
+        let spire = [Vec3::new(130.0, 130.0, 0.0), Vec3::new(180.0, 132.0, 0.0), Vec3::new(132.0, 180.0, 300.0)];
+        rasterize_triangle_max(spire[0], spire[1], spire[2], Vec2::ZERO, texel, side, &mut grid);
+        for (i, &h) in grid.iter().enumerate() {
+            assert_eq!(h, if i == side + 1 { 300.0 } else { INVALID_HEIGHT }, "texel {i}");
+        }
+    }
+
+    /// Flat LAND at `land` and a fixed occluder tile (`None`: the trait's default answer).
+    struct WithOccluders {
+        land: Option<f32>,
+        occ: Option<Vec<f32>>,
+    }
+
+    impl HeightSource for WithOccluders {
+        fn cell_heights(&self, _: u32, _: Cell) -> Option<Vec<f32>> {
+            self.land.map(|h| vec![h; LAND_SIDE * LAND_SIDE])
+        }
+
+        fn cell_occluder_tile(&self, world: u32, cell: Cell, per_cell: usize) -> Option<Vec<f32>> {
+            match &self.occ {
+                Some(t) => Some(t.clone()),
+                None => Synthetic(|_, _| None).cell_occluder_tile(world, cell, per_cell),
+            }
+        }
+    }
+
+    #[test]
+    fn run_request_max_merges_occluders() {
+        let req = Request { generation: 3, world: 1, cell: (-2, 5), near_statics: true };
+        let step = 2;
+        let per = (LAND_SIDE - 1) / step;
+        // Raises above LAND, lower ones and invalid texels leave LAND alone.
+        let mut occ = vec![INVALID_HEIGHT; per * per];
+        occ[0] = 500.0;
+        occ[1] = 50.0;
+        occ[per * per - 1] = 100.5;
+        let got = run_request(&WithOccluders { land: Some(100.0), occ: Some(occ) }, step, req);
+        assert_eq!((got.generation, got.cell), (3, (-2, 5)));
+        let tile = got.tile.unwrap();
+        assert_eq!(tile.len(), per * per);
+        assert_eq!((tile[0], tile[1], tile[2], tile[per * per - 1]), (500.0, 100.0, 100.0, 100.5));
+        assert!(tile[2..per * per - 1].iter().all(|&h| h == 100.0));
+        // The LAND-only tile comes along, for the cells the cascades shade (#6482).
+        assert_eq!(got.land, Some(vec![100.0; per * per]));
+        // Occluders nowhere above LAND: no second tile.
+        let got = run_request(&WithOccluders { land: Some(100.0), occ: Some(vec![50.0; per * per]) }, step, req);
+        assert_eq!((got.tile, got.land), (Some(vec![100.0; per * per]), None));
+        // A tile of the wrong length is ignored.
+        let got = run_request(&WithOccluders { land: Some(100.0), occ: Some(vec![900.0; per * per - 1]) }, step, req);
+        assert_eq!((got.tile, got.land), (Some(vec![100.0; per * per]), None));
+        // No occluders (the trait's default): exactly the LAND-only result.
+        let plain = run_request(&Synthetic(|_, _| Some(100.0)), step, req);
+        assert_eq!(run_request(&WithOccluders { land: Some(100.0), occ: None }, step, req), plain);
+        assert_eq!(plain.tile, Some(downsample_max(&[100.0; LAND_SIDE * LAND_SIDE], step)));
+        // No LAND: no tile, whatever the occluders.
+        assert_eq!(run_request(&WithOccluders { land: None, occ: Some(vec![900.0; per * per]) }, step, req).tile, None);
+    }
+
+    #[test]
+    fn object_cut_rings_hold_the_cascades_reach() {
+        assert_eq!(object_cut_rings(0.0), None, "no sun shadow maps: nothing cut");
+        assert_eq!(object_cut_rings(f32::NAN), None);
+        assert_eq!(object_cut_rings(4096.0), Some(1));
+        // The default 8,000 units, and 12,000 with Longer sun shadows.
+        assert_eq!(object_cut_rings(8000.0), Some(2));
+        assert_eq!(object_cut_rings(12000.0), Some(3));
+        // Wherever the camera stands in its cell, every point within the reach is in a cut cell.
+        for reach in [700.0, 4096.0, 8000.0, 12000.0] {
+            let cut = ObjectCut { at: (-1, 2), rings: object_cut_rings(reach).unwrap() };
+            for (fx, fy) in [(0.0, 0.0), (0.999, 0.999), (0.5, 0.0), (0.0, 0.999), (0.999, 0.0)] {
+                let cam = Vec2::new((-1.0 + fx) * CELL_SIZE, (2.0 + fy) * CELL_SIZE);
+                for k in 0..64 {
+                    let a = k as f32 * std::f32::consts::TAU / 64.0;
+                    let p = cam + Vec2::new(a.cos(), a.sin()) * reach * 0.999;
+                    assert!(cut.covers(cell_of(p.x, p.y)), "reach {reach}, camera {cam}, point {p}");
+                }
+            }
+        }
+    }
+
+    /// #6482: the published map holds the LAND alone in the cells the sun's cascades reach
+    /// (the cascades shade the objects there; `Vsolid = min(C, T)` would shade them again
+    /// with the coarse Level-4 stand-in) and keeps the object occluders beyond them.
+    #[test]
+    fn object_occluders_stay_out_of_the_cascades_cells() {
+        let mut t = HeightTracker::new(PHYSICAL_TEXEL, PHYSICAL_SIDE);
+        t.begin(1);
+        let reqs = t.follow((0, 0)).unwrap();
+        let step = t.grid.step();
+        let per = (LAND_SIDE - 1) / step;
+        // Flat LAND at 100 and a stand-in 400 units above it on every cell's first texel.
+        let mut occ = vec![INVALID_HEIGHT; per * per];
+        occ[0] = 500.0;
+        let src = WithOccluders { land: Some(100.0), occ: Some(occ) };
+        for r in &reqs {
+            assert!(t.accept(run_request(&src, step, *r)));
+        }
+        let first = |g: &HeightGrid, (x, y): Cell| g.texel_index(x as f32 * CELL_SIZE + 1.0, y as f32 * CELL_SIZE + 1.0).unwrap();
+        let mut out = Vec::new();
+        // No cut (no sun shadow maps): the stand-ins everywhere, the camera's cell included.
+        t.grid.heights_cut(None, &mut out);
+        assert_eq!(out, t.grid.heights());
+        assert_eq!(out[first(&t.grid, (0, 0))], 500.0);
+        let cut = ObjectCut { at: (0, 0), rings: object_cut_rings(8000.0).unwrap() };
+        t.grid.heights_cut(Some(cut), &mut out);
+        for (cell, want) in [((0, 0), 100.0), ((2, -2), 100.0), ((-2, 1), 100.0), ((3, 0), 500.0), ((-3, 3), 500.0), ((15, -16), 500.0)] {
+            assert_eq!(out[first(&t.grid, cell)], want, "cell {cell:?}");
+        }
+        // Only the stand-ins' texels differ, and only in the 5 x 5 cells.
+        let changed = out.iter().zip(t.grid.heights()).filter(|(a, b)| a != b).count();
+        assert_eq!(changed, 25);
+        assert!(out.iter().all(|&h| h == 100.0 || h == 500.0));
+        // A new publication is due when the camera's cell or the reach moves the cut.
+        assert!(t.grid.cut_differs(None, Some(cut)));
+        assert!(!t.grid.cut_differs(Some(cut), Some(cut)));
+        assert!(t.grid.cut_differs(Some(cut), Some(ObjectCut { at: (1, 0), ..cut })));
+        assert!(t.grid.cut_differs(Some(cut), Some(ObjectCut { rings: 3, ..cut })));
+        // The cut follows the window when it recentres.
+        assert!(t.follow((5, 0)).is_some());
+        t.grid.heights_cut(Some(ObjectCut { at: (5, 0), ..cut }), &mut out);
+        for (cell, want) in [((5, 0), 100.0), ((3, 0), 100.0), ((2, 0), 500.0), ((8, 0), 500.0)] {
+            assert_eq!(out[first(&t.grid, cell)], want, "after the move, cell {cell:?}");
+        }
+        // Without occluders (display-value lighting) the cut changes nothing.
+        let mut plain = HeightTracker::new(TEXEL, SIDE);
+        plain.begin(1);
+        let reqs = plain.follow((0, 0)).unwrap();
+        for r in &reqs {
+            assert!(plain.accept(run_request(&Synthetic(|_, _| Some(100.0)), plain.grid.step(), *r)));
+        }
+        assert!(!plain.grid.cut_differs(None, Some(cut)));
+        plain.grid.heights_cut(Some(cut), &mut out);
+        assert_eq!(out, plain.grid.heights());
+    }
+
+    #[test]
+    fn lod_squares_follow_the_lod_origin() {
+        // WastelandNV's origin (-64, -64), a multiple of 4.
+        assert_eq!(lod_square_of((-1, -1), (-64, -64)), (-4, -4));
+        assert_eq!(lod_square_of((0, 0), (-64, -64)), (0, 0));
+        assert_eq!(lod_square_of((3, -5), (-64, -64)), (0, -8));
+        // Freeside's (-10, -8), not a multiple of 4 (lod.rs tests).
+        assert_eq!(lod_square_of((-3, -6), (-10, -8)), (-6, -8));
+        assert_eq!(lod_square_of((-10, -8), (-10, -8)), (-10, -8));
+        assert_eq!(lod_square_of((-11, -9), (-10, -8)), (-14, -12));
+        assert_eq!(lod_square_of((0, 0), (-10, -8)), (-2, 0));
+    }
+
+    #[test]
+    fn slice_cell_tile_takes_one_cells_rows() {
+        // Two texels a cell: the square is 8 × 8, rows south to north, texel i holding i.
+        let per = 2;
+        let block: Vec<f32> = (0..64).map(|i| i as f32).collect();
+        let square = (-6, -8);
+        // The square's south-west cell: rows 0 and 1, columns 0 and 1.
+        assert_eq!(slice_cell_tile(&block, square, (-6, -8), per), Some(vec![0.0, 1.0, 8.0, 9.0]));
+        // One east, two north: rows 4 and 5, columns 2 and 3.
+        assert_eq!(slice_cell_tile(&block, square, (-5, -6), per), Some(vec![34.0, 35.0, 42.0, 43.0]));
+        // The north-east cell.
+        assert_eq!(slice_cell_tile(&block, square, (-3, -5), per), Some(vec![54.0, 55.0, 62.0, 63.0]));
+        // Every texel goes to exactly one of the 16 cells.
+        let b: &[f32] = &block;
+        let mut seen: Vec<f32> = (0..4).flat_map(move |y| (0..4).flat_map(move |x| slice_cell_tile(b, square, (square.0 + x, square.1 + y), per).unwrap())).collect();
+        seen.sort_by(f32::total_cmp);
+        assert_eq!(seen, block);
+        // Outside the square (west, south, east, north) or a block of the wrong size: none.
+        for cell in [(-7, -8), (-6, -9), (-2, -8), (-6, -4)] {
+            assert_eq!(slice_cell_tile(&block, square, cell, per), None, "{cell:?}");
+        }
+        assert_eq!(slice_cell_tile(&block[..63], square, square, per), None);
+    }
+
+    #[test]
+    fn block_cache_misses_on_another_side() {
+        let mut c = BlockCache::default();
+        let key = (1, -6, -8);
+        let heights = Arc::new(vec![7.0; 128 * 128]);
+        c.insert(key, 128, Some(heights.clone()));
+        assert_eq!(c.get(key, 128), Some(Some(heights)));
+        assert_eq!(c.get(key, 64), None, "made at another texel size: made again");
+        c.insert(key, 64, None);
+        assert_eq!(c.get(key, 64), Some(None), "known to have no block");
+        assert_eq!(c.get(key, 128), None);
+        assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn block_cache_keeps_the_squares_near_the_camera() {
+        let mut c = BlockCache::default();
+        c.insert((2, 0, 0), 128, None);
+        for i in 0..LOD_BLOCK_CACHE_SQUARES as i32 - 1 {
+            c.insert((1, 4 * i, 0), 128, None);
+        }
+        assert_eq!(c.len(), LOD_BLOCK_CACHE_SQUARES);
+        // Full: another worldspace's square goes first.
+        c.insert((1, 0, 4), 128, None);
+        assert!(!c.contains((2, 0, 0)));
+        assert_eq!(c.len(), LOD_BLOCK_CACHE_SQUARES);
+        // Then the one farthest from the square added.
+        let far = (1, 4 * (LOD_BLOCK_CACHE_SQUARES as i32 - 2), 0);
+        assert!(c.contains(far));
+        c.insert((1, 0, 8), 128, None);
+        assert!(!c.contains(far));
+        assert!(c.contains((1, 0, 0)) && c.contains((1, 0, 4)) && c.contains((1, 0, 8)));
+        assert_eq!(c.len(), LOD_BLOCK_CACHE_SQUARES);
+        // Replacing a cached square evicts nothing.
+        c.insert((1, 0, 8), 64, None);
+        assert_eq!(c.len(), LOD_BLOCK_CACHE_SQUARES);
+        assert!(c.contains((1, 4, 0)));
+    }
+
+    #[test]
+    fn display_value_grid_keeps_its_layout() {
+        assert_eq!(grid_layout(false), (TEXEL, SIDE, LOADER_THREADS));
+        assert_eq!(grid_layout(true), (PHYSICAL_TEXEL, PHYSICAL_SIDE, PHYSICAL_LOADER_THREADS));
+        // Both cover the same 32 × 32 cells.
+        for physical in [false, true] {
+            let (texel, side, _) = grid_layout(physical);
+            assert_eq!(texel * side as f32, 32.0 * CELL_SIZE);
+            assert_eq!(HeightTracker::new(texel, side).grid.side(), side);
+        }
+    }
+
+    /// The far map (docs/design/far-shadows.md §4): the near map's side, four times its texel,
+    /// 128 × 128 cells (524,288 units) in both lighting modes, the object blocks in both, its
+    /// own recentring and block cache.
+    #[test]
+    fn far_grid_spans_the_vista() {
+        for physical in [false, true] {
+            let near = near_spec(physical);
+            let far = far_spec(physical);
+            assert_eq!((far.side, far.texel), (near.side, near.texel * FAR_TEXEL_RATIO as f32), "physical {physical}");
+            assert_eq!(far.texel * far.side as f32, 128.0 * CELL_SIZE);
+            assert!(far.objects && far.far && !near.far);
+            assert_eq!((far.recentre, far.threads, far.cache_squares), (FAR_RECENTRE_CELLS, FAR_LOADER_THREADS, FAR_LOD_BLOCK_CACHE_SQUARES));
+            assert_eq!(near.objects, physical, "the near map keeps its rule: objects under Physical lighting only");
+            assert_eq!((near.texel, near.side, near.threads, near.recentre), {
+                let (t, s, n) = grid_layout(physical);
+                (t, s, n, RECENTRE_CELLS)
+            });
+            let t = HeightTracker::with_recentre(far.texel, far.side, far.recentre);
+            assert_eq!(t.grid.cells(), 128);
+            assert_eq!(t.grid.texel(), far.texel);
+        }
+        // 1,024 units (display value) and 512 (Physical): whole LAND steps that divide a cell.
+        assert_eq!(far_spec(false).texel, 1024.0);
+        assert_eq!(far_spec(true).texel, 512.0);
+        // The block cache holds the whole far window's squares (33 × 33 at most).
+        const { assert!(FAR_LOD_BLOCK_CACHE_SQUARES >= 33 * 33) };
+        // The object reach: lod::DEFAULT_FAR, 125,000 units, 31 cells.
+        assert_eq!(far_object_rings(), Some(31));
+    }
+
+    /// The far window's recentring: placed around the camera's cell, kept while the camera is
+    /// within FAR_RECENTRE_CELLS cells of its centre, moved past that; so the camera stays at
+    /// least 55 cells (225,280 units, about 3.2 km) from the edge on every side.
+    #[test]
+    fn far_window_recentres_with_hysteresis() {
+        let far = far_spec(false);
+        let mut g = HeightGrid::new(far.texel, far.side).with_recentre(far.recentre);
+        assert!(g.follow((-3, 7)), "placed");
+        assert_eq!(g.centre(), Some((-3, 7)));
+        // 64 cells west and south of the camera's cell, 63 east and north.
+        assert_eq!(g.origin(), Some(Vec2::new(-67.0 * CELL_SIZE, -57.0 * CELL_SIZE)));
+        // Inside the hysteresis on every side: no move.
+        for at in [(-3 + 8, 7), (-3 - 8, 7), (-3, 7 + 8), (-3 + 8, 7 - 8)] {
+            assert!(!g.follow(at), "{at:?} is within 8 cells");
+            let o = g.origin().unwrap();
+            let c = g.cells() as f32 * CELL_SIZE;
+            // The camera's cell's nearest point to the edge (anywhere in its cell).
+            let (x0, y0) = (at.0 as f32 * CELL_SIZE, at.1 as f32 * CELL_SIZE);
+            let gap = (x0 - o.x).min(o.x + c - (x0 + CELL_SIZE)).min(y0 - o.y).min(o.y + c - (y0 + CELL_SIZE));
+            assert!(gap >= 55.0 * CELL_SIZE, "{at:?}: {gap} units to the edge");
+        }
+        // One cell further: moved, centred on the camera again, the overlap kept.
+        assert!(g.follow((-3 + 9, 7)));
+        assert_eq!(g.centre(), Some((6, 7)));
+        // The near grid keeps its own 4 cells.
+        let mut near = HeightGrid::new(TEXEL, SIDE);
+        near.follow((0, 0));
+        assert!(near.follow((5, 0)));
+    }
+
+    /// The far map's object rule: no objects in the cascades' cells (#6482's cut, kept) and
+    /// none beyond the object blocks' drawn reach; LAND alone there, the stand-ins between.
+    #[test]
+    fn far_objects_stay_within_the_blocks_reach() {
+        let rule = ObjectRule { cut: Some(ObjectCut { at: (0, 0), rings: 2 }), reach: Some(ObjectCut { at: (0, 0), rings: 31 }), statics: None };
+        assert!(rule.land_only((0, 0)) && rule.land_only((2, -2)), "the cascades' cells");
+        assert!(!rule.land_only((3, 0)) && !rule.land_only((-31, 31)), "between the cut and the reach");
+        assert!(rule.land_only((32, 0)) && rule.land_only((0, -40)), "beyond the drawn reach");
+        assert!(!ObjectRule::default().land_only((100, 100)), "no rule: objects everywhere");
+        let far = far_spec(true);
+        let mut t = HeightTracker::with_recentre(far.texel, far.side, far.recentre);
+        t.begin(1);
+        let reqs = t.follow((0, 0)).unwrap();
+        let step = t.grid.step();
+        let per = (LAND_SIDE - 1) / step;
+        let mut occ = vec![INVALID_HEIGHT; per * per];
+        occ[0] = 500.0;
+        let src = WithOccluders { land: Some(100.0), occ: Some(occ) };
+        for r in &reqs {
+            assert!(t.accept(run_request(&src, step, *r)));
+        }
+        let first = |g: &HeightGrid, (x, y): Cell| g.texel_index(x as f32 * CELL_SIZE + 1.0, y as f32 * CELL_SIZE + 1.0).unwrap();
+        let mut out = Vec::new();
+        t.grid.heights_rule(rule, &mut out);
+        for (cell, want) in [((0, 0), 100.0), ((3, 0), 500.0), ((31, -31), 500.0), ((32, 0), 100.0), ((-64, 63), 100.0)] {
+            assert_eq!(out[first(&t.grid, cell)], want, "cell {cell:?}");
+        }
+        // 63 × 63 cells within the reach less the 5 × 5 cut keep their stand-in.
+        let kept = out.iter().filter(|&&h| h == 500.0).count();
+        assert_eq!(kept, 63 * 63 - 25);
+        // The rule moves with the camera's cell: a new publication is due.
+        let moved = ObjectRule { cut: Some(ObjectCut { at: (1, 0), rings: 2 }), reach: Some(ObjectCut { at: (1, 0), rings: 31 }), statics: None };
+        assert!(t.grid.rule_differs(rule, moved));
+        assert!(!t.grid.rule_differs(rule, rule));
+        // The near rule (no reach) is heights_cut's, word for word.
+        let mut cut_out = Vec::new();
+        t.grid.heights_cut(rule.cut, &mut cut_out);
+        t.grid.heights_rule(ObjectRule { cut: rule.cut, ..ObjectRule::default() }, &mut out);
+        assert_eq!(out, cut_out);
+    }
+
+    #[test]
+    fn far_block_cache_holds_its_cap() {
+        let mut c = BlockCache::with_cap(FAR_LOD_BLOCK_CACHE_SQUARES);
+        for i in 0..(FAR_LOD_BLOCK_CACHE_SQUARES as i32 + 10) {
+            c.insert((1, i * 4, 0), 32, None);
+        }
+        assert_eq!(c.len(), FAR_LOD_BLOCK_CACHE_SQUARES);
+        // The default is the near map's cap.
+        assert_eq!(BlockCache::default().cap, LOD_BLOCK_CACHE_SQUARES);
+    }
+
+    /// A box `lo..hi` (game space) as a model at the origin: its top and its four sides (the
+    /// sides are vertical, so the rasteriser skips them; the top and the corners cast).
+    fn box_mesh(lo: Vec3, hi: Vec3) -> ModelMesh {
+        let c = |x: bool, y: bool, z: bool| Vec3::new(if x { hi.x } else { lo.x }, if y { hi.y } else { lo.y }, if z { hi.z } else { lo.z });
+        let quad = |a: Vec3, b: Vec3, d: Vec3, e: Vec3| [[a, b, d], [a, d, e]];
+        let mut tris = Vec::new();
+        tris.extend(quad(c(false, false, true), c(true, false, true), c(true, true, true), c(false, true, true)));
+        tris.extend(quad(c(false, false, false), c(true, false, false), c(true, false, true), c(false, false, true)));
+        tris.extend(quad(c(true, false, false), c(true, true, false), c(true, true, true), c(true, false, true)));
+        tris.extend(quad(c(true, true, false), c(false, true, false), c(false, true, true), c(true, true, true)));
+        tris.extend(quad(c(false, true, false), c(false, false, false), c(false, false, true), c(false, true, true)));
+        ModelMesh::new(tris).unwrap()
+    }
+
+    fn caster(lo: Vec3, hi: Vec3, distant: bool) -> Caster {
+        let mesh = Arc::new(box_mesh(lo, hi));
+        let (blo, bhi) = world_bounds(&mesh, Affine3A::IDENTITY);
+        Caster { xform: Affine3A::IDENTITY, mesh, lo: blo, hi: bhi, distant }
+    }
+
+    /// A placed static of known height casts h / tan(e) on flat ground (§9 of
+    /// docs/design/far-shadows.md): a box 1,000 units tall, rasterised into a cell at 128-unit
+    /// texels, shades the ground from its west face to within one texel of h / tan(e) under a
+    /// sun in the east, by the brute-force reference.
+    #[test]
+    fn static_box_casts_h_over_tan_e() {
+        let per = 32usize;
+        let texel = CELL_SIZE / per as f32;
+        let h = 1_000.0f32;
+        let b = caster(Vec3::new(3_584.0, 1_920.0, 0.0), Vec3::new(3_840.0, 2_176.0, h), false);
+        let (distant, near) = rasterize_casters([&b].into_iter(), (0, 0), per).expect("the box casts");
+        assert!(distant.iter().all(|&v| v == INVALID_HEIGHT), "not visible when distant: the near-only tile");
+        assert_eq!(near[15 * per + 28], h, "the top over its texels");
+        assert_eq!(near[15 * per + 20], INVALID_HEIGHT, "nothing beside it");
+        let heights: Vec<f32> = near.iter().map(|&v| v.max(0.0)).collect();
+        let valid = vec![1u8; per * per];
+        let e = 20.0f32.to_radians();
+        let light = Vec3::new(e.cos(), 0.0, e.sin());
+        let s = shadow_height_reference(&heights, &valid, per, texel, light);
+        let first = (0..28).find(|&c| shadowed(0.0, s[15 * per + c])).expect("a shadow");
+        let reach = (28.0 - (first as f32 + 0.5)) * texel;
+        let length = h / e.tan();
+        assert!((reach - length).abs() <= texel, "{reach} against {length}");
+        // A pole as tall but under STATICS_MIN_WIDTH is no caster at all.
+        let (plo, phi) = world_bounds(&box_mesh(Vec3::ZERO, Vec3::new(40.0, 40.0, 600.0)), Affine3A::IDENTITY);
+        assert!(!caster_size_passes(plo, phi));
+        assert!(caster_size_passes(b.lo, b.hi));
+        assert!(!caster_size_passes(Vec3::ZERO, Vec3::new(2_000.0, 2_000.0, 50.0)), "a flat slab");
+    }
+
+    /// A static standing across a cell edge casts in both cells (each cell gathers its
+    /// neighbours' casters); one whose bounds miss the cell adds nothing; "visible when distant"
+    /// statics go to the first tile.
+    #[test]
+    fn statics_reach_across_cell_edges() {
+        let per = 32usize;
+        let b = caster(Vec3::new(4_000.0, 1_000.0, 0.0), Vec3::new(4_300.0, 1_300.0, 800.0), true);
+        let (west, _) = rasterize_casters([&b].into_iter(), (0, 0), per).unwrap();
+        let (east, _) = rasterize_casters([&b].into_iter(), (1, 0), per).unwrap();
+        // 4,000..4,096 is the west cell's last texel, 4,096..4,300 the east cell's first two.
+        assert_eq!(west[8 * per + 31], 800.0);
+        assert_eq!(east[8 * per], 800.0);
+        assert_eq!(east[8 * per + 1], 800.0);
+        assert!(rasterize_casters([&b].into_iter(), (3, 3), per).is_none(), "bounds miss the cell");
+        // A rotated placement: the box turned a quarter about z stands at its turned place.
+        let turned = Caster { xform: Affine3A::from_rotation_z(std::f32::consts::FRAC_PI_2), ..caster(Vec3::new(1_000.0, -3_000.0, 0.0), Vec3::new(1_300.0, -2_700.0, 500.0), false) };
+        let (lo, hi) = world_bounds(&turned.mesh, turned.xform);
+        assert!((lo.x - 2_700.0).abs() < 1.0 && (hi.y - 1_300.0).abs() < 1.0, "{lo} {hi}");
+        let turned = Caster { lo, hi, ..turned };
+        let (_, near) = rasterize_casters([&turned].into_iter(), (0, 0), per).unwrap();
+        assert_eq!(near[(1_100.0 / 128.0) as usize * per + (2_800.0 / 128.0) as usize], 500.0);
+    }
+
+    /// LAND, an object block and placed statics for the loader (`run_request`).
+    struct WithStatics {
+        occ: Option<Vec<f32>>,
+        distant: Vec<f32>,
+        near: Vec<f32>,
+    }
+
+    impl HeightSource for WithStatics {
+        fn cell_heights(&self, _: u32, _: Cell) -> Option<Vec<f32>> {
+            Some(vec![100.0; LAND_SIDE * LAND_SIDE])
+        }
+
+        fn cell_occluder_tile(&self, _: u32, _: Cell, _: usize) -> Option<Vec<f32>> {
+            self.occ.clone()
+        }
+
+        fn cell_statics_tiles(&self, _: u32, _: Cell, _: usize, include_near: bool) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
+            Some((self.distant.clone(), include_near.then(|| self.near.clone())))
+        }
+    }
+
+    /// An object both in its LOD block and placed as a "visible when distant" static casts
+    /// once (the maximum of the two, never their sum or a second copy); the near-only statics
+    /// rise above that and keep the tile without them beside it.
+    #[test]
+    fn statics_and_blocks_do_not_double() {
+        let req = Request { generation: 1, world: 1, cell: (0, 0), near_statics: true };
+        let step = 1;
+        let per = (LAND_SIDE - 1) / step;
+        let none = vec![INVALID_HEIGHT; per * per];
+        let mut rock = none.clone();
+        rock[5] = 900.0;
+        // The same rock from its block and from its placed full model.
+        let got = run_request(&WithStatics { occ: Some(rock.clone()), distant: rock.clone(), near: none.clone() }, step, req);
+        let tile = got.tile.unwrap();
+        assert_eq!(tile[5], 900.0);
+        assert!(tile.iter().enumerate().all(|(i, &h)| i == 5 || h == 100.0));
+        assert_eq!(got.land, Some(vec![100.0; per * per]));
+        assert_eq!(got.objects, None, "no near-only statics");
+        // The full model a little higher than its stand-in: the higher, once.
+        let mut full = rock.clone();
+        full[5] = 950.0;
+        let got = run_request(&WithStatics { occ: Some(rock.clone()), distant: full, near: none.clone() }, step, req);
+        assert_eq!(got.tile.unwrap()[5], 950.0);
+        // A near-only static (a building not visible when distant) beside it.
+        let mut house = none.clone();
+        house[40] = 600.0;
+        let got = run_request(&WithStatics { occ: Some(rock.clone()), distant: none.clone(), near: house }, step, req);
+        let (tile, objects) = (got.tile.unwrap(), got.objects.expect("the tile without the near-only statics"));
+        assert_eq!((tile[5], tile[40], objects[5], objects[40]), (900.0, 600.0, 900.0, 100.0));
+        // Nothing above LAND: one tile, as before the statics.
+        let got = run_request(&WithStatics { occ: None, distant: none.clone(), near: none.clone() }, step, req);
+        assert_eq!((got.land, got.objects), (None, None));
+    }
+
+    /// The publication's layers (§9): LAND alone in the cascades' cells (#6482's cut, statics
+    /// included), everything within the near-only statics' drawn reach, and beyond it the LAND
+    /// with the blocks and the "visible when distant" statics.
+    #[test]
+    fn statics_follow_their_drawn_reach_and_the_cut() {
+        let mut t = HeightTracker::new(PHYSICAL_TEXEL, PHYSICAL_SIDE);
+        t.begin(1);
+        let reqs = t.follow((0, 0)).unwrap();
+        let step = t.grid.step();
+        let per = (LAND_SIDE - 1) / step;
+        let none = vec![INVALID_HEIGHT; per * per];
+        let (mut rock, mut house) = (none.clone(), none.clone());
+        rock[0] = 900.0;
+        house[1] = 600.0;
+        let src = WithStatics { occ: None, distant: rock, near: house };
+        for r in &reqs {
+            assert!(t.accept(run_request(&src, step, *r)));
+        }
+        let at = |g: &HeightGrid, (x, y): Cell, k: f32| g.texel_index(x as f32 * CELL_SIZE + 1.0 + k * PHYSICAL_TEXEL, y as f32 * CELL_SIZE + 1.0).unwrap();
+        let rule = ObjectRule { cut: Some(ObjectCut { at: (0, 0), rings: 2 }), reach: None, statics: Some(ObjectCut { at: (0, 0), rings: 4 }) };
+        let mut out = Vec::new();
+        t.grid.heights_rule(rule, &mut out);
+        for (cell, rock, house) in [((0, 0), 100.0, 100.0), ((2, -2), 100.0, 100.0), ((3, 0), 900.0, 600.0), ((-4, 4), 900.0, 600.0), ((5, 0), 900.0, 100.0), ((-16, 15), 900.0, 100.0)] {
+            assert_eq!((out[at(&t.grid, cell, 0.0)], out[at(&t.grid, cell, 1.0)]), (rock, house), "cell {cell:?}");
+        }
+        // The reach moves with the settings (the ring) and the camera.
+        assert!(t.grid.rule_differs(rule, ObjectRule { statics: Some(ObjectCut { at: (0, 0), rings: 12 }), ..rule }));
+        assert!(!t.grid.rule_differs(rule, rule));
+        // Without a statics reach, everything outside the cut (the rule before the statics).
+        t.grid.heights_rule(ObjectRule { statics: None, ..rule }, &mut out);
+        assert_eq!(out[at(&t.grid, (10, 0), 1.0)], 600.0);
+        // The drawn reach: the loaded cells, the full-detail ring (not the distant objects' band).
+        assert_eq!(statics_drawn_rings(0), LOADED_RINGS);
+        assert_eq!(statics_drawn_rings(3), 3);
+        assert_eq!(statics_drawn_rings(4), 4);
+    }
+
+    /// Review of the far map, finding 3: a worldspace change drops the finished answers not
+    /// taken yet, so the new world's cells are not held up behind them.
+    #[test]
+    fn worldspace_change_drops_finished_answers() {
+        let src: Arc<dyn HeightSource> = Arc::new(Synthetic(|_, _| None));
+        let loader = Loader::new(src, 2, 1);
+        loader.schedule((0..64).map(|x| Request { generation: 1, world: 1, cell: (x, 0), near_statics: true }).collect());
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while loader.shared.queue().done.len() < 64 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(loader.shared.queue().done.len(), 64);
+        loader.clear_done();
+        assert!(loader.try_recv().is_none());
+    }
+
+    #[test]
+    fn rasterize_triangle_max_culls_off_grid_triangles_before_clamping() {
+        let (side, texel) = (4, 128.0);
+        let span = side as f32 * texel;
+        let origin = Vec2::new(1024.0, 2048.0);
+        // Triangles outside each of the four grid edges, including right past the edge:
+        // none may touch any texel.
+        let outside = [
+            [Vec3::new(origin.x - 300.0, origin.y + 50.0, 500.0), Vec3::new(origin.x - 10.0, origin.y + 50.0, 500.0), Vec3::new(origin.x - 10.0, origin.y + 300.0, 500.0)],
+            [Vec3::new(origin.x + span + 1.0, origin.y + 50.0, 500.0), Vec3::new(origin.x + span + 300.0, origin.y + 50.0, 500.0), Vec3::new(origin.x + span + 1.0, origin.y + 300.0, 500.0)],
+            [Vec3::new(origin.x + 50.0, origin.y - 300.0, 500.0), Vec3::new(origin.x + 300.0, origin.y - 300.0, 500.0), Vec3::new(origin.x + 50.0, origin.y - 1.0, 500.0)],
+            [Vec3::new(origin.x + 50.0, origin.y + span + 1.0, 500.0), Vec3::new(origin.x + 300.0, origin.y + span + 1.0, 500.0), Vec3::new(origin.x + 50.0, origin.y + span + 300.0, 500.0)],
+            // Touching `origin.x + span` exactly: `floor(span / texel) == side > max_idx`, outside.
+            [Vec3::new(origin.x + span, origin.y + 50.0, 500.0), Vec3::new(origin.x + span + 300.0, origin.y + 50.0, 500.0), Vec3::new(origin.x + span, origin.y + 300.0, 500.0)],
+        ];
+        let mut grid = vec![INVALID_HEIGHT; side * side];
+        for [a, b, c] in outside {
+            rasterize_triangle_max(a, b, c, origin, texel, side, &mut grid);
+        }
+        assert!(grid.iter().all(|&h| h == INVALID_HEIGHT), "off-grid triangles must not stamp any texel");
+
+        // A triangle whose corner touches `origin` itself still stamps texel (0, 0).
+        rasterize_triangle_max(
+            Vec3::new(origin.x - 200.0, origin.y - 200.0, 300.0),
+            Vec3::new(origin.x, origin.y - 200.0, 300.0),
+            Vec3::new(origin.x, origin.y, 450.0),
+            origin,
+            texel,
+            side,
+            &mut grid,
+        );
+        assert_eq!(grid[0], 450.0);
+        assert!(grid[1..].iter().all(|&h| h == INVALID_HEIGHT));
+    }
+
+    #[test]
+    fn model_mesh_indexed_matches_unindexed_rasterization() {
+        let lo = Vec3::new(200.0, 300.0, 0.0);
+        let hi = Vec3::new(700.0, 800.0, 650.0);
+        let unindexed = box_mesh(lo, hi);
+        let verts = vec![
+            Vec3::new(lo.x, lo.y, lo.z),
+            Vec3::new(hi.x, lo.y, lo.z),
+            Vec3::new(hi.x, hi.y, lo.z),
+            Vec3::new(lo.x, hi.y, lo.z),
+            Vec3::new(lo.x, lo.y, hi.z),
+            Vec3::new(hi.x, lo.y, hi.z),
+            Vec3::new(hi.x, hi.y, hi.z),
+            Vec3::new(lo.x, hi.y, hi.z),
+        ];
+        let indices = vec![
+            [4, 5, 6], [4, 6, 7],
+            [0, 1, 5], [0, 5, 4],
+            [1, 2, 6], [1, 6, 5],
+            [2, 3, 7], [2, 7, 6],
+            [3, 0, 4], [3, 4, 7],
+            // Bad triangles (out-of-bounds index) are silently filtered out.
+            [0, 1, 99],
+        ];
+        let indexed = ModelMesh::from_indexed(verts, indices).unwrap();
+        assert_eq!(indexed.verts.len(), 8);
+        assert_eq!(indexed.tri_count(), 10);
+        assert_eq!((indexed.lo, indexed.hi), (unindexed.lo, unindexed.hi));
+
+        let xform = Affine3A::from_rotation_z(0.4) * Affine3A::from_translation(Vec3::new(1000.0, 1000.0, 0.0));
+        let (blo, bhi) = world_bounds(&indexed, xform);
+        assert_eq!((blo, bhi), world_bounds(&unindexed, xform));
+        let c_idx = Caster { xform, mesh: Arc::new(indexed), lo: blo, hi: bhi, distant: true };
+        let c_uni = Caster { xform, mesh: Arc::new(unindexed), lo: blo, hi: bhi, distant: true };
+        assert_eq!(
+            rasterize_casters([&c_idx].into_iter(), (0, 0), 32),
+            rasterize_casters([&c_uni].into_iter(), (0, 0), 32),
+        );
+        // With `include_near = false`, near-only casters are skipped and return None.
+        let near_only = Caster { distant: false, ..c_idx };
+        assert!(rasterize_casters_with([&near_only].into_iter(), (0, 0), 32, false).is_none());
+    }
+
+    #[test]
+    fn model_cache_lru_evicts_least_recently_used_and_respects_caps() {
+        let mk = |n: usize| {
+            let tri = [Vec3::ZERO, Vec3::new(100.0, 0.0, 0.0), Vec3::new(0.0, 100.0, 100.0)];
+            Arc::new(ModelMesh::new(vec![tri; n]).unwrap())
+        };
+        let mut cache = ModelCache::with_caps(3, 10);
+        cache.store("a.nif", Some(mk(4)));
+        cache.store("b.nif", Some(mk(4)));
+        assert_eq!((cache.len(), cache.tris), (2, 8));
+        // Touching "a.nif" promotes it to MRU so "b.nif" becomes the LRU victim.
+        assert!(cache.get("a.nif").is_some());
+        cache.store("c.nif", Some(mk(4)));
+        assert!(cache.contains("a.nif") && cache.contains("c.nif") && !cache.contains("b.nif"));
+        assert_eq!((cache.len(), cache.tris), (2, 8));
+
+        // Entry-count cap: three 1-tri models fill cap=3; a 4th evicts the LRU only.
+        let mut by_count = ModelCache::with_caps(3, 100);
+        by_count.store("1.nif", Some(mk(1)));
+        by_count.store("2.nif", Some(mk(1)));
+        by_count.store("3.nif", Some(mk(1)));
+        assert!(by_count.get("1.nif").is_some()); // LRU order: 2 (oldest), 3, 1 (newest)
+        by_count.store("4.nif", Some(mk(1)));
+        assert_eq!(by_count.len(), 3);
+        assert!(!by_count.contains("2.nif") && by_count.contains("1.nif") && by_count.contains("3.nif") && by_count.contains("4.nif"));
+
+        // Re-storing an existing key does not double-count triangles.
+        by_count.store("4.nif", Some(mk(5)));
+        assert_eq!((by_count.len(), by_count.tris), (3, 7));
+
+        // A single model larger than `max_tris` evicts everything else and is stored alone.
+        cache.store("huge.nif", Some(mk(25)));
+        assert_eq!((cache.len(), cache.tris), (1, 25));
+        assert!(cache.contains("huge.nif") && !cache.contains("a.nif") && !cache.contains("c.nif"));
+    }
+
+    #[test]
+    fn obnd_pre_filter_and_fallback_rules() {
+        assert_eq!(valid_obnd(None), None);
+        assert_eq!(valid_obnd(Some(([0.0; 3], [0.0; 3]))), None, "all-zero unset OBND falls back");
+        assert_eq!(valid_obnd(Some(([5.0; 3], [5.0; 3]))), None, "zero-volume point OBND falls back");
+        assert_eq!(valid_obnd(Some(([10.0, 0.0, 0.0], [5.0, 10.0, 10.0]))), None, "inverted OBND falls back");
+        assert_eq!(valid_obnd(Some(([f32::NAN, 0.0, 0.0], [10.0; 3]))), None);
+        let ok = valid_obnd(Some(([-100.0, -100.0, 0.0], [200.0, 200.0, 300.0]))).unwrap();
+        assert_eq!(ok, (Vec3::new(-100.0, -100.0, 0.0), Vec3::new(200.0, 200.0, 300.0)));
+
+        // Small clutter / poles rejected without reading NIF; borderline 253 passes margin.
+        assert!(!obnd_may_pass(Vec3::ZERO, Vec3::new(80.0, 80.0, 80.0)));
+        assert!(!obnd_may_pass(Vec3::ZERO, Vec3::new(40.0, 40.0, 500.0)), "thin pole");
+        assert!(!obnd_may_pass(Vec3::ZERO, Vec3::new(500.0, 500.0, 40.0)), "flat slab");
+        assert!(obnd_may_pass(Vec3::ZERO, Vec3::new(253.0, 100.0, 253.0)), "within 4-unit OBND rounding margin");
+        let (slo, shi) = transform_bounds(Vec3::ZERO, Vec3::new(100.0, 100.0, 100.0), Affine3A::from_scale(Vec3::splat(3.0)));
+        assert!(obnd_may_pass(slo, shi), "3x scaled static passes");
+    }
+
+    #[test]
+    fn near_statics_skipped_when_inside_cut_and_upgraded_on_demand() {
+        let default_day = ObjectRule {
+            cut: Some(ObjectCut { at: (0, 0), rings: 2 }),
+            reach: None,
+            statics: Some(ObjectCut { at: (0, 0), rings: 2 }),
+        };
+        assert!(!default_day.wants_near_statics(), "default full_detail=Off sits inside 8,000-unit cut");
+        let full_detail = ObjectRule {
+            cut: Some(ObjectCut { at: (0, 0), rings: 2 }),
+            reach: None,
+            statics: Some(ObjectCut { at: (0, 0), rings: 4 }),
+        };
+        assert!(full_detail.wants_near_statics());
+        let no_sun_shadows = ObjectRule { cut: None, reach: None, statics: Some(ObjectCut { at: (0, 0), rings: 2 }) };
+        assert!(no_sun_shadows.wants_near_statics());
+
+        let mut t = HeightTracker::new(PHYSICAL_TEXEL, PHYSICAL_SIDE);
+        t.begin(1);
+        let step = t.grid.step();
+        let per = (LAND_SIDE - 1) / step;
+        let none = vec![INVALID_HEIGHT; per * per];
+        let (mut rock, mut house) = (none.clone(), none.clone());
+        rock[0] = 900.0;
+        house[1] = 600.0;
+        let src = WithStatics { occ: None, distant: rock, near: house };
+
+        // Under default daytime rule, no cell asks for near-only statics and `objects` is never allocated.
+        let reqs = t.follow_for_rule((0, 0), default_day).unwrap();
+        assert!(reqs.iter().all(|r| !r.near_statics));
+        for r in reqs {
+            assert!(t.accept(run_request(&src, step, r)));
+        }
+        assert!(t.grid.objects.is_empty(), "HeightGrid::objects stays unallocated when near statics are skipped");
+        assert!(t.upgrade_near_statics(default_day).is_none());
+
+        // Switching to full_detail = 9x9 upgrades only the 9x9 - 5x5 = 56 cells in rings 3..=4,
+        // keeping their valid heights in place while Upgrading.
+        let upgrades = t.upgrade_near_statics(full_detail).unwrap();
+        assert_eq!(upgrades.len(), 9 * 9 - 5 * 5);
+        assert!(upgrades.iter().all(|r| r.near_statics));
+        let sample = upgrades[0];
+        let idx_rock = t.grid.texel_index(sample.cell.0 as f32 * CELL_SIZE + 1.0, sample.cell.1 as f32 * CELL_SIZE + 1.0).unwrap();
+        assert_eq!((t.grid.valid()[idx_rock], t.grid.heights()[idx_rock]), (1, 900.0), "valid heights stay visible during upgrade");
+        // A stale non-near result arriving during Upgrading is ignored.
+        assert!(!t.accept(run_request(&src, step, Request { near_statics: false, ..sample })));
+        for r in upgrades {
+            assert!(t.accept(run_request(&src, step, r)));
+        }
+        assert!(!t.grid.objects.is_empty());
+        let mut out = Vec::new();
+        t.grid.heights_rule(full_detail, &mut out);
+        let idx_house = t.grid.texel_index(sample.cell.0 as f32 * CELL_SIZE + 1.0 + PHYSICAL_TEXEL, sample.cell.1 as f32 * CELL_SIZE + 1.0).unwrap();
+        assert_eq!((out[idx_rock], out[idx_house]), (900.0, 600.0));
+        // Second call has nothing left to upgrade.
+        assert!(t.upgrade_near_statics(full_detail).is_none());
+    }
+
+    #[test]
+    fn marker_generation_guards_stale_cache_inserts() {
+        let mut mc = MarkerCaches::default();
+        assert!(mc.sync(0));
+        mc.bases.insert(1, None);
+        mc.lists.insert((1, (0, 0)), Arc::new(OnceLock::new()));
+        // Bumping generation clears both maps atomically.
+        assert!(mc.sync(2));
+        assert!(mc.bases.is_empty() && mc.lists.is_empty());
+        // A stale thread from generation 1 sees `sync(1) == false` and cannot poison gen 2.
+        assert!(!mc.sync(1));
+        assert_eq!(mc.generation, 2);
+    }
+
+    #[test]
+    fn ancestor_chain_stops_on_cycle_and_depth_cap() {
+        // Explicit 2-node cycle: 1 -> 2 -> 1.
+        let cycle = |b: usize| match b {
+            1 => Some(2),
+            2 => Some(1),
+            _ => None,
+        };
+        assert_eq!(ancestor_chain(1, cycle), vec![1, 2]);
+        // Deep acyclic chain capped at NIF_PARENT_CAP.
+        let deep = |b: usize| (b < 10_000).then_some(b + 1);
+        assert_eq!(ancestor_chain(0, deep).len(), NIF_PARENT_CAP);
+    }
+
+    // Minimal synthetic NIF 20.2.0.7 (BS version 34) builder for testing `nif_triangles_with`
+    // without game data, following `crates/fnv-nif/tests/synthetic.rs`.
+    mod syn_nif {
+        fn w32(out: &mut Vec<u8>, vals: &[u32]) {
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        fn f32s(out: &mut Vec<u8>, vals: &[f32]) {
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        pub fn av_object(name: u32, flags: u32, properties: &[u32]) -> Vec<u8> {
+            let mut out = Vec::new();
+            w32(&mut out, &[name, 0, u32::MAX, flags]);
+            f32s(&mut out, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
+            w32(&mut out, &[properties.len() as u32]);
+            w32(&mut out, properties);
+            w32(&mut out, &[u32::MAX]);
+            out
+        }
+        pub fn node(name: u32, flags: u32, properties: &[u32], children: &[u32]) -> Vec<u8> {
+            let mut out = av_object(name, flags, properties);
+            w32(&mut out, &[children.len() as u32]);
+            w32(&mut out, children);
+            w32(&mut out, &[0]); // effects
+            out
+        }
+        pub fn billboard(name: u32, children: &[u32]) -> Vec<u8> {
+            let mut out = node(name, 14, &[], children);
+            out.extend_from_slice(&0u16.to_le_bytes()); // billboard_mode
+            out
+        }
+        pub fn strips(name: u32, flags: u32, properties: &[u32], data: u32) -> Vec<u8> {
+            let mut out = av_object(name, flags, properties);
+            w32(&mut out, &[data, u32::MAX, 0, u32::MAX]);
+            out.push(0);
+            out
+        }
+        pub fn alpha(flags: u16, threshold: u8) -> Vec<u8> {
+            let mut out = Vec::new();
+            w32(&mut out, &[u32::MAX, 0, u32::MAX]);
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.push(threshold);
+            out
+        }
+        pub fn square(z: f32) -> Vec<u8> {
+            let mut out = Vec::new();
+            w32(&mut out, &[0]);
+            out.extend_from_slice(&4u16.to_le_bytes());
+            out.extend_from_slice(&[0, 0, 1]);
+            f32s(&mut out, &[0.0, 0.0, z, 300.0, 0.0, z, 0.0, 300.0, z, 300.0, 300.0, z]);
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.push(0);
+            f32s(&mut out, &[150.0, 150.0, z, 213.0]);
+            out.push(0);
+            f32s(&mut out, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            w32(&mut out, &[u32::MAX]);
+            for v in [2u16, 1, 4] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.push(1);
+            for v in [0u16, 1, 2, 3] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        }
+        pub fn build(blocks: &[(&str, Vec<u8>)], strings: &[&str]) -> Vec<u8> {
+            let mut types: Vec<&str> = Vec::new();
+            for (t, _) in blocks {
+                if !types.contains(t) {
+                    types.push(t);
+                }
+            }
+            let mut out = b"Gamebryo File Format, Version 20.2.0.7\n".to_vec();
+            w32(&mut out, &[0x1402_0007]);
+            out.push(1);
+            w32(&mut out, &[11, blocks.len() as u32, 34]);
+            for s in ["test", "test", "test"] {
+                out.push(s.len() as u8 + 1);
+                out.extend_from_slice(s.as_bytes());
+                out.push(0);
+            }
+            out.extend_from_slice(&(types.len() as u16).to_le_bytes());
+            for t in &types {
+                w32(&mut out, &[t.len() as u32]);
+                out.extend_from_slice(t.as_bytes());
+            }
+            for (t, _) in blocks {
+                let idx = types.iter().position(|x| x == t).unwrap() as u16;
+                out.extend_from_slice(&idx.to_le_bytes());
+            }
+            for (_, b) in blocks {
+                w32(&mut out, &[b.len() as u32]);
+            }
+            let max_str = strings.iter().map(|s| s.len()).max().unwrap_or(0) as u32;
+            w32(&mut out, &[strings.len() as u32, max_str]);
+            for s in strings {
+                w32(&mut out, &[s.len() as u32]);
+                out.extend_from_slice(s.as_bytes());
+            }
+            w32(&mut out, &[0]); // groups
+            for (_, b) in blocks {
+                out.extend_from_slice(b);
+            }
+            w32(&mut out, &[1, 0]); // one root: block 0
+            out
+        }
+    }
+
+    #[test]
+    fn nif_triangles_with_filters_shapes_and_inherits_alpha() {
+        let schema = fnv_nif::Schema::load_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif")).unwrap();
+        let strings = [
+            "Root",              // 0
+            "Solid",             // 1
+            "Hidden",            // 2
+            "EditorMarkerBox",   // 3
+            "Card",              // 4
+            "GlassDirect",       // 5
+            "GlassParent",       // 6
+            "GlassChild",        // 7
+            "MaskCutout",        // 8
+            "BlendAndMask",      // 9
+            "OverrideOpaque",    // 10
+        ];
+        // Blend flags: 0x00ED (SRC_ALPHA / INV_SRC_ALPHA, blend bit 0 on, test off) -> AlphaMode::Blend.
+        // Mask flags: 0x0200 (test bit 9 on, blend off), threshold 128 -> AlphaMode::Mask.
+        // Blend+Test flags: 0x12ED (blend + test, threshold 128 >= BLEND_TEST_CUT) -> AlphaMode::Mask (kept!).
+        // Opaque flags: 0x0000 -> AlphaMode::Opaque.
+        let bytes = syn_nif::build(
+            &[
+                ("BSFadeNode", syn_nif::node(0, 14, &[], &[1, 2, 3, 5, 7, 8, 12, 14])), // 0
+                ("NiTriStrips", syn_nif::strips(1, 14, &[], 18)),                        // 1: solid (z=10)
+                ("NiTriStrips", syn_nif::strips(2, 15, &[], 19)),                        // 2: hidden (flags bit 0, z=20)
+                ("NiNode", syn_nif::node(3, 14, &[], &[4])),                             // 3: EditorMarker ancestor
+                ("NiTriStrips", syn_nif::strips(1, 14, &[], 20)),                        // 4: under EditorMarker (z=30)
+                ("NiBillboardNode", syn_nif::billboard(4, &[6])),                        // 5: NiBillboardNode
+                ("NiTriStrips", syn_nif::strips(1, 14, &[], 21)),                        // 6: under Billboard (z=40)
+                ("NiTriStrips", syn_nif::strips(5, 14, &[16], 22)),                      // 7: direct Blend (z=50)
+                ("NiNode", syn_nif::node(6, 14, &[16], &[9, 10])),                       // 8: Blend ancestor
+                ("NiTriStrips", syn_nif::strips(7, 14, &[], 23)),                        // 9: inherits Blend (z=60)
+                ("NiTriStrips", syn_nif::strips(10, 14, &[11], 24)),                     // 10: overrides ancestor Blend with Opaque (z=70)
+                ("NiAlphaProperty", syn_nif::alpha(0x0000, 0)),                          // 11: Opaque
+                ("NiTriStrips", syn_nif::strips(8, 14, &[13], 25)),                      // 12: pure Mask (z=80)
+                ("NiAlphaProperty", syn_nif::alpha(0x0200, 128)),                        // 13: Mask
+                ("NiTriStrips", syn_nif::strips(9, 14, &[15], 26)),                      // 14: Blend+Mask above cut (z=90)
+                ("NiAlphaProperty", syn_nif::alpha(0x12ED, 128)),                        // 15: Blend+Mask -> Mask
+                ("NiAlphaProperty", syn_nif::alpha(0x00ED, 0)),                          // 16: pure Blend
+                ("NiNode", syn_nif::node(0, 14, &[], &[17])),                            // 17: self-cyclic orphan node (must not hang)
+                ("NiTriStripsData", syn_nif::square(10.0)),                              // 18
+                ("NiTriStripsData", syn_nif::square(20.0)),                              // 19
+                ("NiTriStripsData", syn_nif::square(30.0)),                              // 20
+                ("NiTriStripsData", syn_nif::square(40.0)),                              // 21
+                ("NiTriStripsData", syn_nif::square(50.0)),                              // 22
+                ("NiTriStripsData", syn_nif::square(60.0)),                              // 23
+                ("NiTriStripsData", syn_nif::square(70.0)),                              // 24
+                ("NiTriStripsData", syn_nif::square(80.0)),                              // 25
+                ("NiTriStripsData", syn_nif::square(90.0)),                              // 26
+            ],
+            &strings,
+        );
+        let zs = |statics: bool| -> Vec<i32> {
+            let tris = nif_triangles_with(&bytes, &schema, statics).expect("valid synthetic NIF");
+            let mut out: Vec<i32> = tris.iter().map(|t| t[0].z.round() as i32).collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        };
+        // Non-statics (LOD blocks): excludes only hidden (z=20).
+        assert_eq!(zs(false), vec![10, 30, 40, 50, 60, 70, 80, 90]);
+        assert_eq!(nif_triangles(&bytes, &schema), nif_triangles_with(&bytes, &schema, false));
+        // Statics: keeps solid (10), child-opaque override (70), pure Mask (80), and
+        // Blend+Mask cutout (90); excludes hidden (20), EditorMarker (30), Billboard (40),
+        // direct Blend (50), and inherited Blend (60).
+        assert_eq!(zs(true), vec![10, 70, 80, 90]);
+        // Indexed mesh extraction agrees on bounds.
+        let mesh = nif_mesh_with(&bytes, &schema, true).expect("indexed mesh");
+        assert_eq!((mesh.lo.z, mesh.hi.z), (10.0, 90.0));
+        assert_eq!(mesh.tri_count(), 4 * 2);
+    }
 }
+

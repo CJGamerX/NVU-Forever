@@ -125,13 +125,14 @@ pub(super) struct Bridge<'w, 's> {
     state: ResMut<'w, ModelTouch>,
     pip: Option<Res<'w, PipBoy>>,
     screen: Option<Res<'w, PipBoyScreen>>,
-    parts: Query<'w, 's, (&'static Visibility, &'static InheritedVisibility), With<crate::pipboy_arm::PipBoyPart>>,
+    visibility: crate::pipboy_arm::DeviceVisibility<'w, 's>,
     paused: Option<Res<'w, nvf_play::pause::Paused>>,
     script: Option<Res<'w, nvf_play::script::ScriptState>>,
     flat: Query<'w, 's, (&'static ComputedNode, &'static UiGlobalTransform), With<nvf_play::pipboy::FlatScreen>>,
     windows: Query<'w, 's, (Entity, &'static Window), With<bevy::window::PrimaryWindow>>,
     cameras: Query<'w, 's, (&'static Camera, &'static RenderTarget), With<nvf_play::PlayerCamera>>,
-    recognised: Query<'w, 's, (Entity, &'static crate::pipboy_arm::PipBoyPart, Option<&'static Visibility>, Option<&'static InheritedVisibility>)>,
+    claim: Option<Res<'w, crate::pipboy_arm::ModelScreenClaim>>,
+    recognised: Query<'w, 's, (Entity, &'static crate::pipboy_arm::PipBoyPart)>,
     touches: Option<Res<'w, Touches>>,
 }
 fn current(geometry: &Geometry, pip: Option<&PipBoy>, screen: Option<&PipBoyScreen>, size: Vec2) -> bool {
@@ -156,7 +157,7 @@ impl Bridge<'_, '_> {
         self.state.admitted = allowed && window.is_some_and(|w| w.logical == size && self.state.overflow != Some(w.entity))
             && !self.paused.as_ref().is_some_and(|p| p.0) && !modal && current(&self.geometry, self.pip.as_deref(), self.screen.as_deref(), size)
             && window.is_some_and(|w|self.geometry.camera.is_some_and(|e|self.cameras.get(e).is_ok_and(|(c,t)|Geometry::camera_presented(c,t,w.entity))))
-            && self.geometry.entities.iter().all(|e| self.parts.get(*e).is_ok_and(|(v,i)|*v!=Visibility::Hidden && i.get()));
+            && self.geometry.entities.iter().all(|e| self.visibility.visible(*e));
         if !self.options.wheel && self.state.contact.as_ref().is_some_and(|c|matches!(c.kind,Kind::Knob {..})) {
             self.state.contact=None; self.state.scroll=None;
         }
@@ -166,15 +167,19 @@ impl Bridge<'_, '_> {
             self.state.contact = None; self.state.pending = None; self.state.scroll = None;
         }
     }
+    fn claimed_part(&self, entity: Entity, part: crate::pipboy_arm::PipBoyPart) -> bool {
+        part != crate::pipboy_arm::PipBoyPart::Screen || self.claim.as_ref().is_none_or(|c| c.0 == Some(entity))
+    }
+
     /// Map raw admission uses the same live device-source guards; its publisher
     /// additionally rejects incomplete current poses before typed edits apply.
     pub(super) fn map_projection_ready(&self)->bool {
         let (Some(pip),Some(screen))=(self.pip.as_deref(),self.screen.as_deref()) else {return false;};
         if pip.frame==Frame::Screen || !screen.on_model {return true;}
         self.state.admitted && self.geometry.screen.is_some()
-            && self.recognised.iter().all(|(entity,part,visible,inherited)| {
+            && self.recognised.iter().filter(|(e, part)| self.claimed_part(*e, **part)).all(|(entity,part)| {
                 !matches!(part,crate::pipboy_arm::PipBoyPart::Screen|crate::pipboy_arm::PipBoyPart::Button(_)|crate::pipboy_arm::PipBoyPart::ScrollKnob)
-                    || !visible.is_some_and(|v|*v!=Visibility::Hidden) || !inherited.is_some_and(|v|v.get())
+                    || !self.visibility.visible(entity)
                     || self.geometry.entities.contains(&entity)
             })
     }
@@ -191,10 +196,10 @@ impl Bridge<'_, '_> {
         if !current(&self.geometry,Some(pip),Some(screen),window.resolution.size())
             || self.geometry.screen.is_none()
             || !self.geometry.camera.is_some_and(|e|self.cameras.get(e).is_ok_and(|(c,t)|Geometry::camera_presented(c,t,primary)))
-            || !self.geometry.entities.iter().all(|e|self.parts.get(*e).is_ok_and(|(v,i)|*v!=Visibility::Hidden && i.get())) {return None;}
-        if self.recognised.iter().any(|(entity,part,visible,inherited)| {
+            || !self.geometry.entities.iter().all(|e|self.visibility.visible(*e)) {return None;}
+        if self.recognised.iter().filter(|(e, part)| self.claimed_part(*e, **part)).any(|(entity,part)| {
             matches!(part,crate::pipboy_arm::PipBoyPart::Screen|crate::pipboy_arm::PipBoyPart::Button(_)|crate::pipboy_arm::PipBoyPart::ScrollKnob)
-                && visible.is_none_or(|v|*v!=Visibility::Hidden) && inherited.is_none_or(|i|i.get()) && !self.geometry.entities.contains(&entity)
+                && self.visibility.visible_or_unmeasured(entity) && !self.geometry.entities.contains(&entity)
         }) {return None;}
         self.geometry.screen
     }
@@ -266,7 +271,7 @@ impl Bridge<'_, '_> {
     }
 }
 #[allow(clippy::too_many_arguments)]
-fn dispatch(mut commands: Commands, mut state: ResMut<ModelTouch>, geometry: Res<Geometry>, pip: Option<Res<PipBoy>>, screen: Option<Res<PipBoyScreen>>, admission: nvf_play::pipboy::touch_items::Admission, script: Option<Res<nvf_play::script::ScriptState>>, paused: Option<Res<nvf_play::pause::Paused>>, physical: Option<Res<nvf_play::pipboy::touch_scroll::PhysicalPriority>>, options: Res<super::pipboy_options::Options>, parts: Query<(&Visibility,&InheritedVisibility), With<crate::pipboy_arm::PipBoyPart>>, cameras: Query<(&Camera,&RenderTarget),With<nvf_play::PlayerCamera>>, windows: Query<(Entity,&Window),With<bevy::window::PrimaryWindow>>, mut out: MessageWriter<PipBoyInput>) {
+fn dispatch(mut commands: Commands, mut state: ResMut<ModelTouch>, geometry: Res<Geometry>, pip: Option<Res<PipBoy>>, screen: Option<Res<PipBoyScreen>>, admission: nvf_play::pipboy::touch_items::Admission, script: Option<Res<nvf_play::script::ScriptState>>, paused: Option<Res<nvf_play::pause::Paused>>, physical: Option<Res<nvf_play::pipboy::touch_scroll::PhysicalPriority>>, options: Res<super::pipboy_options::Options>, visibility: crate::pipboy_arm::DeviceVisibility, cameras: Query<(&Camera,&RenderTarget),With<nvf_play::PlayerCamera>>, windows: Query<(Entity,&Window),With<bevy::window::PrimaryWindow>>, mut out: MessageWriter<PipBoyInput>) {
     if !options.wheel && state.contact.as_ref().is_some_and(|c|matches!(c.kind,Kind::Knob {..})) {state.contact=None;}
     let pending=state.pending.take(); let scroll=state.scroll.take();
     let owner=state.contact.as_ref().map(|c|c.id).or_else(||pending.as_ref().map(|(id,..)|*id)).or_else(||scroll.as_ref().map(|(id,..)|*id));
@@ -274,7 +279,7 @@ fn dispatch(mut commands: Commands, mut state: ResMut<ModelTouch>, geometry: Res
     let modal = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| nvf_play::tiles::stats_menu::modal_over(rt.game.menu));
     let allowed=state.admitted && window.is_some() && window==state.window && admission.allows_contact(owner) && !modal && !paused.as_ref().is_some_and(|p| p.0) && !physical.as_ref().is_some_and(|p| p.active)
         && window.is_some_and(|w|geometry.camera.is_some_and(|e|cameras.get(e).is_ok_and(|(c,t)|Geometry::camera_presented(c,t,w.entity))))
-        && geometry.entities.iter().all(|e|parts.get(*e).is_ok_and(|(v,i)|*v!=Visibility::Hidden && i.get())) && current(&geometry,pip.as_deref(),screen.as_deref(),geometry.size);
+        && geometry.entities.iter().all(|e|visibility.visible(*e)) && current(&geometry,pip.as_deref(),screen.as_deref(),geometry.size);
     if !allowed { state.contact=None; state.admitted=false; return; }
     if let Some((id,target,stamp,at))=pending {
         if admission.allows_contact(Some(id)) && Some(stamp.window)==window && geometry.stamp(stamp.window)==stamp && geometry.target(at)==Some(target) {out.write(PipBoyInput::Page(target.page));}
@@ -342,6 +347,23 @@ pub(super) fn install(app: &mut App) {
         .add_systems(PostUpdate, paint_graphics);
 }
 
+/// Stage a completed model contact from the previous valid projection just before the
+/// real dispatcher. This exercises its revalidation independently of raw ingress.
+#[cfg(test)]
+pub(crate) fn stage_button_contact(app: &mut App, geometry: Geometry, window: Entity) {
+    app.add_systems(Update, (move |mut state: ResMut<ModelTouch>,
+        windows: Query<&Window>, mut staged: Local<bool>| {
+        if *staged { return; }
+        *staged = true;
+        let target = geometry.buttons[0];
+        let at = target.bounds.center();
+        let window = WindowStamp::of(window, windows.get(window).unwrap()).unwrap();
+        state.window = Some(window);
+        state.admitted = true;
+        state.pending = Some((913, target, geometry.stamp(window), at));
+    }).after(nvf_play::pipboy::PointerSet).before(dispatch));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,6 +386,27 @@ mod tests {
         for _ in 0..2 { app.update(); }
         app
     }
+    #[test]
+    fn second_unclaimed_screen_does_not_block_map_or_dismissal() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::pipboy_arm::{ModelScreenClaim, PipBoyPart};
+
+        let mut app = scene(1.0);
+        let world = app.world_mut();
+        let screen = world.query::<(Entity, &PipBoyPart)>().iter(world)
+            .find(|(_, part)| **part == PipBoyPart::Screen).unwrap().0;
+        world.insert_resource(ModelScreenClaim(Some(screen)));
+        let other = world.spawn((PipBoyPart::Screen, Visibility::Visible)).id();
+        app.update();
+        app.world_mut().run_system_once(move |bridge: Bridge| {
+            assert!(bridge.visibility.visible(other));
+            assert!(bridge.geometry.entities.contains(&screen));
+            assert!(!bridge.geometry.entities.contains(&other));
+            assert!(bridge.map_projection_ready());
+            assert!(bridge.dismissal_display().is_some());
+        }).unwrap();
+    }
+
     fn event(app: &mut App, id: u64, phase: TouchPhase, position: Vec2) {
         let world=app.world_mut(); let mut windows=world.query_filtered::<Entity,With<bevy::window::PrimaryWindow>>();
         let window=windows.single(world).unwrap();

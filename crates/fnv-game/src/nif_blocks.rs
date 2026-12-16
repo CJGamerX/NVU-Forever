@@ -22,6 +22,17 @@ pub enum ModelView {
     FirstPerson,
 }
 
+/// Where a reference's model stands for what waits on it ([`SceneMirror::model_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelState {
+    /// The engine has not told it yet: it is still being read or built.
+    Loading,
+    /// Its tree is told.
+    Told,
+    /// The engine said it will not come.
+    Missing,
+}
+
 /// One node as the scripts see it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneNode {
@@ -164,9 +175,20 @@ impl SceneEdit {
 /// The mirror and the queued changes.
 #[derive(Debug, Default)]
 pub struct SceneMirror {
+    code_mod_transitions: Option<Vec<(FormId, bool)>>,
     trees: HashMap<(FormId, ModelView), Vec<SceneNode>>,
+    /// Models the engine said will not come ([`SceneMirror::set_model_missing`]): a wait
+    /// for one ends on that, not on a frame count (#7900).
+    missing: HashSet<(FormId, ModelView)>,
     player_view: ModelView,
     watched: HashSet<FormId>,
+    /// Changes whenever watched gains a reference ([SceneMirror::watched_stamp]).
+    watched_stamp: u64,
+    /// Whether the load order's scripts call a NIF block function
+    /// ([`crate::data::GameData::scripts_use_nif_blocks`], or a unit compiled while the
+    /// game runs did): the engine then tells the player's tree and those of created
+    /// references every frame, before any script asks (#2133, #5247).
+    nif_scripts: bool,
     edits: Vec<TargetedSceneEdit>,
     attachment_changes: Vec<AttachmentChange>,
     attachment_session: std::sync::Arc<()>,
@@ -185,6 +207,15 @@ pub struct SceneMirror {
     /// one a script took out of it; a model drawn anew gets the node again, told by its
     /// new identity or, without one, by a tree that showed the node and then lacked it.
     inserted: HashMap<(FormId, ModelView, String), (Option<u64>, RuntimeNodeState)>,
+    /// The nodes of model files AttachModel attaches, as the engine read them from the
+    /// files (by [`model_key`]): roots without a parent, the rest by index in the list.
+    /// With them AttachModel shows the model's nodes in the mirror at once so scripts can
+    /// query attached nodes right after attaching them [design].
+    model_nodes: HashMap<String, Vec<SceneNode>>,
+    /// Model files AttachModel needs and the engine has not read yet: the load order's
+    /// literal ones ([`attach_model_literals`]) from the start, others from their first
+    /// attachment on [design].
+    wanted_models: HashSet<String>,
 }
 
 /// A runtime node in one drawn model ([`SceneMirror::inserted`]).
@@ -199,6 +230,22 @@ enum RuntimeNodeState {
 }
 
 impl SceneMirror {
+    pub(crate) fn track_code_mod_transitions(&mut self, track: bool) {
+        self.code_mod_transitions = track.then(Vec::new);
+    }
+
+    pub(crate) fn take_code_mod_transitions(&mut self) -> Vec<(FormId, bool)> {
+        self.code_mod_transitions.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    fn code_mod_transition(&mut self, r: FormId, loaded: bool) {
+        if let Some(queue) = &mut self.code_mod_transitions {
+            if queue.len() < crate::code_mod::MAX_EVENTS_PER_STAGE {
+                queue.push((r, loaded));
+            }
+        }
+    }
+
     /// Publish separate player models while keeping legacy `set_tree` hosts on their
     /// single reference tree.
     pub fn use_separate_player_models(&mut self) { self.player_view = ModelView::ThirdPerson; }
@@ -219,12 +266,27 @@ impl SceneMirror {
         std::mem::take(&mut self.attachment_changes)
     }
 
-    fn attachment_change(&mut self, r: FormId, view: ModelView, target: &str, model: &str, mode: u8) {
+    pub(crate) fn attachment_change(&mut self, r: FormId, view: ModelView, target: &str, model: &str, mode: u8) {
         let captured = self.target_for(view, &SceneEdit::Attach { r, target: target.into(), model: model.into() });
         self.attachment_changes.push(AttachmentChange {
             reference: r, view: self.resolve_view(r, view), target: target.into(), model: model.into(), mode, captured,
         });
-        self.watched.insert(r);
+        self.note_watched(r);
+    }
+
+    fn note_watched(&mut self, r: FormId) {
+        if self.watched.insert(r) {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            self.watched_stamp = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// A number that differs whenever the watched references differ: 0 with none, else
+    /// one no other mirror or earlier state of this one has had, so the engine can keep
+    /// what it worked out from them between frames (a load order's scripts may watch
+    /// thousands of references that are not drawn) [design].
+    pub fn watched_stamp(&self) -> u64 {
+        self.watched_stamp
     }
 
     /// The references whose trees the engine should tell.
@@ -237,16 +299,194 @@ impl SceneMirror {
         self.watched.contains(&r)
     }
 
+    /// A mirror for a load order whose scripts do (`true`) or do not call a NIF block
+    /// function ([`SceneMirror::tells_created_trees`]).
+    pub fn for_load_order(nif_scripts: bool) -> Self {
+        SceneMirror { nif_scripts, ..Default::default() }
+    }
+
+    /// A model file AttachModel will attach (under meshes; a `*suffix*` in front is
+    /// dropped): read by the engine ([`SceneMirror::wanted_models`]) unless known [design].
+    pub fn want_model(&mut self, model: &str) {
+        if let Some((_, path)) = attach_spec(model) {
+            if !self.model_nodes.contains_key(&path) {
+                self.wanted_models.insert(path);
+            }
+        }
+    }
+
+    /// The model files to read for AttachModel (lower case, under meshes, backslashes) [design].
+    pub fn wanted_models(&self) -> Vec<String> {
+        self.wanted_models.iter().cloned().collect()
+    }
+
+    /// The nodes the engine read from a model file ([`SceneMirror::wanted_models`]); an
+    /// empty list for a file it could not read [design].
+    pub fn set_model_nodes(&mut self, model: &str, nodes: Vec<SceneNode>) {
+        let key = model_key(model);
+        self.wanted_models.remove(&key);
+        self.model_nodes.insert(key, nodes);
+    }
+
+    /// AttachModel's model shown in `r`'s `view` tree at once under `target`: its nodes
+    /// named with the suffix as the engine names them (`name` + suffix), unless a node of
+    /// its root's name is there already. False when the model's nodes are not known yet
+    /// (asked for then) or the tree or the target is not [design].
+    pub(crate) fn attach_nodes_now(&mut self, r: FormId, view: ModelView, target: &str, what: &str) -> bool {
+        let Some((suffix, path)) = attach_spec(what) else { return false };
+        let Some(nodes) = self.model_nodes.get(&path).cloned() else {
+            self.wanted_models.insert(path);
+            return false;
+        };
+        let view = self.resolve_view(r, view);
+        let Some(t) = self.trees.get_mut(&(r, view)) else { return false };
+        let Some(at) = (if target.is_empty() {
+            t.iter().position(|n| n.parent.is_none())
+        } else {
+            find(t, target)
+        }) else {
+            return false;
+        };
+        let root = nodes.iter().find(|n| n.parent.is_none()).map(|n| format!("{}{suffix}", n.name));
+        if root.as_deref().is_none_or(|n| find(t, n).is_some()) {
+            return root.is_some();
+        }
+        let base = t.len();
+        for n in nodes {
+            t.push(SceneNode { name: format!("{}{suffix}", n.name), parent: Some(n.parent.map_or(at, |p| base + p)), ..n });
+        }
+        true
+    }
+
+    /// Remove an attached model's root subtree from `r`'s `view` mirror tree when detached
+    /// so subsequent re-attaches (e.g. swapping between two weapons that share an
+    /// `AttachModel` NIF) immediately expose fresh unmodified node names [design].
+    pub(crate) fn detach_nodes_now(&mut self, r: FormId, view: ModelView, what: &str) {
+        let Some((suffix, path)) = attach_spec(what) else { return };
+        let Some(root_name) = self
+            .model_nodes
+            .get(&path)
+            .and_then(|nodes| nodes.iter().find(|n| n.parent.is_none()))
+            .map(|n| format!("{}{suffix}", n.name))
+        else {
+            return;
+        };
+        let view = self.resolve_view(r, view);
+        let Some(t) = self.trees.get_mut(&(r, view)) else { return };
+        let Some(root_idx) = find(t, &root_name) else { return };
+        let mut drop_node = vec![false; t.len()];
+        drop_node[root_idx] = true;
+        loop {
+            let mut changed = false;
+            for (i, n) in t.iter().enumerate() {
+                if !drop_node[i] && n.parent.is_some_and(|p| p < drop_node.len() && drop_node[p]) {
+                    drop_node[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut remap = vec![None; t.len()];
+        let mut next = Vec::with_capacity(t.len());
+        for (i, n) in t.drain(..).enumerate() {
+            if !drop_node[i] {
+                remap[i] = Some(next.len());
+                next.push(n);
+            }
+        }
+        for n in &mut next {
+            n.parent = n.parent.and_then(|p| remap.get(p).copied().flatten());
+        }
+        *t = next;
+    }
+
+    /// Whether the engine should tell the player's tree and those of the references
+    /// scripts created (actors placed with PlaceAtMe, dropped items) every frame, watched
+    /// or not, so a script's first read finds them: decided from the load order when the
+    /// game is made, before any script runs, not by a script's first call (#2133, #5247;
+    /// docs/design/nif-blocks.md). False, the engine walks only the watched trees.
+    pub fn tells_created_trees(&self) -> bool {
+        self.nif_scripts
+    }
+
+    /// A unit compiled while the game runs calls a NIF block function (a Script Runner
+    /// file, CompileScript, the console): created trees are told from now on.
+    pub fn set_nif_scripts(&mut self) {
+        self.nif_scripts = true;
+    }
+
     /// Have the engine tell `r`'s trees from now on, before any script asks (the player:
     /// a new game's first script question would otherwise find no tree and read 0).
     pub fn watch(&mut self, r: FormId) {
-        self.watched.insert(r);
+        self.note_watched(r);
     }
 
     /// Whether the engine has told `r`'s tree for `view` (the player's first-person one
     /// with separate player models).
     pub fn has_tree(&self, r: FormId, view: ModelView) -> bool {
         self.trees.contains_key(&(r, self.resolve_view(r, view)))
+    }
+
+    /// The engine could not build `r`'s model for `view` (its files failed, or there is
+    /// none to build): it will tell no tree of it until it does build one, which
+    /// [`SceneMirror::set_tree_for`] then tells. What waits for the model stops waiting
+    /// ([`SceneMirror::model_state`], #7900).
+    pub fn set_model_missing(&mut self, r: FormId, view: ModelView) {
+        let view = self.resolve_view(r, view);
+        if !self.trees.contains_key(&(r, view)) {
+            self.missing.insert((r, view));
+        }
+    }
+
+    /// Where `r`'s model for `view` stands: its tree told, said missing, or neither yet
+    /// (still loading). A wait for a model ends on this, the asset's load state, so a slow
+    /// machine and a fast one see the same thing (#7900).
+    pub fn model_state(&self, r: FormId, view: ModelView) -> ModelState {
+        let key = (r, self.resolve_view(r, view));
+        if self.trees.contains_key(&key) {
+            ModelState::Told
+        } else if self.missing.contains(&key) {
+            ModelState::Missing
+        } else {
+            ModelState::Loading
+        }
+    }
+
+    /// The forms the mirror holds a tree of (any model), each once, into `out` (cleared
+    /// first): the drawn ones the runtime node lists are replayed into each frame
+    /// (`Game::insert_runtime_nodes`), a handful where the lists may hold thousands [design].
+    pub(crate) fn drawn_forms_into(&self, out: &mut Vec<FormId>) {
+        out.clear();
+        out.extend(self.trees.keys().map(|(r, _)| *r));
+        out.sort_unstable_by_key(|r| r.0);
+        out.dedup();
+    }
+
+    /// Whether [`SceneMirror::attach_nodes_now`] would change nothing for a model whose
+    /// [`attach_spec`] is `spec` (`None`: not a `.nif`, which it ignores): the model's
+    /// nodes are shown already, or it cannot show them yet and has asked for the file
+    /// already, or there is no tree or target to show them in. Reads only and allocates
+    /// nothing, so the equipped weapon's replay can skip a frame in which nothing changed
+    /// [design].
+    pub(crate) fn attach_settled(&self, r: FormId, view: ModelView, target: &str, spec: Option<&(String, String)>) -> bool {
+        let Some((suffix, path)) = spec else { return true };
+        let Some(nodes) = self.model_nodes.get(path) else { return self.wanted_models.contains(path) };
+        let view = self.resolve_view(r, view);
+        let Some(t) = self.trees.get(&(r, view)) else { return true };
+        let at = if target.is_empty() { t.iter().position(|n| n.parent.is_none()) } else { find(t, target) };
+        if at.is_none() {
+            return true;
+        }
+        let Some(root) = nodes.iter().find(|n| n.parent.is_none()) else { return true };
+        // `find(t, root + suffix).is_some()` without building the name: `find` matches
+        // exactly or else ignoring ASCII case, so a case-blind match is the same answer.
+        let (a, b) = (root.name.as_bytes(), suffix.as_bytes());
+        t.iter().any(|n| {
+            let n = n.name.as_bytes();
+            n.len() == a.len() + b.len() && n[..a.len()].eq_ignore_ascii_case(a) && n[a.len()..].eq_ignore_ascii_case(b)
+        })
     }
 
     /// The engine tells a watched reference's tree (parents before children).
@@ -257,6 +497,7 @@ impl SceneMirror {
     /// Publish one model without replacing the other player rig's tree.
     pub fn set_tree_for(&mut self, r: FormId, view: ModelView, mut nodes: Vec<SceneNode>) {
         let view = self.resolve_view(r, view);
+        self.missing.remove(&(r, view));
         // An explicit legacy publication deliberately opts this host back out.
         self.identified.remove(&(r, view));
         for ((ir, iv, name), (_, state)) in self.inserted.iter_mut() {
@@ -271,7 +512,9 @@ impl SceneMirror {
                 }
             }
         }
-        self.trees.insert((r, view), nodes);
+        if self.trees.insert((r, view), nodes).is_none() {
+            self.code_mod_transition(r, true);
+        }
     }
 
     /// An entity-backed host opts this model into concrete target capture. Even an
@@ -317,14 +560,26 @@ impl SceneMirror {
 
     /// The reference's 3D is gone.
     pub fn forget(&mut self, r: FormId) {
+        let before = self.trees.len();
         self.trees.retain(|(reference, _), _| *reference != r);
+        if self.trees.len() != before {
+            self.code_mod_transition(r, false);
+        }
         // What scripts took out was out of that 3D only (ext-jippp.md §1).
         self.inserted.retain(|(ir, _, _), (_, state)| *ir != r || *state != RuntimeNodeState::Taken);
     }
 
+    /// One model of the reference is gone. The engine calls it every frame for each watched
+    /// reference it does not draw, so without a tree it does no more than one lookup: a
+    /// `Taken` entry is made only in a tree the mirror holds ([`SceneMirror::taken_out`]
+    /// after `tree_for` found the node) and is dropped with that tree here or in
+    /// [`SceneMirror::forget`], so a model with no tree has none to drop [design].
     pub fn forget_model(&mut self, r: FormId, view: ModelView) {
         let view = self.resolve_view(r, view);
-        self.trees.remove(&(r, view));
+        if self.trees.remove(&(r, view)).is_none() {
+            return;
+        }
+        self.code_mod_transition(r, false);
         self.inserted.retain(|(ir, iv, _), (_, state)| *ir != r || *iv != view || *state != RuntimeNodeState::Taken);
     }
 
@@ -362,7 +617,7 @@ impl SceneMirror {
     }
 
     fn tree_for(&mut self, r: FormId, view: ModelView) -> Option<&mut Vec<SceneNode>> {
-        self.watched.insert(r);
+        self.note_watched(r);
         let view = self.resolve_view(r, view);
         self.trees.get_mut(&(r, view))
     }
@@ -409,18 +664,24 @@ impl SceneMirror {
     /// two models both: shown in the mirror at once and queued for the engine. A model is
     /// given the node once ([`SceneMirror::inserted`]). Whether any drawn model has
     /// `target`.
+    ///
+    /// The models are looked up by key (the three views, in their declared order), not
+    /// by a scan of every tree, and nothing is allocated for a model that already shows
+    /// the node: `Game::insert_runtime_nodes` calls this each frame
+    /// for every drawn form with runtime nodes [design].
     pub(crate) fn insert_node(&mut self, r: FormId, target: &str, name: &str, as_parent: bool) -> bool {
-        self.watched.insert(r);
-        let mut views: Vec<ModelView> = self.trees.keys().filter(|(t, _)| *t == r).map(|(_, v)| *v).collect();
-        views.sort_by_key(|v| *v as u8);
+        self.note_watched(r);
         let mut any = false;
-        for view in views {
-            let model = self.identified.get(&(r, view)).copied().flatten();
-            let key = (r, view, name.to_ascii_lowercase());
+        for view in [ModelView::Reference, ModelView::ThirdPerson, ModelView::FirstPerson] {
             let Some(t) = self.trees.get_mut(&(r, view)) else { continue };
             let Some(i) = find(t, target) else { continue };
             any = true;
-            if find(t, name).is_some() || self.inserted.get(&key).is_some_and(|&(m, state)| m == model && state != RuntimeNodeState::Shown) {
+            if find(t, name).is_some() {
+                continue;
+            }
+            let model = self.identified.get(&(r, view)).copied().flatten();
+            let key = (r, view, name.to_ascii_lowercase());
+            if self.inserted.get(&key).is_some_and(|&(m, state)| m == model && state != RuntimeNodeState::Shown) {
                 continue;
             }
             let node = SceneNode { name: name.to_string(), parent: if as_parent { t[i].parent } else { Some(i) }, translation: [0.0; 3], rotation: [0.0; 3], scale: 1.0, flags: 0, material: None, info: None };
@@ -639,6 +900,105 @@ fn lay_prop(n: &mut SceneNode, alpha: bool, item: usize, v: f32) -> bool {
     }
 }
 
+/// `model` lower case, with backslashes, under `meshes\`.
+fn model_key(model: &str) -> String {
+    let p = model.replace('/', "\\").to_ascii_lowercase();
+    p.strip_prefix("meshes\\").map(str::to_string).unwrap_or(p)
+}
+
+/// AttachModel's `[*suffix*]path`: the suffix and the [`model_key`] of a `.nif` path.
+pub(crate) fn attach_spec(what: &str) -> Option<(String, String)> {
+    let (suffix, path) = match what.strip_prefix('*') {
+        Some(rest) => rest.split_once('*')?,
+        None => ("", what),
+    };
+    let path = model_key(path);
+    path.ends_with(".nif").then(|| (suffix.to_string(), path))
+}
+
+/// The model files a program attaches by a literal argument (AttachModel's
+/// `"node|[*suffix*]model"` or bare `[*suffix*]model`), for the engine to read before
+/// the first call ([`SceneMirror::want_model`]) [design].
+pub fn attach_model_literals(table: &fnv_script::FunctionTable, p: &fnv_script::Program, out: &mut Vec<String>) {
+    use fnv_script::ir::{FuncId, XExpr};
+    fn x(table: &fnv_script::FunctionTable, e: &XExpr, out: &mut Vec<String>) {
+        match e {
+            XExpr::Call { call } => {
+                let is_attach = match &call.func {
+                    FuncId::Opcode(op) => table
+                        .get(*op)
+                        .is_some_and(|f| std::iter::once(&f.name).chain(&f.aliases).any(|a| a.eq_ignore_ascii_case("attachmodel"))),
+                    FuncId::Name(n) => {
+                        n.eq_ignore_ascii_case("attachmodel")
+                            || table.unnumbered.get(&n.to_ascii_lowercase()).is_some_and(|u| u.name.eq_ignore_ascii_case("attachmodel"))
+                    }
+                };
+                if is_attach {
+                    if let Some(XExpr::Str { s }) = call.args.get(2) {
+                        let model = s.split_once('|').map_or(s.as_str(), |(_, m)| m).trim();
+                        if !model.is_empty() {
+                            out.push(model.to_string());
+                        }
+                    }
+                }
+                if let Some(o) = call.on.as_deref() {
+                    x(table, o, out);
+                }
+                for a in &call.args {
+                    x(table, a, out);
+                }
+            }
+            XExpr::Unary { e, .. } | XExpr::Member { l: e, .. } => x(table, e, out),
+            XExpr::Binary { l, r, .. } => {
+                x(table, l, out);
+                x(table, r, out);
+            }
+            XExpr::Assign { target, value, .. } => {
+                x(table, target, out);
+                x(table, value, out);
+            }
+            XExpr::Lambda { body, value, .. } => {
+                stmts(table, body, out);
+                if let Some(v) = value.as_deref() {
+                    x(table, v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn stmts(table: &fnv_script::FunctionTable, body: &[fnv_script::Stmt], out: &mut Vec<String>) {
+        use fnv_script::Stmt;
+        for s in body {
+            match s {
+                Stmt::Let { expr } | Stmt::Eval { expr } => x(table, expr, out),
+                Stmt::While { cond, body } => {
+                    x(table, cond, out);
+                    stmts(table, body, out);
+                }
+                Stmt::ForEach { body, .. } => stmts(table, body, out),
+                Stmt::If { arms, otherwise } => {
+                    for a in arms {
+                        for t in &a.cond.0 {
+                            if let fnv_script::Token::X { e } = t {
+                                x(table, e, out);
+                            }
+                        }
+                        stmts(table, &a.body, out);
+                    }
+                    if let Some(o) = otherwise.as_deref() {
+                        stmts(table, o, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for b in &p.blocks {
+        stmts(table, &b.body, out);
+    }
+    stmts(table, &p.top, out);
+}
+
 /// The node of that name: exactly, else without regard to case [observed:
 /// "bip01 head|…" still inserted; ModelHasBlock is exact].
 fn find(t: &[SceneNode], name: &str) -> Option<usize> {
@@ -819,6 +1179,159 @@ pub fn model_of(g: &Game, f: FormId) -> Option<String> {
     }
 }
 
+/// The script functions that read or change a reference's tree in the mirror by node
+/// name, in lower case by their catalogue names (and SynchronizePosition's alias
+/// `syncpos`): this file's, and those of the extenders' other modules that ask the mirror
+/// (`crate::nvse_jip13`, `crate::nvse_jip14`, `crate::nvse_jippp`, `crate::nvse_sup7`,
+/// `crate::nvse_jg_nif`) [design: #5247]. A load order whose scripts call one has the
+/// engine tell the trees of created references from the game's first frame
+/// ([`SceneMirror::tells_created_trees`]). FireWeapon, which asks only about its own
+/// shooter and which shipped scripts call, is left out (docs/design/nif-blocks.md).
+pub const NIF_BLOCK_FUNCTIONS: &[&str] = &[
+    // JIP LN, this file.
+    "getchildblocks",
+    "getnifblockparentnodes",
+    "getnifblocktranslation",
+    "getnifblocktranslationalt",
+    "getnifblockrotation",
+    "getnifblockrotationalt",
+    "setnifblocktranslation",
+    "setnifblockrotation",
+    "getnifblockscale",
+    "setnifblockscale",
+    "getnifblockflag",
+    "setnifblockflag",
+    "renamenifblock",
+    "removenifblock",
+    "insertnode",
+    "attachmodel",
+    "attachlight",
+    "removelight",
+    "getmaterialpropertyvalue",
+    "setmaterialpropertyvalue",
+    "modelhasblock",
+    // JIP LN's references and physics (`crate::nvse_jip13`, `crate::nvse_jip14`).
+    "synchronizeposition",
+    "syncpos",
+    "movetonode",
+    "fireweaponex",
+    "playsound3dnode",
+    // JIP++'s runtime nodes (`crate::nvse_jippp`), added to trees each frame.
+    "attachformmodel",
+    "copyruntimenodes",
+    "clearruntimenodes",
+    // SUP (`crate::nvse_sup7`).
+    "nifblockinterpolatetranslation",
+    "nifblockinterpolaterotation",
+    "nifblockinterpolatescale",
+    "getnifblocknumverticles",
+    "nifblockgetverticles",
+    // JohnnyGuitar (`crate::nvse_jg_nif`).
+    "get3ddistancebetweenninodes",
+    "get3ddistancetoninode",
+    "get3ddistancefromhittoninode",
+    "getnibound",
+    "getnipsysmodifiervalue",
+    "setnipsysmodifiervalue",
+    "getparticleemitterspawnrate",
+    "setparticleemitterspawnrate",
+    "getalphapropertyvalue",
+    "setalphapropertyvalue",
+    "getstencilpropertyvalue",
+    "setstencilpropertyvalue",
+    "setswitchnodeindex",
+];
+
+/// Whether `name` (any case) is one of [`NIF_BLOCK_FUNCTIONS`].
+pub fn is_nif_block_function(name: &str) -> bool {
+    NIF_BLOCK_FUNCTIONS.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// Finds calls of [`NIF_BLOCK_FUNCTIONS`] in compiled programs: by opcode where the
+/// function table numbers the function, else by name, an alias read as the catalogue
+/// name it stands for (`FunctionTable::unnumbered`).
+pub struct NifCallFinder<'t> {
+    table: &'t fnv_script::FunctionTable,
+    opcodes: HashSet<u16>,
+}
+
+impl<'t> NifCallFinder<'t> {
+    pub fn new(table: &'t fnv_script::FunctionTable) -> Self {
+        let opcodes = table
+            .functions
+            .iter()
+            .filter(|(_, f)| std::iter::once(&f.name).chain(&f.aliases).any(|n| is_nif_block_function(n)))
+            .map(|(&op, _)| op)
+            .collect();
+        NifCallFinder { table, opcodes }
+    }
+
+    fn opcode(&self, op: u16) -> bool {
+        self.opcodes.contains(&op)
+    }
+
+    fn name(&self, name: &str) -> bool {
+        if is_nif_block_function(name) {
+            return true;
+        }
+        let low = name.to_ascii_lowercase();
+        self.table.unnumbered.get(&low).is_some_and(|u| is_nif_block_function(&u.name)) || self.table.by_name(&low).is_some_and(|op| self.opcode(op))
+    }
+
+    /// Whether the program calls one anywhere: in its blocks' statements (user-defined
+    /// functions' too) or its top statements (a result script), their conditions and
+    /// extended expressions, the bodies of loops and of lambdas.
+    pub fn program(&self, p: &fnv_script::Program) -> bool {
+        p.blocks.iter().any(|b| self.stmts(&b.body)) || self.stmts(&p.top)
+    }
+
+    fn stmts(&self, body: &[fnv_script::Stmt]) -> bool {
+        body.iter().any(|s| self.stmt(s))
+    }
+
+    fn stmt(&self, s: &fnv_script::Stmt) -> bool {
+        use fnv_script::Stmt;
+        match s {
+            Stmt::Set { expr, .. } => self.expr(expr),
+            Stmt::If { arms, otherwise } => arms.iter().any(|a| self.expr(&a.cond) || self.stmts(&a.body)) || otherwise.as_deref().is_some_and(|o| self.stmts(o)),
+            Stmt::Call { call } => self.opcode(call.opcode),
+            Stmt::Unmatched { cond, .. } => cond.as_ref().is_some_and(|c| self.expr(c)),
+            Stmt::Let { expr } | Stmt::Eval { expr } | Stmt::GoToExpr { expr } => self.x(expr),
+            Stmt::While { cond, body } => self.x(cond) || self.stmts(body),
+            Stmt::ForEach { head, body } => self.x(&head.var) || self.x(&head.source) || self.stmts(body),
+            Stmt::Return | Stmt::Label { .. } | Stmt::GoTo { .. } | Stmt::Break | Stmt::Continue | Stmt::Raw { .. } => false,
+        }
+    }
+
+    fn expr(&self, e: &fnv_script::Expr) -> bool {
+        use fnv_script::Token;
+        e.0.iter().any(|t| match t {
+            Token::Call { call } => self.opcode(call.opcode),
+            Token::X { e } => self.x(e),
+            Token::Num { .. } | Token::Var { .. } | Token::Ref { .. } | Token::Op { .. } | Token::Raw { .. } => false,
+        })
+    }
+
+    fn x(&self, e: &fnv_script::ir::XExpr) -> bool {
+        use fnv_script::ir::{FuncId, XExpr};
+        match e {
+            XExpr::Call { call } => {
+                let hit = match &call.func {
+                    FuncId::Opcode(op) => self.opcode(*op),
+                    FuncId::Name(n) => self.name(n),
+                };
+                hit || call.on.as_deref().is_some_and(|o| self.x(o)) || call.args.iter().any(|a| self.x(a))
+            }
+            XExpr::Unary { e, .. } => self.x(e),
+            XExpr::Binary { l, r, .. } => self.x(l) || self.x(r),
+            XExpr::Member { l, .. } => self.x(l),
+            XExpr::Assign { target, value, .. } => self.x(target) || self.x(value),
+            XExpr::Lambda { body, value, .. } => self.stmts(body) || value.as_deref().is_some_and(|v| self.x(v)),
+            XExpr::Num { .. } | XExpr::Str { .. } | XExpr::Var { .. } | XExpr::Ref { .. } | XExpr::Enum { .. } | XExpr::Axis { .. } => false,
+        }
+    }
+}
+
 /// The functions of this file; `None` for any other name.
 pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
     let zero = XVal::Num(0.0);
@@ -833,10 +1346,10 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         "getchildblocks" | "getnifblockparentnodes" | "getnifblockscale" | "removenifblock" => 1,
         "getnifblocktranslation" | "getnifblockrotation" => if axis(args.get(1)).is_some() { 3 } else { 2 },
         "getnifblocktranslationalt" | "getnifblockrotationalt" | "getnifblockflag"
-        | "setnifblockscale" | "renamenifblock" => 2,
+        | "setnifblockscale" | "renamenifblock" | "getmaterialpropertyvalue" => 2,
         "setnifblocktranslation" => 4,
         "setnifblockrotation" => 5,
-        "setnifblockflag" => 3,
+        "setnifblockflag" | "setmaterialpropertyvalue" => 3,
         _ => usize::MAX,
     };
     let view = match num(args, selector, 0.0) {
@@ -1008,11 +1521,27 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             let mode = num(args, 1, 1.0);
             let add = mode as i64 & 1 == 1;
             let spec = text(args, 2);
-            let Some((target, what)) = spec.split_once('|') else { return Some(Ok(zero)) };
+            // [hypothesis: bare model path without nodeName| used by base-WEAP attachments;
+            // GECK Wiki AttachModel documents only nodeName|path]. Restrict the bare-path
+            // arm to base WEAP forms so non-weapon references without `nodeName|` preserve
+            // the existing `0` no-op behavior [design].
+            let (target, what) = match spec.split_once('|') {
+                Some(pair) => pair,
+                None if name == "attachmodel"
+                    && !spec.trim().is_empty()
+                    && g.data.sig(target_ref).as_ref() == Some(b"WEAP") =>
+                {
+                    ("", spec.trim())
+                }
+                None => return Some(Ok(zero)),
+            };
             // JIPPPLN's runtime node lists (`crate::nvse_jippp`) keep every well-formed call.
             crate::nvse_jippp::record(g, target_ref, name == "attachmodel", &spec, mode);
             let player_both = target_ref == FormId::PLAYER_REF && g.scene.uses_separate_player_models();
             if name == "attachmodel" && mode.is_finite() && (0.0..=3.0).contains(&mode) && mode.fract() == 0.0 {
+                if add {
+                    g.scene.want_model(what);
+                }
                 // On the player with separate 1st/3rd-person models, AttachModel has no
                 // pcModel selector and applies to both models (matching InsertNode), so
                 // 1st-person mods (B42 Inject / Interact / Loot / Optics) attach and
@@ -1022,9 +1551,20 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
                 if player_both {
                     for player_view in [ModelView::ThirdPerson, ModelView::FirstPerson] {
                         g.scene.attachment_change(target_ref, player_view, target, what, mode as u8);
+                        if !add {
+                            g.scene.detach_nodes_now(target_ref, player_view, what);
+                        }
                     }
                 } else {
                     g.scene.attachment_change(target_ref, view, target, what, mode as u8);
+                    if !add {
+                        g.scene.detach_nodes_now(target_ref, view, what);
+                    }
+                    if target_ref != FormId::PLAYER_REF
+                        && crate::functions::items::equipped_weapon(g, FormId::PLAYER_REF) == Some(target_ref)
+                    {
+                        g.sync_equipped_weapon_attachments();
+                    }
                 }
             }
             if !add {
@@ -1035,29 +1575,43 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
                 // drawn later gets it from the runtime node list
                 // (`Game::insert_runtime_nodes`) [hypothesis: B42 True Leaning inserts
                 // under Camera1st, a node of the first-person skeleton only, with no model
-                // named; observed: mods_reference ln_B42Leaning.txt].
+                // named; observed: mods_reference ln_B42Leaning.txt]. When called on the
+                // base form of the player's currently equipped weapon, also apply at once
+                // to the player's drawn weapon hierarchy [design].
                 let (as_parent, nm) = match what.strip_prefix('^') {
                     Some(n) => (true, n),
                     None => (false, what),
                 };
                 g.scene.asked_again(target_ref, nm);
-                return Some(Ok(XVal::Num(f64::from(u8::from(g.scene.insert_node(target_ref, target, nm, as_parent))))));
+                let mut ok = g.scene.insert_node(target_ref, target, nm, as_parent);
+                if target_ref != FormId::PLAYER_REF && crate::functions::items::equipped_weapon(g, FormId::PLAYER_REF) == Some(target_ref) {
+                    g.scene.asked_again(FormId::PLAYER_REF, nm);
+                    ok |= g.scene.insert_node(FormId::PLAYER_REF, target, nm, as_parent);
+                }
+                return Some(Ok(XVal::Num(f64::from(u8::from(ok)))));
             }
             if player_both {
                 let mut any = false;
                 for player_view in [ModelView::ThirdPerson, ModelView::FirstPerson] {
-                    if g.scene.tree_for(target_ref, player_view).is_some_and(|t| find(t, target).is_some()) {
+                    if g.scene.tree_for(target_ref, player_view).is_some_and(|t| target.is_empty() || find(t, target).is_some()) {
                         g.scene.queue_for(player_view, SceneEdit::Attach { r: target_ref, target: target.to_string(), model: what.to_string() });
+                        g.scene.attach_nodes_now(target_ref, player_view, target, what);
                         any = true;
                     }
                 }
                 return Some(Ok(XVal::Num(f64::from(u8::from(any)))));
             }
+            if target_ref != FormId::PLAYER_REF
+                && crate::functions::items::equipped_weapon(g, FormId::PLAYER_REF) == Some(target_ref)
+            {
+                return Some(Ok(XVal::Num(1.0)));
+            }
             let Some(t) = g.scene.tree_for(target_ref, view) else { return Some(Ok(zero)) };
-            if find(t, target).is_none() {
+            if !target.is_empty() && find(t, target).is_none() {
                 return Some(Ok(zero));
             }
             g.scene.queue_for(view, SceneEdit::Attach { r: target_ref, target: target.to_string(), model: what.to_string() });
+            g.scene.attach_nodes_now(target_ref, view, target, what);
             XVal::Num(1.0)
         }
         // ---- JIP batch 9 (docs/spec-notes/jip-ui-9.md §3)
@@ -1114,23 +1668,83 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             let a = if which >= 2 { extrinsic_angles(&m) } else { extrinsic_angles(&transpose(&m)) };
             outputs(g, 1.0, &a.map(f64::from))
         }
-        // `form block`: the form's model has a node of that exact name [observed:
+        // `form block` (formatted by the VM): the form's model has a node of that exact name [observed:
         // "projectilenode" 0 where "ProjectileNode" is 1].
         "modelhasblock" => {
             let (Some(f), want) = (form(args, 0), text(args, 1)) else { return Some(Ok(zero)) };
             // A published reference tree includes instance-only nodes absent from
             // MODL. Its exact-name answer, even for an empty tree, is authoritative
-            // (nif-player-model-selection.md, ModelHasBlock). Keep file fallback for
-            // base forms and references awaiting their first publication.
+            // (nif-player-model-selection.md, ModelHasBlock). Keep file fallback (plus
+            // base-form InsertNode entries) for base forms and references awaiting their
+            // first publication.
             let reference = f == FormId::PLAYER_REF
                 || crate::nvse_jg_nif::is_camera_overlay_ref(f)
                 || g.world.placed.get(f).is_some()
                 || g.world.peek(f).is_some();
             let published = if reference { g.scene.tree(f).map(|nodes| !want.is_empty() && nodes.iter().any(|node| node.name == want)) } else { None };
-            let found = published.unwrap_or_else(|| model_of(g, f).and_then(|m| crate::mod_files::read_data(&format!("meshes\\{m}"))).is_some_and(|bytes| crate::mod_files::nif_has_name(&bytes, &want)));
+            let found = published.unwrap_or_else(|| {
+                (!want.is_empty() && g.jippp.has_inserted_node(f, &want))
+                    || model_of(g, f).is_some_and(|m| mesh_file_has_block(&format!("meshes\\{m}"), &want))
+            });
             XVal::Num(f64::from(u8::from(found)))
         }
         _ => return None,
     };
     Some(Ok(v))
 }
+
+/// The most mesh-file answers [`mesh_file_has_block`] keeps; past it the table starts
+/// again empty, so a session asking about every model never grows it unbounded [design].
+const MESH_BLOCK_CACHE_LIMIT: usize = 4096;
+
+/// [`mesh_file_has_block`]'s answers for non-empty names: the read roots' generation they
+/// were read under ([`crate::mod_files::roots_generation`]) and, by (Data path, name),
+/// whether the file names the block.
+type MeshBlockCache = Option<(u64, HashMap<(String, String), bool>)>;
+
+static MESH_BLOCK_CACHE: std::sync::Mutex<MeshBlockCache> = std::sync::Mutex::new(None);
+
+/// Whether the mesh file at the Data path `path` names a block exactly `want`
+/// ([`crate::mod_files::nif_has_name`] over the file the host reads). ModelHasBlock's
+/// file fallback asked the host for the whole file each call, an archive read and
+/// decompression [observed: 2026-12-12, the script profiler, 244-plugin load order:
+/// `ModelHasBlock` 120 µs a call, up to 1 ms, from the start's Script Runner files]; the
+/// answer for a non-empty name is kept until the read roots change, which is when the
+/// host's files can (`mod_files::set_roots` / `update_roots`); this session's own file
+/// writes never reach the host reader. An empty name is never named, and is still asked
+/// of the host each time as before.
+fn mesh_file_has_block(path: &str, want: &str) -> bool {
+    if want.is_empty() {
+        return crate::mod_files::read_data(path).is_some_and(|bytes| crate::mod_files::nif_has_name(&bytes, want));
+    }
+    let generation = crate::mod_files::roots_generation();
+    let key = (path.to_string(), want.to_string());
+    if let Ok(cache) = MESH_BLOCK_CACHE.lock() {
+        if let Some((cached, answers)) = cache.as_ref() {
+            if *cached == generation {
+                if let Some(&found) = answers.get(&key) {
+                    return found;
+                }
+            }
+        }
+    }
+    // Read with the lock released; kept under the generation taken before the read, so
+    // roots changed meanwhile make the next call read again.
+    let found = crate::mod_files::read_data(path).is_some_and(|bytes| crate::mod_files::nif_has_name(&bytes, want));
+    if let Ok(mut cache) = MESH_BLOCK_CACHE.lock() {
+        let (cached, answers) = cache.get_or_insert_with(|| (generation, HashMap::new()));
+        if *cached != generation {
+            *cached = generation;
+            answers.clear();
+        }
+        if answers.len() >= MESH_BLOCK_CACHE_LIMIT {
+            answers.clear();
+        }
+        answers.insert(key, found);
+    }
+    found
+}
+
+#[cfg(test)]
+#[path = "nif_blocks_gate_tests.rs"]
+mod gate_tests;

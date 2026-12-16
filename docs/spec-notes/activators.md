@@ -107,6 +107,12 @@ groups FalloutNV.esm's scripts play on which objects.
   there is no Idle) play it from load like transform idles (nif.md §6), whatever their
   record type: jukeboxes, `vmonitorbank.nif`, consoles, slot machines. A shape whose
   emissive is driven loads its glow map even when its stored colour is black.
+- **Glow mask at material preparation** [design]: also bind the authored glow map on a
+  shape with a material or shader property controller for SELF_ILLUM or emittance.
+  For an external actor clip, keep the authored path without fetching the texture
+  during shared material preparation. Acquire and bind the mask on the actor's own
+  material when a sampled emissive track names the shape. When that track stops
+  driving the shape, restore its stored emissive values and original glow binding.
 - **Shared materials** (issue #1080): a sequence's track on a `NiMaterialProperty` member
   (SELF_ILLUM, emittance multiplier, alpha) names one shape, but every shape of the file
   that lists the same property block is driven with it (`model::material_sharers`, log
@@ -230,6 +236,19 @@ script), and whether that base's model has a sequence named like the group.
 - `IsAnimPlaying [AnimGroup]` is 1 while the calling object plays an animation; with a
   group, only an animation of that group's "sequence type"; the page's example is an
   activator, `myActivator.isAnimPlaying forward` [documented: GECK wiki IsAnimPlaying].
+  On an actor, an idle (IDLE record) it plays counts as the SpecialIdle group: the idle
+  clips' sequences are named `SpecialIdle_…` [observed: `fnvtool nif anim` lists
+  `DLCAnchJumpDown.kf` in TTW's `Fallout - Meshes.bsa` with one sequence,
+  `SpecialIdle_DLCAnchJumpDown`; animation.md §1]. Operation Anchorage's Montgomery
+  script waits for `IsAnimPlaying SpecialIdle` to read 1 then 0 after his vent
+  `PlayIdle` (#7636). On Easy Pete in his rocking chair the original read 1 before any
+  `PlayIdle` and through a wave idle [observed: o43b, 2026-12-13]; the chair's sit loop
+  may count as SpecialIdle too [hypothesis]. `Disable` then `MoveTo player 200 0 0`
+  moved him (GetDistance 200) and left him disabled (GetDisabled 1 at once and after
+  1 s and 2 s, not drawn), and `PlayIdle` right after the MoveTo did not show him either
+  (IsAnimPlaying SpecialIdle 0 while disabled) [observed: o43b]. So MoveTo does not
+  enable an actor, as ours; what shows Montgomery in the vent is not known
+  [hypothesis].
 - `LoopGroup <group> [flags]` loops a group a number of times on an actor, with the same
   flags [documented: GECK wiki LoopGroup]; no opcode is known for it and no shipped
   script calls it [observed: script-functions-catalogue.md has no opcode for it].
@@ -539,7 +558,7 @@ controller type, with the models, bases and references whose sequences have one:
   cycle count went up past the end; the bear trap's sound played twice).
 - Seen in a run [observed in NVForever, 2026-10-11]: the player at (-68124, -17000) by the
   trap `0x00165495`, `trapbearskillreq01` set to 0 by the test aid, the trap activated
-  at 15 s and button 1 picked at 15.1 s: "You have disarmed the trap.", "playgroup:
+  at 15 s and button 1 picked at 15.1 s: the disarmed message, "playgroup:
   0x00165495 plays Forward (once, 0.10 s), flag 1", "passes the sound key TRPBearFire of
   Forward at 0.033 s", and the sound `sound\fx\trp\bear\fire\trp_bear_fire_01.wav` played
   at 217 units; "1 object group sounds" in the anim sounds summary.
@@ -565,6 +584,17 @@ controller type, with the models, bases and references whose sequences have one:
   `ActivateIdles` root, whose `ActWaterSource` branch (IsWaterObject) plays
   `1stPersonActWater` in first person and `3rdPersonActWater` in third, holding nothing;
   the effect still applies at the activation [design, #2349] (idles.md §16).
+- Owned water (#5911): a drink from a water activator whose own owner is someone other
+  than the player is a crime and its prompt is red; the player's own faction owning it
+  (the Kings' valve after paying Tapper) makes it free. Only a drink's prompt is red;
+  other owned activators are not marked. With the pace below, a hold of Activate counts
+  one crime, not one per sip [hypothesis]; a new press is a new hold. The rule, the
+  observations and what is hypothesis are in crime-karma.md §3.8; observer check
+  5911-owned-water-valve asks the original the open parts.
+- The pace (#5896): a press drinks once, and no sooner than 1 s after the last sip, so
+  tapping faster drinks no faster; Activate held on the same water source drinks again
+  every 1 s (`nvf_play::activate::SipPace`). A drink shows no "nothing happens" line
+  [hypothesis: the pace and the hold; observer check 5896-drinking-pace].
 - Not built: a drinking sound (no record names one), NPCs drinking.
 
 

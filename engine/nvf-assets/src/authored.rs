@@ -152,11 +152,19 @@ pub const PARALLAX_MASK_ENV: &str = "NVF_PBR_PARALLAX_MASK";
 /// it for a run.
 pub const GAME_PARALLAX_DEPTH: f32 = 0.015;
 
-/// The least view steepness (|Vt.z|, the cosine of the view's angle to the surface normal)
-/// the parallax march divides by: the vendored `parallax_mapping.wesl` "NVForever grazing
-/// clamp" (engine/vendor/README.md). A shallower view shifts no further than at about 81
-/// degrees, and a view along the surface stays finite [design, #2979].
-pub const PARALLAX_MIN_STEEPNESS: f32 = 0.15;
+/// Monotonic grazing offset-limiting factor and world-space depth cap of the vendored mesh
+/// parallax march (`parallax_mapping.wesl` `PARALLAX_GRAZING_K`, `PARALLAX_MAX_WORLD_DEPTH`,
+/// `parallax_grazing_denom`, `parallax_full_shift`; engine/vendor/README.md) [design, #2979,
+/// #6375, #8229].
+///
+/// The denominator `sqrt(c^2 + k * (1 - c^2)^2)` (with `c = |N·V|`) tracks exact `tan(theta)` at
+/// steep angles, stays strictly monotonic from 0 to 90 degrees (preventing the backward
+/// rubber-band snap across curved rock shoulders), and flattens smoothly (`df/dtheta -> 0`) to a
+/// plateau of `1 / sqrt(k) ≈ 1.58x` at silhouettes. `PARALLAX_MAX_WORLD_DEPTH` caps virtual
+/// relief at 8 game units (~11.4 cm) so coarsely UV-mapped rocks, vehicles, and scaled
+/// references cannot turn a UV-unit depth into 30–90 cm shifts.
+pub const PARALLAX_GRAZING_K: f32 = 0.40;
+pub const PARALLAX_MAX_WORLD_DEPTH: f32 = 8.0;
 
 /// The environment variable of the game depth switch ([`game_parallax_depth`]).
 pub const GAME_PARALLAX_DEPTH_ENV: &str = "NVF_GAME_PARALLAX_DEPTH";
@@ -368,12 +376,80 @@ impl Parallax {
         Parallax { depth_map: Some(image), depth_scale, method: parallax_method(), max_layers: parallax_layers() }
     }
 
+    /// Monotonic grazing denominator `sqrt(c^2 + PARALLAX_GRAZING_K * (1 - c^2)^2)` for view
+    /// steepness `c = |N·V|` (`parallax_mapping.wesl` `parallax_grazing_denom`, CPU mirror)
+    /// [design, #8229].
+    pub fn grazing_denom(view_steepness: f32) -> f32 {
+        let c = view_steepness.abs().clamp(0.0, 1.0);
+        let s2 = (1.0 - c * c).max(0.0);
+        (c * c + PARALLAX_GRAZING_K * s2 * s2).sqrt()
+    }
+
     /// The march's shift at full depth (layers x step) for a tangent-space view vector `vt`, as
-    /// the vendored `parallax_mapping.wesl` `parallaxed_uv` computes it with its "NVForever
-    /// grazing clamp": `depth_scale x vt.xy x (1, -1) / max(|vt.z|, PARALLAX_MIN_STEEPNESS)`.
-    /// A CPU mirror for tests; the GPU does not call it [design, #2979].
+    /// the vendored `parallax_mapping.wesl` `parallaxed_uv` computes it with its monotonic
+    /// offset-limiting denominator:
+    /// `depth_scale * vt.xy * (1, -1) / sqrt(c^2 + PARALLAX_GRAZING_K * (1 - c^2)^2)`.
+    /// A CPU mirror for tests; the GPU does not call it [design, #2979, #6375, #8229].
     pub fn full_depth_shift(depth_scale: f32, vt: Vec3) -> Vec2 {
-        depth_scale * vt.truncate() * Vec2::new(1.0, -1.0) / vt.z.abs().max(PARALLAX_MIN_STEEPNESS)
+        let denom = Self::grazing_denom(vt.z);
+        depth_scale * vt.truncate() * Vec2::new(1.0, -1.0) / denom
+    }
+
+    /// CPU mirror of `parallax_mapping.wesl` `parallax_full_shift`: computes `(full_shift,
+    /// view_steepness)` using the smooth-normal screen-space UV Jacobian (`grad_u`, `grad_v`)
+    /// with a world-space depth cap ([`PARALLAX_MAX_WORLD_DEPTH`]) and a Gram-Schmidt
+    /// orthonormalized vertex-TBN fallback on degenerate triangles [design, #8229].
+    #[allow(clippy::too_many_arguments)]
+    pub fn full_shift_jacobian(
+        depth_scale: f32,
+        view_dir: Vec3,
+        world_normal: Vec3,
+        world_tangent: Vec4,
+        dp_dx: Vec3,
+        dp_dy: Vec3,
+        duv_dx: Vec2,
+        duv_dy: Vec2,
+    ) -> (Vec2, f32) {
+        let n_len2 = world_normal.length_squared();
+        if !(depth_scale > 0.0 && depth_scale < 1e6 && n_len2 > 1e-12 && n_len2 < 1e30) {
+            return (Vec2::ZERO, 1.0);
+        }
+        let n = world_normal / n_len2.sqrt();
+        let v_along_n = view_dir.dot(n);
+        let view_steepness = v_along_n.abs().clamp(0.0, 1.0);
+        let denom = Self::grazing_denom(view_steepness);
+        let v_tang = -(view_dir - n * v_along_n);
+
+        let dp2perp = dp_dy.cross(n);
+        let dp1perp = n.cross(dp_dx);
+        let face_n = dp_dx.cross(dp_dy);
+        let face_len2 = face_n.length_squared();
+        let det = dp_dx.dot(dp2perp);
+        if face_len2 > 1e-24 && det * det > 0.01 * face_len2 {
+            let inv_det = 1.0 / det;
+            let grad_u = (dp2perp * duv_dx.x + dp1perp * duv_dy.x) * inv_det;
+            let grad_v = (dp2perp * duv_dx.y + dp1perp * duv_dy.y) * inv_det;
+            let gu2 = grad_u.length_squared();
+            let gv2 = grad_v.length_squared();
+            let max_g2 = gu2.max(gv2);
+            if gu2 > 1e-12 && gv2 > 1e-12 && max_g2 < 1e12 {
+                let uv_per_world = max_g2.sqrt();
+                let world_depth = (depth_scale / uv_per_world).min(PARALLAX_MAX_WORLD_DEPTH);
+                let world_shift = v_tang * (world_depth / denom);
+                return (Vec2::new(grad_u.dot(world_shift), grad_v.dot(world_shift)), view_steepness);
+            }
+        }
+
+        let t_proj = world_tangent.truncate() - n * world_tangent.truncate().dot(n);
+        let t_len2 = t_proj.length_squared();
+        if !(t_len2 > 1e-12 && t_len2 < 1e30) {
+            return (Vec2::ZERO, view_steepness);
+        }
+        let t = t_proj / t_len2.sqrt();
+        let handed = if world_tangent.w < 0.0 { -1.0 } else { 1.0 };
+        let b = handed * n.cross(t);
+        let vt_xy = Vec2::new(v_tang.dot(t), v_tang.dot(b));
+        (depth_scale * vt_xy * Vec2::new(1.0, -1.0) / denom, view_steepness)
     }
 
     /// A NIF's own height map (#2979): `image` (texture-set slot 3, linear) at the run's game
@@ -607,25 +683,13 @@ fn height_source_refusal(source: Source) -> Option<String> {
     height_size_refusal(source.width, source.height).map(|why| format!("{why}, so it is not drawn (`fnvtool pbr check` refuses it too)"))
 }
 
-/// Why an `_orm` is refused by its file's own format (`source`), or `None`. The engine
-/// refuses only a format whose channels it would misread, one without three colour
-/// channels: a one-channel BC4 file reads as roughness 0 (a mirror), BC5 has no metallic
-/// (and signed values when signed), L8 and A8L8 put one grey in every channel. Every format
-/// whose red, green and blue read right is taken: DXT1, DXT3, DXT5, BC7 and the uncompressed
-/// colour layouts ([`uncompressed_colour`]; the engine's own generated packs, pbr_field.rs
-/// and pbr_field/reflect.rs, write their ORMs so, for exact values). `fnvtool pbr check` is
-/// stricter (BC7, BC1 or BC3: [`fnv_pbr::allowed_formats`], the publishing rule) [design,
-/// #5132; docs/spec-notes/pbr-materials.md "Compression and sizes"].
+/// Why an `_orm` is refused by its file's own format (`source`), or `None`: the rule is
+/// [`fnv_pbr::orm_refusal`] (only a format whose channels would be misread is refused), shared
+/// with `fnvtool pbr survey` so both refuse the same files [design, #5132;
+/// docs/spec-notes/pbr-materials.md "Compression and sizes"]. `fnvtool pbr check` is stricter
+/// (BC7, BC1 or BC3: [`fnv_pbr::allowed_formats`], the publishing rule).
 pub(crate) fn orm_refusal(source: Source) -> Option<String> {
-    use fnv_dds::Format;
-    let taken = matches!(source.format, Format::Dxt1 | Format::Dxt3 | Format::Dxt5 | Format::Bc7) || uncompressed_colour(source.format);
-    (!taken).then(|| format!("is in {}, which has no red, green and blue of its own for an ORM map (use BC7, BC1 or BC3)", source.format.name()))
-}
-
-/// An uncompressed layout holding red, green and blue apart (not the grey `L8`, `A8L8`).
-fn uncompressed_colour(f: fnv_dds::Format) -> bool {
-    use fnv_dds::Format::*;
-    matches!(f, A8R8G8B8 | R8G8B8 | A4R4G4B4 | X8R8G8B8 | A8B8G8R8 | X8B8G8R8 | R5G6B5 | A1R5G5B5 | X1R5G5B5)
+    fnv_pbr::orm_refusal(source.format)
 }
 
 /// The own format and top-level size of the member at `path`: as noted by an earlier decode
@@ -1068,31 +1132,43 @@ pub fn restore(material: &mut crate::NifMaterial, legacy: &LegacyLook) {
     remove_height(material, legacy);
 }
 
-/// Why a set's height map is not drawn on a material ([`height_gate`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HeightSkip {
-    /// Alpha-tested (`AlphaMode::Mask`: cut-outs), without the alpha-tested switch
-    /// ([`parallax_mask`]).
-    AlphaTested,
-    /// Any other alpha mode but opaque (blends, fades, blended cut-outs, hair).
-    Blended,
-    DoubleSided,
-    Decal,
-    /// The drawn mesh has no tangents (a copy of a drawn mesh, a swap onto one).
-    NoTangents,
-    /// Unlit, refracting, or eaten by an effect shader's holes.
-    Other,
+/// Why a height map is not drawn on a material ([`height_gate`]): fnv-pbr's, shared with
+/// `fnvtool pbr survey`.
+pub use fnv_pbr::height::HeightSkip;
+
+/// The class of an alpha mode the height gate asks: `Opaque`; `Mask` (cut-outs) is tested;
+/// every other mode (blends, fades, premultiplied, coverage, additive, multiplied) blends.
+pub fn alpha_class(alpha_mode: AlphaMode) -> fnv_pbr::height::AlphaClass {
+    use fnv_pbr::height::AlphaClass;
+    match alpha_mode {
+        AlphaMode::Opaque => AlphaClass::Opaque,
+        AlphaMode::Mask(_) => AlphaClass::Tested,
+        _ => AlphaClass::Blended,
+    }
 }
 
 /// Whether a shape drawn with `alpha_mode` may take a height map, `mask` being the run's
 /// alpha-tested switch ([`parallax_mask`]): opaque always, alpha-tested (`Mask`) only with
-/// the switch, any other mode never ([`height_gate`]).
+/// the switch, any other mode never ([`fnv_pbr::height::height_alpha`], [`height_gate`]).
 pub fn height_alpha(alpha_mode: AlphaMode, mask: bool) -> Result<(), HeightSkip> {
-    match alpha_mode {
-        AlphaMode::Opaque => Ok(()),
-        AlphaMode::Mask(_) if mask => Ok(()),
-        AlphaMode::Mask(_) => Err(HeightSkip::AlphaTested),
-        _ => Err(HeightSkip::Blended),
+    fnv_pbr::height::height_alpha(alpha_class(alpha_mode), mask)
+}
+
+/// What [`height_gate`] reads of `material` (its drawn mesh having tangents: `tangents`), as
+/// the shared gate's inputs: unlit, refracting, any holes set-up (a holes value at or above 0,
+/// 255 included, or a holes texture), the alpha class, this run's alpha-tested switch,
+/// double-sided, decal.
+pub fn height_inputs(material: &crate::NifMaterial, tangents: bool) -> fnv_pbr::height::HeightInputs {
+    let (b, e) = (&material.base, &material.extension);
+    fnv_pbr::height::HeightInputs {
+        unlit: b.unlit,
+        refract: e.refract,
+        holes: e.holes.x >= 0.0 || e.holes_texture.is_some(),
+        alpha: alpha_class(b.alpha_mode),
+        mask_switch: parallax_mask(),
+        double_sided: b.double_sided,
+        decal: e.decal,
+        tangents,
     }
 }
 
@@ -1109,22 +1185,11 @@ pub fn height_alpha(alpha_mode: AlphaMode, mask: bool) -> Result<(), HeightSkip>
 /// nif_material.wesl `NVF_PBR_PARALLAX_MASK`; a blend has no such test to move); the march
 /// takes the incoming tangent frame without turning it for back faces; decals already lean
 /// on a depth bias. Asked when a material is built, when a swap puts a set on it
-/// ([`retexture`]) and when a copy changes how it draws ([`recheck_height`]).
+/// ([`retexture`]) and when a copy changes how it draws ([`recheck_height`]). The decision is
+/// [`fnv_pbr::height::height_gate`] over [`height_inputs`], the one `fnvtool pbr survey`
+/// reports.
 pub fn height_gate(material: &crate::NifMaterial, tangents: bool) -> Result<(), HeightSkip> {
-    let (b, e) = (&material.base, &material.extension);
-    if b.unlit || e.refract || e.holes.x >= 0.0 || e.holes_texture.is_some() {
-        Err(HeightSkip::Other)
-    } else if let Err(why) = height_alpha(b.alpha_mode, parallax_mask()) {
-        Err(why)
-    } else if b.double_sided {
-        Err(HeightSkip::DoubleSided)
-    } else if e.decal {
-        Err(HeightSkip::Decal)
-    } else if !tangents {
-        Err(HeightSkip::NoTangents)
-    } else {
-        Ok(())
-    }
+    fnv_pbr::height::height_gate(&height_inputs(material, tangents))
 }
 
 /// Put a set's height map on `material` (the depth map, its depth, method and layers) when

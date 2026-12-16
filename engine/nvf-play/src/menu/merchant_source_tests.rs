@@ -61,6 +61,43 @@ fn open_and_assert(app: &mut App, merchant: u32, stock: u32, item: u32) {
     assert_eq!(trade.withheld.iter().map(|(id, _)| id.0).collect::<Vec<_>>(), vec![item]);
 }
 
+/// #7737: a terminal item's result script calls ShowBarterMenu (the Lucky 38 suite's
+/// "Upgrade Suite?"). The request waits while the terminal is up, the terminal closes for
+/// it, and the barter menu opens over the world instead of being dropped as "a menu is
+/// already open".
+#[test]
+fn show_barter_menu_from_a_terminal_closes_it_and_opens_barter() {
+    use crate::terminal::{Page, Session, TerminalScreen};
+    let bytes = fixture();
+    let plugins = [Plugin::parse(&bytes, "MerchantSource.esm".into()).unwrap()];
+    let mut script = crate::script::ScriptState::over_plugins(&plugins);
+    let rt = script.rt.as_mut().unwrap();
+    let (forms, refs) = (rt.game.world.forms, rt.game.world.placed);
+    let sim = SimState { forms, refs, world: std::mem::replace(&mut rt.game.world, fnv_sim::World::new(forms, refs, Default::default())) };
+    let mut app = App::new();
+    app.add_plugins(bevy::state::app::StatesPlugin)
+        .insert_state(PlayState::Menu)
+        .insert_resource(script).insert_resource(sim)
+        .insert_resource(TerminalScreen(Some(Session { reference: FormId(0x311), base: FormId(0x821), page: Page::LockedOut([String::new(), String::new()]) })))
+        .init_resource::<ActiveMenu>().init_resource::<FreshMenu>()
+        .add_message::<OpenContainer>().add_message::<crate::pickpocket::OpenPickpocket>()
+        .add_message::<OpenInventory>().add_message::<OpenBarter>()
+        .add_systems(Update, (scripts_open_barter, open_menus, crate::terminal::leave_for_barter.run_if(in_state(PlayState::Menu))).chain())
+        .add_systems(OnExit(PlayState::Menu), crate::terminal::close);
+    app.update();
+    assert!(app.world().resource::<TerminalScreen>().0.is_some(), "nothing asked: the terminal stays");
+
+    // The item's result script.
+    source(&mut app, "Ref301.ShowBarterMenu 0\n");
+    app.update();
+    assert!(app.world().resource::<ActiveMenu>().0.is_none(), "not over the terminal");
+    assert_eq!(app.world().resource::<crate::script::ScriptState>().rt.as_ref().unwrap().game.barter_requests.len(), 1, "the request waits, not dropped");
+    app.update();
+    assert!(app.world().resource::<TerminalScreen>().0.is_none(), "the terminal closed");
+    let menu = app.world().resource::<ActiveMenu>().0.as_ref().expect("the barter menu opened");
+    assert_eq!(menu.mode, Mode::Barter(FormId(0x301)));
+}
+
 #[test]
 fn source_merchant_clear_and_setter_reach_actual_barter_stock_before_and_after_restore() {
     let bytes = fixture();
@@ -199,4 +236,47 @@ fn show_barter_menu_hides_keys_for_misc_vendor_and_jip_item_list() {
     let view = app.world().resource::<crate::script::ScriptState>().rt.as_ref().unwrap().game.other.jip12.item_menus.get(&crate::script::MENU_BARTER).expect("barter item menu view published");
     assert_eq!(view.lists[0].rows.iter().map(|(_, id, _)| id.0).collect::<Vec<_>>(), vec![PLAYER_MISC]);
     assert_eq!(view.lists[1].rows.iter().map(|(_, id, _)| id.0).collect::<Vec<_>>(), vec![VENDOR_MISC]);
+}
+
+/// The live Pip-Boy (the glance) is up: a container or a barter request puts it down and opens
+/// instead of being ignored as "a menu is already open" (#5198).
+#[test]
+fn a_container_or_barter_request_puts_the_live_pipboy_down_and_opens() {
+    let bytes = fixture();
+    let plugins = [Plugin::parse(&bytes, "MerchantSource.esm".into()).unwrap()];
+    let mut script = crate::script::ScriptState::over_plugins(&plugins);
+    let rt = script.rt.as_mut().unwrap();
+    let forms = rt.game.world.forms;
+    let refs = rt.game.world.placed;
+    let sim = SimState { forms, refs, world: std::mem::replace(&mut rt.game.world, fnv_sim::World::new(forms, refs, Default::default())) };
+    let mut app = App::new();
+    app.insert_resource(script).insert_resource(sim)
+        .insert_resource(State::new(PlayState::Playing)).init_resource::<NextState<PlayState>>()
+        .init_resource::<ActiveMenu>().init_resource::<FreshMenu>().init_resource::<LiveMenu>()
+        .add_message::<OpenContainer>().add_message::<crate::pickpocket::OpenPickpocket>()
+        .add_message::<OpenInventory>().add_message::<OpenBarter>()
+        .add_systems(Update, (scripts_open_barter, open_menus).chain());
+    let raise_glance = |app: &mut App| {
+        let model = app.world_mut().resource_scope(|world, mut sim: Mut<SimState>| {
+            let _ = world;
+            MenuModel::open_inventory(&mut sim.world).unwrap()
+        });
+        app.world_mut().resource_mut::<ActiveMenu>().0 = Some(model);
+        app.world_mut().resource_mut::<LiveMenu>().0 = true;
+    };
+
+    raise_glance(&mut app);
+    app.world_mut().write_message(OpenContainer { container: 0x310 });
+    app.update();
+    let menu = app.world().resource::<ActiveMenu>().0.as_ref().expect("the container opens over the glance");
+    assert_eq!(menu.mode, Mode::Container(FormId(0x310)));
+    assert!(!app.world().resource::<LiveMenu>().0, "the container is not the live menu");
+
+    app.world_mut().resource_mut::<ActiveMenu>().0 = None;
+    raise_glance(&mut app);
+    source(&mut app, "Ref301.ShowBarterMenu 0\n");
+    app.update();
+    let menu = app.world().resource::<ActiveMenu>().0.as_ref().expect("the barter opens over the glance");
+    assert_eq!(menu.mode, Mode::Barter(FormId(0x301)));
+    assert!(!app.world().resource::<LiveMenu>().0, "the barter is not the live menu");
 }

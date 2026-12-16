@@ -105,9 +105,26 @@ pub struct Seen {
     /// How many lines were begun in all: a caller keeps the count to know which of
     /// [`Seen::lines`] are new to it ([`Seen::lines_since`]).
     pub lines_begun: u64,
+    /// Completed INFOs, kept in completion order after their end result scripts.
+    completed_lines: std::collections::VecDeque<FormId>,
+    /// The count used to mark completed lines at the start of a pilot campaign.
+    pub lines_completed: u64,
 }
 
 impl Seen {
+    pub(crate) fn complete_line(&mut self, info: FormId) {
+        if self.completed_lines.len() == LINES_KEPT {
+            self.completed_lines.pop_front();
+        }
+        self.completed_lines.push_back(info);
+        self.lines_completed += 1;
+    }
+
+    pub fn completed_lines_since(&self, mark: u64) -> impl Iterator<Item = FormId> + '_ {
+        let new = self.lines_completed.saturating_sub(mark).min(self.completed_lines.len() as u64) as usize;
+        self.completed_lines.iter().skip(self.completed_lines.len() - new).copied()
+    }
+
     /// The lines begun since the count was `mark` (the kept ones of them).
     pub fn lines_since(&self, mark: u64) -> impl Iterator<Item = FormId> + '_ {
         let new = self.lines_begun.saturating_sub(mark).min(self.lines.len() as u64) as usize;
@@ -304,6 +321,14 @@ fn describe(g: &Game, kind: Kind) -> String {
         out += &format!("; last stage set: {} {stage}", g.data.name(quest));
     }
     if kind == Kind::ControlsHeld {
+        // Who turned them off, as `controls_locked` reports it (#6807: a hold in Camp
+        // McCarran named no source).
+        if let Some(c) = g.player.controls_disabled_by.as_ref().filter(|_| g.player.controls_disabled[0]) {
+            out += &format!("; held by {}", c.unit);
+            if let Some(r) = c.reference {
+                out += &format!(" on {}", g.data.name(r));
+            }
+        }
         let waiting = waiting_actors(g);
         if !waiting.is_empty() {
             out += &format!("; script packages: {}", waiting.join(", "));

@@ -431,6 +431,11 @@ pub type HeldShot = (Arc<BoundClip>, Option<Arc<BoundClip>>, Option<Arc<BoundCli
 /// the attack playing (read by `locomotion::drive`).
 #[derive(Component, Debug, Clone, Default)]
 pub struct CombatPose {
+    /// The stance (`2hh`, `1hm` …) whose clips the aim's forms, the crouched aim and the
+    /// block idle below were loaded for: a change of weapon to another stance loads them
+    /// again (#5856: a trooper that drew a knife first held its minigun with the knife's
+    /// `1hmaimup.kf` and `1hmaimdown.kf` over the `2hh` clips).
+    pub aim_of: Option<&'static str>,
     pub aim_up: Option<Arc<BoundClip>>,
     pub aim_down: Option<Arc<BoundClip>>,
     /// The iron-sights aim (`2hraimis.kf`) and its up and down forms, for a weapon that
@@ -750,6 +755,19 @@ impl AttackTimes {
         let timed = fnv_combat::attack::npc_clip_timing(clips, ws.automatic);
         Some((timed, fnv_combat::attack::Timing::of(ws, &timed, tuning).with_attack_rate(rate())))
     }
+
+    /// Seconds into actor `id`'s attack clip with `weapon` that a thrown weapon leaves the
+    /// hand: its `Release` key, else its `Hit` key. `None` until its clips are looked up, or without the key.
+    pub fn release(&self, id: u32, weapon: FormId) -> Option<f32> {
+        self.reloads.get(&id).filter(|r| r.0 == weapon)?.1.hit_time.filter(|t| *t > 0.0)
+    }
+}
+
+/// The `Release` text key's time into a clip that starts at `start`: when a thrown weapon
+/// leaves the hand. The throw clips have it and no `Hit` key [observed:
+/// `fnv_actor::player_clips`, `1gtattackthrow*.kf`].
+fn release_time(keys: &[(f32, String)], start: f32) -> Option<f32> {
+    keys.iter().find(|(_, k)| k.trim().eq_ignore_ascii_case("release")).map(|(t, _)| (t - start).max(0.0))
 }
 
 /// The `Hit` text key's time into a clip, if it has one.
@@ -817,9 +835,15 @@ fn start(
         // crouched either way, so the aim and attacks are the crouched ones.
         new_pose.crouched = fighters.crouched(id) || lo.is_some_and(|l| l.sneaking && !l.swimming);
         new_pose.blocking = fighters.blocking(id);
-        // The aim's up and down forms, once, for an actor with a weapon drawn on it.
-        if hold.is_some() && new_pose.aim_up.is_none() && new_pose.aim_down.is_none() {
-            let w = fighters.weapon(id);
+        // The aim's up and down forms, for an actor with a weapon drawn on it: once for
+        // each stance it draws a weapon of.
+        let w = fighters.weapon(id);
+        if hold.is_some() && new_pose.fighting && new_pose.aim_of != Some(weapon_prefix(w)) {
+            if let Some(was) = new_pose.aim_of.replace(weapon_prefix(w)) {
+                info!("attack anims: {id:08X} aims as its {} weapon now, not its {was} one", weapon_prefix(w));
+            }
+            // The sights' forms are loaded only where the stance has sights.
+            (new_pose.aim_is_up, new_pose.aim_is_down, new_pose.sneak_aim_is_up, new_pose.sneak_aim_is_down) = (None, None, None, None);
             let level = format!("{folder}\\{}aim.kf", weapon_prefix(w));
             new_pose.aim_up = clips.bind(&mut ctx, id, &rig.skeleton, &skel, &aim_variant(&level, Aim::Up));
             new_pose.aim_down = clips.bind(&mut ctx, id, &rig.skeleton, &skel, &aim_variant(&level, Aim::Down));
@@ -842,6 +866,7 @@ fn start(
                 new_pose.sneak_aim_is_up = clips.bind(&mut ctx, id, &rig.skeleton, &skel, &aim_variant(&sneak_is, Aim::Up));
                 new_pose.sneak_aim_is_down = clips.bind(&mut ctx, id, &rig.skeleton, &skel, &aim_variant(&sneak_is, Aim::Down));
             }
+            new_pose.block_idle = None;
             if fnv_actor::player_clips::blocks(prefix) {
                 new_pose.block_idle = clips.first(&mut ctx, id, &rig.skeleton, &skel, &folder, &block_clips(Stance::Stand, prefix)).map(|(_, c)| c);
             }
@@ -866,6 +891,8 @@ fn start(
                 let stem = attack_stem(ws.attack_anim.as_deref());
                 if let Some((_, c)) = clips.first(&mut ctx, id, &rig.skeleton, &skel, &folder, &attack_clips(Stance::Stand, prefix, &stem, false)) {
                     (timing.attack_len, timing.next_attack) = attack_keys(c.clip.length(), c.clip.start, &c.clip.text_keys);
+                    // When a thrown weapon leaves the hand (`AttackTimes::release`).
+                    timing.hit_time = release_time(&c.clip.text_keys, c.clip.start).or_else(|| hit_time(&c));
                 }
             }
             times.reloads.insert(id, (w, timing));
@@ -1005,7 +1032,11 @@ fn start(
             let up = if reloads { None } else { form(Aim::Up) };
             let down = if reloads { None } else { form(Aim::Down) };
             let len = clip.clip.length().max(0.05);
-            if a.melee {
+            // An ordinary blow's: a power attack's own `Hit` key goes with its power
+            // (`AttackClips` powers), and the fight's on-the-run band and next blow use
+            // this one [design, #6101: after a ghoul's lunge (hit at 0.67 s) its blow on
+            // the run was begun 232 units out, by the lunge's hit time, and missed].
+            if a.melee && a.power.is_none() {
                 times.hit.insert(id, hit_time(&clip).unwrap_or(DEFAULT_HIT).min(len));
             }
             // A creature's powers need the selected clip's timing too [design, #2535]:
@@ -1256,6 +1287,14 @@ fn report(mut exit: MessageReader<AppExit>, clips: Res<AttackClips>, travel: Res
 
 #[cfg(test)]
 mod tests {
+    /// #8274: a throw clip's `Release` key, counted from the clip's start, with no `Hit`.
+    #[test]
+    fn a_throw_clips_release_key_is_found() {
+        let keys = [(0.5, "start".to_string()), (0.9, "Hold".to_string()), (1.1, " release ".to_string()), (2.0, "end".to_string())];
+        assert!((super::release_time(&keys, 0.5).unwrap() - 0.6).abs() < 1e-6);
+        assert_eq!(super::release_time(&keys[..2], 0.5), None);
+    }
+
     /// #2739: the production handoff from an attack clip's keys, as the lookup stores them
     /// in `AttackTimes::reloads`, to the timing an NPC's (or a Use Weapon shooter's) gun
     /// cycle runs on (`AttackTimes::gun_timing`). The keys are the test's own, laid out as

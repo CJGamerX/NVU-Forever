@@ -37,8 +37,9 @@ gating detail beyond what those INI files say is explicitly marked `[design]`
   endings, `;`/`#` comments, ASCII case-insensitive section/key matching, and finite
   numeric or `true`/`false`/`yes`/`no`/`on`/`off` boolean parsing) [design: NVForever's
   own parser].
-- This slice does **not** raise `GetPluginVersion "yUI"` (`docs/spec-notes/ext-version.md`
-  remains truthful).
+- When `NVSE\Plugins\yUI.ini`, `menus\ySI\ySI.ini`, or `menus\ySI\ySI.xml` is installed,
+  `Game::yui_installed()` reports `"yUI"` at `140.0` (`docs/spec-notes/ext-version.md`
+  §5), while unmodded vanilla sessions without yUI/ySI files remain at `0` / `-1.0`.
 
 ## Wired sections and keys
 
@@ -113,6 +114,9 @@ Every stored field in `YuiConfig` has a live engine consumer:
     distinct matching item rows grouped inside it; exact tie-breaking when two JSON files
     define conflicting category metadata at equal priority and exact behavior when search
     is active while categories are enabled are unverified in the original engine.
+  - [design] An openable ySI folder shows its member-row count in parentheses even
+    when it contains a single row. Ordinary item labels show a stack count only
+    when it exceeds one.
   - `[design]` NVForever's own behavior beyond the INI/JSON files: when `yUI.ini`/`ySI.ini`
     are absent or `bSortingIcons = 0` or `bEnableCategories = 0`, Pip-Boy inventory keeps
     the vanilla flat tabs and native Misc `Keyring` / `Caravan Cards` folders untouched.

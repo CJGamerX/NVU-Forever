@@ -411,10 +411,15 @@ Rules (`crates/fnv-game/src/perks.rs`) [hypothesis unless said]:
 - The owner tab's conditions are evaluated with the owner as subject; an entry with
   conditions on another tab is not applied (no aid entry point of the masters has any).
 - Modify Positive Chem Duration lengthens the beneficial effects (neither Hostile nor
-  Detrimental) with a duration of an item whose equip type is Chems, not the usage
-  monitor [hypothesis: Chemist's "any chems you take last twice as long"; the wiki says
-  "any ingestible"]. The Stealth Boy's equip type is Chems [observed], so Chemist doubles
-  it here.
+  Detrimental) with a duration (`> 0`) of an item whose equip type is Chems (`ETYP 10`) or
+  Stimpak (`ETYP 11`, Hardcore Stimpak heal-over-time), not Food/Alcohol or the usage
+  monitor [documented: GECK wiki Entry Point, "Modify Positive Chem Duration"; observed
+  2026-11-25, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30
+  (5730), 10 official base masters, GSDocMitchellHouse (0x00103DF9), isolated staging,
+  committed probe `w6d7p2_14_chemist_durations_fixed` in
+  `tools/capture/nvse/catalogs/wave6d7_chemist_stimpak.json`:
+  `PROBE|w6d7p2_14_chemist_durations_fixed|buf(240.0->480.0)|beer(240.0->240.0)|steak(15.0->15.0)|sb(120.0->240.0)|hcStim(6.0->12.0)`].
+  The Stealth Boy's equip type is Chems [observed], so Chemist doubles it here.
 - Modify Radiation Consumed multiplies the rads an ingestible's effects give, any
   ingestible [documented: "Modifies the radiation from ingestibles"].
 - The other entry points are read where their systems are (combat, VATS, locks, weight,
@@ -473,6 +478,39 @@ Rules (`crates/fnv-game/src/needs.rs`):
   reached, added as AddSpell adds it; when the value falls below, it goes (RemoveSpell)
   and the lower stage's comes [hypothesis]. Rads' stages hold in every mode; the needs'
   only in Hardcore, and go when Hardcore is turned off [hypothesis].
+- [design: #5305] An instant drink that restores dehydration during MenuMode also
+  updates the player's dehydration stage. When enabled, the existing dehydration
+  corner notification is queued with that change while the menu or dialogue holds
+  play. This can change when it appears and its order among notifications after play
+  resumes. The regular game-mode needs tick and timed aid effects still wait for play
+  to resume.
+
+  The December 1, 2026 NVForever pilot (`boulder-city-hardcore`, main `6d4b01df2`,
+  normal speed) recorded dehydration at 139.65 after two drinks in the live run.
+  Step 47's `player.IsSpellTarget 0015FA1C` still returned 1, compared with 0 in
+  the headless run. [#5305 pilot report](https://github.com/LootJunkieAzza/NVForever/issues/5305)
+
+  The needs tick is gated on GameMode, so the old build would reconcile the stage on
+  the first eligible needs tick after Goodbye when play resumed. That timing is
+  inferred from the gate.
+
+  The original takes the stage's effect away at once, in play and in a menu alike
+  [observed: batch o43, 2026-12-13, nvf_capture console reads, nvfHardcore save, #7739]:
+  in play, the console read straight after `player.EquipItem WaterPurified` already has
+  the lower dehydration and `IsSpellTarget 0015FA1C` 0, and they stay so; with the
+  Pip-Boy open (menu 1003), the read after the drink, still in the menu, has the effect
+  gone; and the drink's own script call already reads it gone. Ours removes it on the
+  next game-mode frame in play, one frame after the original, and keeps that [design:
+  one frame cannot be seen; engine test
+  `dehydration_stage_clears_on_the_next_game_mode_frame`]; in a menu ours sets the stage
+  at once, as the original does. A drink during a conversation was not tried
+  [hypothesis: at once, as in a menu]; it is observer check
+  5305-dehydration-stage-removal-timing.
+
+  The same batch saw that after `SetAV Dehydration 230` (which puts on the first stage,
+  Minor Dehydration `0015FA1C`) a Purified Water lowers nothing, since the drink restores
+  toward the base value SetAV moved; `ModAV`, `DamageAV` and `ForceAV` by 230 each give
+  230 and the stage, and a drink then takes 80 off (230 to 150) [observed: batch o43].
 - Turning Hardcore off (SetHardcore 0, or the settings page's Gameplay switch "Hardcore
   mode", `hardcore` in `NVForever.ini`) also sets the three needs back to 0 at once, so
   their stages' effects go with them and the needs start from nothing if it is turned
@@ -588,6 +626,19 @@ true, an empty ability, invalid magic-item refusal and later synchronization of 
 different actor. These are NVForever implementation regressions, not native timing
 or original-mod acceptance claims.
 
+8a. **AddSpell, AddSpellNS and RemoveSpell return values**: AddSpell and AddSpellNS
+   return 1 when they give the actor a SPEL it lacked and 0 when it already has it or
+   the form is an enchantment or ingestible; RemoveSpell returns 1 for a SPEL, a second
+   call too [observed: Fallout: New Vegas `1.4.0.525` (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy, read-only `PrintToConsole` probe `w6d12_01_addspell_addspellns_removespell_returns_and_pools` (`tools/capture/nvse/catalogs/wave6d12_magic_effects_explosions_proj.json`); zero DLL, PDB, or third-party source consulted; reported in #4615]:
+
+   ```text
+   PROBE|w6d12_01_addspell_addspellns_removespell_returns_and_pools|add(1,0,is=1)|rem(1,1,is=1)|ns(1,0,is=1,r=1)|hp0(200,200,200)|hp1(200,200,200)|hp2(200,200,200)|bad(m=10,e=10,a=10)
+   ```
+
+   The catalogue lists all three as void; the values are returned anyway, so
+   `set x to AddSpell …` reads them. RemoveSpell of a form that is no SPEL returns 0,
+   and AddSpell called on a base form 0 [hypothesis: not measured].
+
 9. **Live `SetObjectEffect` (`EITM`) overrides**: `SetObjectEffect form [effect]` sets or
    clears (when `effect` is omitted or null `0`) the object effect (`EITM`) of an `ARMO`,
    `WEAP`, or `EXPL` base form [documented: GECK wiki SetObjectEffect], rejecting
@@ -634,7 +685,14 @@ An aid item's EFFECTS card (pipboy.md §5) is what using it would do to the play
 - With the item's potency (§4) [hypothesis: the original's Stimpak shows "HP +40" on the
   owner's screenshot, its record's instant effect 30, which fits a Medicine potency near
   1.33].
-- Without the scripts' game the record's effects are listed as before (no conditions).
+- A value that grows (rads, Hardcore's dehydration, hunger and sleep deprivation, §3) is
+  written the way it moves: a "Damage Rads" item reads `+`, a "Restore Rads" item `-`
+  (`fnv_game::aid::written_minus`), and the rads figure carries the perks' Modify
+  Radiation Consumed as the use does (§10) [design: the card says what the value will
+  do; a player read the earlier "Rads -10" on a Nuka-Cola as rads taken away, report
+  R-8E5EREHW, #6599; hypothesis: the original's card is not captured for these].
+- Without the scripts' game the record's effects are listed as before (no conditions),
+  with the same signs.
 
 ### Wave 6D-7 Confirmed Aid & Hardcore Observations (2026-11-25)
 - **Potency rounding and detrimental effect exclusion** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_13_aid_potency_rounding_detrimental_and_dual_flag`]: Stimpak Medicine scaling floors each effect (`stim(m33=58.00,m100=90.00,bh=95.00)`); `Beer` at Survival `100` scales beneficial STR/CHA to `+3` while leaving detrimental INT at `-1.00` (`beerSrv100(dS=3.00,dC=3.00,dI=-1.00)`).
@@ -644,3 +702,11 @@ An aid item's EFFECTS card (pipboy.md §5) is what using it would do to the play
 - **`SetHardcore 0` stage spell clearing & `IsAlwaysHardcore`** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_23_hardcore_toggle_need_reset_and_always_hardcore`]: `SetHardcore 0` clears active need stage spells (`hcOff(d=0.0,h=0.0,s=0.0,sp=1->0)`) and flips `IsAlwaysHardcore` (`always(1->0)`). Note: original FNV hid needs at `0.0` while preserving underlying values on `SetHardcore 1` (`hcBack(d=250.0,h=250.0,s=250.0,sp=0)`); NVForever retains the 2026-10-25 owner policy clearing needs on `SetHardcore 0`.
 - **Radiation and Dehydration stage boundaries** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7_24_rads_and_needs_stage_thresholds_and_replacement`]: stage 1 is absent at `199` and active at `200`, stage 4 (`800`) replaces stage 1, clearing to `0` removes stages, and Deadly Dehydration applies its stat penalties (`rad(199=0,200=1,800=0/1,clr=0)|deh(199=0,200=1,800=0/1,clr=0)|d800(e=-5.0,p=-2.0,i=0.0)`).
 - **`GetHardcoreTracking` / `ToggleHardcoreTracking` live return values** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging, catalog `tools/capture/nvse/catalogs/wave6d7_actors_avs_aid_slots_observed.json`, probe `w6d7p2_25b_hardcore_tracking_toggle`]: JIP `GetHardcoreTracking` read `0` initially and `1` after `ToggleHardcoreTracking 0` (`trk(hc0=0,hc1=0,s1=0,s0=1)|sp(at0=1,at1=1)`).
+
+### Loaded actor lookup
+
+[design] Ability and worn-effect updates use current-cell buckets for created
+actors and actors away from their authored placements. A touched reference
+replaces its previous bucket membership. Current presence and package checks
+still decide eligibility, and actors with active or dispelled effects still get
+the cleanup pass when they leave loaded cells.

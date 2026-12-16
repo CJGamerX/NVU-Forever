@@ -63,10 +63,11 @@ use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::binding_types::{sampler, storage_buffer_sized, texture_2d, texture_2d_array, texture_3d, texture_storage_3d, uniform_buffer};
 use bevy::render::render_resource::{
-    AddressMode, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer, BufferDescriptor, BufferUsages, CachedComputePipelineId, CachedPipelineState, ComputePassDescriptor,
-    ComputePipeline, ComputePipelineDescriptor,
-    Extent3d, FilterMode, PipelineCache, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType, StorageTextureAccess, Texture, TextureDescriptor, TextureDimension, TextureFormat,
-    TextureFormatFeatureFlags, TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor, UniformBuffer,
+    AddressMode, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BindGroupLayoutId, Buffer, BufferDescriptor, BufferId,
+    BufferUsages, CachedComputePipelineId, CachedPipelineState, ComputePassDescriptor, ComputePipeline, ComputePipelineDescriptor, Extent3d, FilterMode,
+    PipelineCache, Sampler, SamplerBindingType, SamplerDescriptor, SamplerId, ShaderStages, ShaderType, StorageTextureAccess, Texture, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureFormatFeatureFlags, TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor, TextureViewId,
+    UniformBuffer,
 };
 use bevy::render::renderer::{RenderAdapter, RenderAdapterInfo, RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::sync_world::RenderEntity;
@@ -250,6 +251,7 @@ pub struct AirCamera {
     /// Outdoors ([`crate::sky::indoors`]: no interior cell, no interior cell lighting) and not
     /// under water.
     pub outdoors: bool,
+    pub(crate) release_interior_volumes: bool,
     /// The scaled sunlit share s this frame (medium_air.rs `scaled_share`, set by
     /// medium_air_light.rs; 0 until it ran).
     pub share: f32,
@@ -420,6 +422,7 @@ pub struct AirTerrainPublication {
     pub texel: f32,
     pub side: u32,
     pub light_dir: Vec3,
+    pub base_y: f32,
     pub on_gpu: bool,
 }
 
@@ -526,7 +529,7 @@ pub fn terrain_block(publication: Option<&AirTerrainPublication>, to_light: Vec3
     AirTerrainBlock {
         uv: Vec4::new(p.uv_scale.x, p.uv_scale.y, p.uv_offset.x, p.uv_offset.y),
         terrain: Vec4::new(if valid { 1.0 } else { 0.0 }, same, p.texel, p.side as f32),
-        light: p.light_dir.extend(0.0),
+        light: p.light_dir.extend(p.base_y),
     }
 }
 
@@ -610,21 +613,29 @@ impl Plugin for MediumAirPlugin {
         bevy::asset::embedded_asset!(app, "medium_air_grid.wesl");
         bevy::asset::embedded_asset!(app, "medium_air_compose.wesl");
         bevy::asset::embedded_asset!(app, "medium_air_filter.wesl");
+        bevy::asset::embedded_asset!(app, "medium_air_local.wesl");
         let gate = add_main_world(app);
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
             .insert_resource(gate)
             .init_resource::<AirState>()
+            .init_resource::<crate::medium_air_local::AirLocalGpuState>()
             .init_resource::<crate::medium_air_compose::ComposePipelines>()
-            .add_systems(ExtractSchedule, extract_air.run_if(air_render_in_use))
-            .add_systems(Render, (drain_air::<AirViewGpu>, prepare_air).chain().in_set(RenderSystems::PrepareResources).run_if(air_render_in_use))
+            .add_systems(ExtractSchedule, (extract_air, crate::medium_air_local::extract_air_local).run_if(air_render_in_use))
+            .add_systems(
+                Render,
+                (drain_air::<AirViewGpu>, prepare_air, crate::medium_air_local::prepare_air_local)
+                    .chain()
+                    .in_set(RenderSystems::PrepareResources)
+                    .run_if(air_render_in_use),
+            )
             .add_systems(
                 Render,
                 prepare_air_volume.in_set(RenderSystems::PrepareResourcesFlush).after(crate::sun_visibility::CloudShadowsDecided).run_if(air_render_in_use),
             )
             .add_systems(
                 Core3d,
-                (air_grid_pass, air_filter_pass, crate::medium_air_compose::air_compose_pass)
+                (air_grid_pass, air_filter_pass, crate::medium_air_local::air_local_pass, crate::medium_air_compose::air_compose_pass)
                     .chain()
                     .after(Core3dSystems::MainPass)
                     .before(Core3dSystems::EarlyPostProcess)
@@ -637,7 +648,7 @@ impl Plugin for MediumAirPlugin {
 /// render world.
 fn add_main_world(app: &mut App) -> AirGate {
     let gate = AirGate::default();
-    app.add_plugins(AirDemandPlugin).insert_resource(gate.clone()).init_resource::<AirCloudMean>().add_systems(
+    app.add_plugins(AirDemandPlugin).insert_resource(gate.clone()).init_resource::<AirCloudMean>().init_resource::<crate::medium_air_local::AirLocalLights>().add_systems(
         PostUpdate,
         (
             // After underwater.rs too: this frame's fog and whether the camera is under water.
@@ -646,6 +657,9 @@ fn add_main_world(app: &mut App) -> AirGate {
                 .after(bevy::camera::CameraUpdateSystems)
                 .after(bevy::transform::TransformSystems::Propagate)
                 .after(crate::underwater::underwater_fog),
+            crate::medium_air_local::collect_air_local_lights
+                .run_if(air_in_use)
+                .after(follow_air),
             follow_cloud_mean.run_if(|w: Option<Res<AirWanted>>| w.is_some_and(|w| w.0)).run_if(resource_exists::<Assets<Image>>),
             forget_cloud_mean.run_if(|w: Option<Res<AirWanted>>, images: Option<Res<Assets<Image>>>| !(w.is_some_and(|w| w.0) && images.is_some())),
         ),
@@ -695,20 +709,41 @@ fn air_in_use(wanted: Option<Res<AirWanted>>, gate: Res<AirGate>, marked: Query<
     wanted.is_some_and(|w| w.0) || gate.is_open() || !marked.is_empty()
 }
 
+/// Track uninterrupted dwell in the same interior cell, independently of water.
+#[derive(Default)]
+pub(crate) struct InteriorDwell(Option<(u32, f64)>);
+
+impl InteriorDwell {
+    fn release_ready(&mut self, cell: Option<u32>, now: f64) -> bool {
+        // [design, #5052] Keep the volumes through short interior visits.
+        const RELEASE_AFTER: f64 = 3.0;
+        self.0 = cell.map(|id| self.0.filter(|(prior, _)| *prior == id).unwrap_or((id, now)));
+        self.0.is_some_and(|(_, entered)| now - entered >= RELEASE_AFTER)
+    }
+}
+
 /// Each frame while wanted: the main camera's [`AirCamera`] from the projection, the camera's
 /// fog, the sun light and the sky; taken off every camera once it is not wanted.
 #[allow(clippy::type_complexity)]
 pub(crate) fn follow_air(
     mut commands: Commands,
     (wanted, gate): (Option<Res<AirWanted>>, Res<AirGate>),
-    (sky, submerged, streamer): (Option<Res<crate::sky::SkyState>>, Option<Res<crate::underwater::CameraSubmerged>>, Option<Res<crate::world::Streamer>>),
+    (sky, submerged, streamer, loc, time): (
+        Option<Res<crate::sky::SkyState>>,
+        Option<Res<crate::underwater::CameraSubmerged>>,
+        Option<Res<crate::world::Streamer>>,
+        Option<Res<nvf_play::Location>>,
+        Option<Res<Time<Real>>>,
+    ),
     suns: Query<&GlobalTransform, With<crate::sky::Sun>>,
     cams: Query<(Entity, &Projection, Option<&DistanceFog>, Option<&AirCamera>), With<FlyCam>>,
     marked: Query<Entity, With<AirCamera>>,
-    mut told_projection: Local<bool>,
+    (mut told_projection, mut dwell): (Local<bool>, Local<InteriorDwell>),
 ) {
     let on = wanted.is_some_and(|w| w.0);
     gate.set_open(on);
+    let cell = loc.as_ref().filter(|_| on).and_then(|loc| loc.interior);
+    let release_interior_volumes = dwell.release_ready(cell, time.as_deref().map_or(0.0, Time::elapsed_secs_f64));
     // Only a perspective main camera (both shaders take a perspective's rays and depth).
     let main = cams.iter().next().and_then(|(e, projection, fog, was)| match projection {
         Projection::Perspective(p) => Some((e, p.aspect_ratio, fog, was)),
@@ -740,7 +775,7 @@ pub(crate) fn follow_air(
     // aids' values taken by the first insert only. So a frame where nothing this system owns
     // changed inserts nothing.
     let (grid, tune, share, draws) = was.map_or((grid, aids.tune, 0.0, false), |w| (w.grid, w.tune, w.share, w.draws));
-    let next = AirCamera { grid, tune, fog: air_fog, fog_colour, display_blend, to_light, has_light: sun.is_some() && outdoors, outdoors, share, draws };
+    let next = AirCamera { grid, tune, fog: air_fog, fog_colour, display_blend, to_light, has_light: sun.is_some() && outdoors, outdoors, release_interior_volumes, share, draws };
     if was != Some(&next) {
         commands.entity(entity).try_insert(next);
     }
@@ -796,6 +831,20 @@ fn mark_views(commands: &mut Commands, state: &mut AirState, kept: Option<(Entit
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AirGridBindGroupKey {
+    layout: BindGroupLayoutId,
+    uniform: BufferId,
+    grid_view: TextureViewId,
+    lights: BufferId,
+    depths: TextureViewId,
+    comparison: SamplerId,
+    terrain: TextureViewId,
+    cloud: TextureViewId,
+    cloud_sampler: SamplerId,
+    volume: Option<(BufferId, TextureViewId, TextureViewId, BufferId)>,
+}
+
 /// The render world's state: the grid pipeline, the phase's norm, the adapter's answer and
 /// what was logged.
 #[derive(Resource, Default)]
@@ -813,6 +862,9 @@ pub(crate) struct AirState {
     /// The filter pass's layout and pipeline (asked for when `FILTER` is first on).
     filter_layout: Option<BindGroupLayoutDescriptor>,
     filter_pipeline: Option<CachedComputePipelineId>,
+    /// Cached compute bind groups keyed by exact resource identity, cleared on disable/release/refusal.
+    grid_group: Option<(AirGridBindGroupKey, BindGroup)>,
+    filter_group: Option<((BindGroupLayoutId, TextureViewId, TextureViewId), BindGroup)>,
     /// The phase with its norm, made again when the tune's phase changes.
     normed: Option<NormedPhase>,
     /// Whether the adapter can store and sample the volume (the format, once per activation)
@@ -854,6 +906,7 @@ struct AirVolumeState {
     uniform: Option<UniformBuffer<AirLightVolume>>,
     mean: Option<Buffer>,
     levels: Option<[TextureView; 2]>,
+    stand_in: Option<(Texture, TextureView)>,
     /// This frame's composite reads the clouds' mean ([`wants_cloud_mean`]): the mean pass
     /// runs, and its pipeline has to be ready.
     mean_wanted: bool,
@@ -930,6 +983,7 @@ impl AirVolumeState {
         self.uniform = None;
         self.mean = None;
         self.levels = None;
+        self.stand_in = None;
         self.told = None;
         self.told_failed = false;
         self.told_drawn = false;
@@ -945,12 +999,19 @@ impl AirState {
         }
     }
 
+    /// Drop cached compute bind groups so no stale resource handles survive view loss or mode changes.
+    fn clear_bind_groups(&mut self) {
+        self.grid_group = None;
+        self.filter_group = None;
+    }
+
     /// Nothing held: forget the activation's state (the next one logs again).
     fn release(&mut self) {
         self.held = false;
         self.normed = None;
         self.support = VolumeSupport::default();
         self.drawn = false;
+        self.clear_bind_groups();
         self.told_drawn = false;
         self.told_walk = None;
         self.told_composed = false;
@@ -964,6 +1025,18 @@ impl AirState {
         self.cloud_sampler = None;
         self.told_cloud = None;
         self.volume.release();
+    }
+
+    pub(crate) fn terrain_view<'a>(&'a self, gpu: &'a AirViewGpu) -> Option<&'a TextureView> {
+        gpu.terrain_view.as_ref().or_else(|| self.terrain_fallback.as_ref().map(|(_, v)| v))
+    }
+
+    pub(crate) fn cloud_view<'a>(&'a self, gpu: &'a AirViewGpu) -> Option<&'a TextureView> {
+        gpu.cloud_view.as_ref().or_else(|| self.cloud_fallback.as_ref().map(|(_, v)| v))
+    }
+
+    pub(crate) fn cloud_sampler(&self) -> Option<&Sampler> {
+        self.cloud_sampler.as_ref()
     }
 }
 
@@ -1002,6 +1075,7 @@ pub(crate) struct ComposeId {
     pub(crate) id: bevy::render::render_resource::CachedRenderPipelineId,
     pub(crate) format: TextureFormat,
     pub(crate) multisampled: bool,
+    pub(crate) physical_hdr: bool,
 }
 
 /// Whether the adapter can do what the volume needs, whatever the grid: `rgba16float` with
@@ -1084,7 +1158,12 @@ type HolderFilter<G> = Or<(With<AirCamera>, With<G>)>;
 /// side stays running ([`AirState::held`]) while any entity still holds either component, so
 /// [`extract_air`] runs to take the marks away after the light is switched off even when the
 /// camera had gone inactive first. With nothing held the activation's state is released.
-fn drain_air<G: Component>(mut commands: Commands, mut state: ResMut<AirState>, holders: Query<HolderData<G>, HolderFilter<G>>) {
+fn drain_air<G: Component>(
+    mut commands: Commands,
+    mut state: ResMut<AirState>,
+    mut local: Option<ResMut<crate::medium_air_local::AirLocalGpuState>>,
+    holders: Query<HolderData<G>, HolderFilter<G>>,
+) {
     let mut held = false;
     for (entity, marked, gpu, view) in &holders {
         held = true;
@@ -1096,6 +1175,9 @@ fn drain_air<G: Component>(mut commands: Commands, mut state: ResMut<AirState>, 
         state.held = true;
     } else if state.held {
         state.release();
+        if let Some(local) = local.as_deref_mut() {
+            local.release();
+        }
     }
 }
 
@@ -1167,7 +1249,7 @@ fn make_volume(device: &RenderDevice, grid: &AirGrid, label: &'static str) -> (T
 }
 
 /// The terrain map's format (terrain_shadows.rs `OUTPUT_FORMAT`).
-const TERRAIN_FORMAT: TextureFormat = TextureFormat::Rgba32Float;
+const TERRAIN_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
 /// The extracted terrain map as the air reads it, and its view when its image is on the GPU
 /// in the map's format and size.
@@ -1175,9 +1257,11 @@ fn terrain_publication(t: Option<&crate::terrain_shadows::TerrainShadows>, image
     let Some(t) = t else { return (None, None) };
     let image = t.image.as_ref().and_then(|h| images.get(h.id())).filter(|g| {
         let d = &g.texture_descriptor;
-        d.format == TERRAIN_FORMAT && d.size.width == t.side && d.size.height == t.side
+        // The far map (docs/design/far-shadows.md) stacks under the near one: the air reads
+        // rows 0..side either way.
+        d.format == TERRAIN_FORMAT && d.size.width == t.side && (d.size.height == t.side || d.size.height == 2 * t.side)
     });
-    let publication = AirTerrainPublication { uv_scale: t.uv_scale, uv_offset: t.uv_offset, texel: t.texel, side: t.side, light_dir: t.light_dir, on_gpu: image.is_some() };
+    let publication = AirTerrainPublication { uv_scale: t.uv_scale, uv_offset: t.uv_offset, texel: t.texel, side: t.side, light_dir: t.light_dir, base_y: t.base_y(), on_gpu: image.is_some() };
     (Some(publication), image.map(|g| g.texture_view.clone()))
 }
 
@@ -1250,7 +1334,15 @@ fn prepare_air(
     let limits = device.limits();
     let fits = workgroup_fits(&limits);
     let kind = info.map(|i| (i.vendor, i.device_type));
+    let mut prepared_any = false;
+    let mut any_filter = false;
     for (entity, view, cam, msaa, resolution, gpu) in &mut views {
+        if release_interior_froxels(cam) {
+            if gpu.is_some() {
+                commands.entity(entity).try_remove::<AirViewGpu>();
+            }
+            continue;
+        }
         let grid = cam.grid;
         let refused = match unsupported_inputs(&view.clip_from_view, cam.fog, cam.fog_colour) {
             Some(reason) => Err(reason.to_string()),
@@ -1263,6 +1355,7 @@ fn prepare_air(
             if gpu.is_some() {
                 commands.entity(entity).try_remove::<AirViewGpu>();
             }
+            state.clear_bind_groups();
             continue;
         }
         let (walk, why) = GridWalk::choose(aids().walk, kind, fits, grid.nz);
@@ -1297,11 +1390,13 @@ fn prepare_air(
             state.filter_layout = Some(layout);
         }
         let multisampled = msaa.samples() > 1;
+        let physical_hdr = nvf_assets::authored::physical_pbr() && !crate::lights::display_clip();
         let wanted_compose = crate::medium_air_compose::draws(cam.tune.view);
         let compose_id = wanted_compose.then(|| ComposeId {
-            id: compose.pipeline(&cache, &assets, &fullscreen, view.target_format, multisampled),
+            id: compose.pipeline(&cache, &assets, &fullscreen, view.target_format, multisampled, physical_hdr),
             format: view.target_format,
             multisampled,
+            physical_hdr,
         });
         let phase = cam.tune.phase();
         if state.normed.is_none_or(|n| n.phase != phase) {
@@ -1399,7 +1494,14 @@ fn prepare_air(
                 commands.entity(entity).try_insert(AirViewGpu { grid, _volumes: (volume, filtered), grid_view, filter_target, volume_view, uniform: buffer, view: cam.tune.view, compose: compose_id, terrain_view, cloud_view, compose_kept: default() });
             }
         }
+        prepared_any = true;
+        any_filter |= cam.tune.filter;
         state.held = true;
+    }
+    if !prepared_any {
+        state.clear_bind_groups();
+    } else if !any_filter {
+        state.filter_group = None;
     }
 }
 
@@ -1415,9 +1517,28 @@ type PreparedView = (With<ExtractedView>, With<AirViewGpu>);
 /// Cloud shadows the aids that force the volume ask for them whatever is traced), so they are
 /// usually there when the first front fades in; until the ones this frame needs are, the flat variant
 /// reads the weather's image. One log line whenever the source in use changes.
+/// 1 x 1 x 1 R16Float 2D-array stand-in for an unready light-volume level when the air grid
+/// reads `LightVolumeReader` directly under Physical lighting (surface Cloud shadows off).
+fn make_volume_stand_in(device: &RenderDevice) -> (Texture, TextureView) {
+    let texture = device.create_texture(&TextureDescriptor {
+        label: Some("medium_air_light_volume_stand_in"),
+        size: Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::R16Float,
+        usage: TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&TextureViewDescriptor { dimension: Some(bevy::render::render_resource::TextureViewDimension::D2Array), ..default() });
+    (texture, view)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_air_volume(
     mut state: ResMut<AirState>,
     frame: Option<Res<CloudVolumeFrame>>,
+    reader: Option<Res<crate::volumetric_clouds_lightvol::gpu::LightVolumeReader>>,
     cams: Query<&AirCamera, PreparedView>,
     (cache, assets): (Res<PipelineCache>, Res<AssetServer>),
     (device, queue): (Res<RenderDevice>, Res<RenderQueue>),
@@ -1427,11 +1548,21 @@ fn prepare_air_volume(
         return;
     }
     let Some(frame) = frame else { return };
+    let physical_hdr = nvf_assets::authored::physical_pbr() && !crate::lights::display_clip();
+    // While the archetype march draws (cloud_archetypes.rs `CloudMarch`, #6078) the light volume is
+    // dropped, so the reader has no level and the air reads no lean-model shadow under it.
+    let direct_reader = physical_hdr
+        && frame.source == CloudSourceInUse::Off
+        && reader.as_deref().is_some_and(|r| {
+            let ready = r.ready();
+            ready[0] || ready[1]
+        });
     let walk = state.walk;
     let volume = &mut state.volume;
     volume.mean_wanted = cams.iter().any(|c| wants_cloud_mean(&c.tune));
     let storage = device.limits().max_storage_buffers_per_shader_stage >= 1;
-    if frame.expected && storage && (volume.grids[walk as usize].is_none() || volume.mean_pipeline.is_none()) {
+    let expected = frame.expected || direct_reader;
+    if expected && storage && (volume.grids[walk as usize].is_none() || volume.mean_pipeline.is_none()) {
         let layout = grid_volume_layout();
         let ask = |label: &'static str, entry: &'static str, defs: &[&'static str]| {
             cache.queue_compute_pipeline(ComputePipelineDescriptor {
@@ -1449,14 +1580,32 @@ fn prepare_air_volume(
         volume.layout = Some(layout);
     }
     let pipelines = if storage { volume.pipelines(&cache, walk) } else { VolumePipelines::NoStorage };
-    let source = air_cloud_source(frame.source, pipelines);
-    if volume.told != Some(source) {
-        if source != AirCloudSource::Surfaces(CloudSourceInUse::Off) || volume.told.is_some() {
-            info!("volumetric medium: light in the air: cloud shadow source {}", source.line());
+    let (block, levels) = if direct_reader {
+        if pipelines != VolumePipelines::Ready {
+            return;
         }
-        volume.told = Some(source);
-    }
-    let (true, Some(block), Some(levels)) = (source.reads_volume(), air_light_volume(&frame.uniform), frame.levels.clone()) else { return };
+        let Some(r) = reader.as_deref() else { return };
+        let stand_in = &volume.stand_in.get_or_insert_with(|| make_volume_stand_in(&device)).1;
+        let ready = r.ready();
+        let p = r.presence(crate::volumetric_clouds_lightvol::LVR_ARRIVAL_SECS);
+        let window = r.window([0, 1].map(|i| if ready[i] { p[i] } else { 0.0 }));
+        let block = AirLightVolume {
+            cloud: Vec4::new(crate::cloud_shadows::STRENGTH, crate::sun_visibility::CLOUD_FADE_FROM, crate::sun_visibility::CLOUD_FADE_TO, 1.0),
+            window,
+        };
+        let lv = [0, 1].map(|i| r.levels[i].as_ref().filter(|_| ready[i]).map_or(stand_in, |l| &l.view).clone());
+        (block, lv)
+    } else {
+        let source = air_cloud_source(frame.source, pipelines);
+        if volume.told != Some(source) {
+            if source != AirCloudSource::Surfaces(CloudSourceInUse::Off) || volume.told.is_some() {
+                info!("volumetric medium: light in the air: cloud shadow source {}", source.line());
+            }
+            volume.told = Some(source);
+        }
+        let (true, Some(block), Some(levels)) = (source.reads_volume(), air_light_volume(&frame.uniform), frame.levels.clone()) else { return };
+        (block, levels)
+    };
     let uniform = volume.uniform.get_or_insert_with(|| {
         let mut buffer = UniformBuffer::from(block);
         buffer.set_label(Some("medium_air_light_volume"));
@@ -1483,6 +1632,71 @@ pub fn grid_dispatched(view: AirView, light_on: bool) -> bool {
     }
 }
 
+struct ResolvedAirGridBindings<'a> {
+    shadows: &'a ViewShadowBindings,
+    offset: &'a ViewLightsUniformOffset,
+    samplers: &'a ShadowSamplers,
+    uniform: bevy::render::render_resource::BindingResource<'a>,
+    lights: bevy::render::render_resource::BindingResource<'a>,
+    uniform_buf: &'a Buffer,
+    lights_buf: &'a Buffer,
+    terrain: TextureView,
+    cloud: TextureView,
+    cloud_sampler: Sampler,
+}
+
+fn resolve_air_grid_bindings<'a>(
+    state: &mut AirState,
+    gpu: &'a AirViewGpu,
+    shadows: Option<&'a ViewShadowBindings>,
+    offset: Option<&'a ViewLightsUniformOffset>,
+    samplers: Option<&'a ShadowSamplers>,
+    light_meta: &'a LightMeta,
+) -> Option<ResolvedAirGridBindings<'a>> {
+    let (Some(shadows), Some(offset), Some(samplers)) = (shadows, offset, samplers) else {
+        state.clear_bind_groups();
+        state.tell("the view has no light or shadow bindings");
+        return None;
+    };
+    let (Some(uniform), Some(lights), Some(uniform_buf), Some(lights_buf)) = (
+        gpu.uniform.binding(),
+        light_meta.view_gpu_lights.binding(),
+        gpu.uniform.buffer(),
+        light_meta.view_gpu_lights.buffer(),
+    ) else {
+        state.clear_bind_groups();
+        state.tell("a uniform buffer is missing");
+        return None;
+    };
+    let Some(terrain) = gpu.terrain_view.clone().or_else(|| state.terrain_fallback.as_ref().map(|(_, v)| v.clone())) else {
+        state.clear_bind_groups();
+        state.tell("no terrain map or stand-in to bind");
+        return None;
+    };
+    let cloud = gpu.cloud_view.clone().or_else(|| state.cloud_fallback.as_ref().map(|(_, v)| v.clone()));
+    let (Some(cloud), Some(cloud_sampler)) = (cloud, state.cloud_sampler.clone()) else {
+        state.clear_bind_groups();
+        state.tell("no cloud image or stand-in to bind");
+        return None;
+    };
+    Some(ResolvedAirGridBindings {
+        shadows,
+        offset,
+        samplers,
+        uniform,
+        lights,
+        uniform_buf,
+        lights_buf,
+        terrain,
+        cloud,
+        cloud_sampler,
+    })
+}
+
+fn release_interior_froxels(cam: &AirCamera) -> bool {
+    cam.release_interior_volumes && !grid_dispatched(cam.tune.view, false)
+}
+
 /// The grid pass: one dispatch over the columns into the view's volume. Not drawn (and the
 /// composite then skipped) while the pipeline compiles or Bevy's light bindings are missing. While
 /// the surfaces read the clouds' light volume ([`prepare_air_volume`]) its variant runs, after (while
@@ -1503,70 +1717,109 @@ pub(crate) fn air_grid_pass(
     // no filter; the volumes stay allocated, and `drawn` stays false so the composite (which
     // skips such a frame anyway) never reads a volume not written this frame.
     if !grid_dispatched(gpu.view, crate::medium_air_compose::light_on(gpu.uniform.get())) {
+        state.clear_bind_groups();
         return;
     }
     let walk = state.walk;
     let volume = state.volume.pass(&cache, walk);
-    let (Some(id), Some(layout)) = (state.grid_pipelines[walk as usize], state.grid_layout.clone()) else { return };
+    let (Some(id), Some(layout)) = (state.grid_pipelines[walk as usize], state.grid_layout.clone()) else {
+        state.clear_bind_groups();
+        return;
+    };
     let pipeline = match cache.get_compute_pipeline_state(id) {
         // The light volume's variant is ready: the flat one's state does not matter.
         _ if volume.is_some() => volume.as_ref().map(|v| v.grid),
         CachedPipelineState::Ok(_) => cache.get_compute_pipeline(id),
         // The cache's waiting states (a shader or an import not loaded yet): it queues the
         // pipeline again by itself (bevy_render pipeline_cache.rs, "Retry"), so not ready yet.
-        CachedPipelineState::Err(ShaderCacheError::ShaderNotLoaded(_) | ShaderCacheError::ShaderImportNotYetAvailable) => return,
+        CachedPipelineState::Err(ShaderCacheError::ShaderNotLoaded(_) | ShaderCacheError::ShaderImportNotYetAvailable) => {
+            state.clear_bind_groups();
+            return;
+        }
         CachedPipelineState::Err(e) => {
             let reason = format!("the grid pipeline failed: {e}");
+            state.clear_bind_groups();
             state.tell(&reason);
             return;
         }
-        _ => return,
+        _ => {
+            state.clear_bind_groups();
+            return;
+        }
     };
-    let Some(pipeline) = pipeline else { return };
-    let (Some(shadows), Some(offset), Some(samplers)) = (shadows, offset, samplers) else {
-        state.tell("the view has no light or shadow bindings");
+    let Some(pipeline) = pipeline else {
+        state.clear_bind_groups();
         return;
     };
-    let (Some(uniform), Some(lights)) = (gpu.uniform.binding(), light_meta.view_gpu_lights.binding()) else {
-        state.tell("a uniform buffer is missing");
-        return;
-    };
-    let Some(terrain) = gpu.terrain_view.clone().or_else(|| state.terrain_fallback.as_ref().map(|(_, v)| v.clone())) else {
-        state.tell("no terrain map or stand-in to bind");
-        return;
-    };
-    let cloud = gpu.cloud_view.clone().or_else(|| state.cloud_fallback.as_ref().map(|(_, v)| v.clone()));
-    let (Some(cloud), Some(cloud_sampler)) = (cloud, state.cloud_sampler.clone()) else {
-        state.tell("no cloud image or stand-in to bind");
+    let Some(ResolvedAirGridBindings {
+        shadows,
+        offset,
+        samplers,
+        uniform,
+        lights,
+        uniform_buf,
+        lights_buf,
+        terrain,
+        cloud,
+        cloud_sampler,
+    }) = resolve_air_grid_bindings(
+        &mut state,
+        gpu,
+        shadows,
+        offset,
+        samplers.as_deref(),
+        &light_meta,
+    ) else {
         return;
     };
     let depths = &shadows.directional_light_depth_texture_view;
     let comparison = &samplers.directional_light_comparison_sampler;
-    let group = match volume.as_ref() {
-        None => device.create_bind_group(
-            "medium_air_grid_bind_group",
-            &cache.get_bind_group_layout(&layout),
-            &BindGroupEntries::sequential((uniform, &gpu.grid_view, lights, depths, comparison, &terrain, &cloud, &cloud_sampler)),
-        ),
-        Some(v) => device.create_bind_group(
-            "medium_air_grid_volume_bind_group",
-            &cache.get_bind_group_layout(&v.layout),
-            &BindGroupEntries::sequential((
-                uniform,
-                &gpu.grid_view,
-                lights,
-                depths,
-                comparison,
-                &terrain,
-                &cloud,
-                &cloud_sampler,
-                v.uniform.as_entire_binding(),
-                &v.levels[0],
-                &v.levels[1],
-                v.mean_buffer.as_entire_binding(),
-            )),
-        ),
+    let active_layout = match volume.as_ref() {
+        None => &layout,
+        Some(v) => &v.layout,
     };
+    let group_layout = cache.get_bind_group_layout(active_layout);
+    let grid_key = AirGridBindGroupKey {
+        layout: group_layout.id(),
+        uniform: uniform_buf.id(),
+        grid_view: gpu.grid_view.id(),
+        lights: lights_buf.id(),
+        depths: depths.id(),
+        comparison: comparison.id(),
+        terrain: terrain.id(),
+        cloud: cloud.id(),
+        cloud_sampler: cloud_sampler.id(),
+        volume: volume.as_ref().map(|v| (v.uniform.id(), v.levels[0].id(), v.levels[1].id(), v.mean_buffer.id())),
+    };
+    if state.grid_group.as_ref().is_none_or(|(cached, _)| *cached != grid_key) {
+        let built = match volume.as_ref() {
+            None => device.create_bind_group(
+                "medium_air_grid_bind_group",
+                &group_layout,
+                &BindGroupEntries::sequential((uniform, &gpu.grid_view, lights, depths, comparison, &terrain, &cloud, &cloud_sampler)),
+            ),
+            Some(v) => device.create_bind_group(
+                "medium_air_grid_volume_bind_group",
+                &group_layout,
+                &BindGroupEntries::sequential((
+                    uniform,
+                    &gpu.grid_view,
+                    lights,
+                    depths,
+                    comparison,
+                    &terrain,
+                    &cloud,
+                    &cloud_sampler,
+                    v.uniform.as_entire_binding(),
+                    &v.levels[0],
+                    &v.levels[1],
+                    v.mean_buffer.as_entire_binding(),
+                )),
+            ),
+        };
+        state.grid_group = Some((grid_key, built));
+    }
+    let group = &state.grid_group.as_ref().unwrap().1;
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let mut mean_copied = false;
@@ -1575,7 +1828,7 @@ pub(crate) fn air_grid_pass(
             let mut pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor { label: Some("medium_air_cloud_mean"), timestamp_writes: None });
             let span = diagnostics.time_span(&mut pass, "nvf_medium_air_cloud_mean");
             pass.set_pipeline(mean);
-            pass.set_bind_group(0, &group, &[offset.offset]);
+            pass.set_bind_group(0, group, &[offset.offset]);
             pass.dispatch_workgroups(1, 1, 1);
             span.end(&mut pass);
         }
@@ -1586,7 +1839,7 @@ pub(crate) fn air_grid_pass(
         let mut pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor { label: Some("medium_air_grid"), timestamp_writes: None });
         let span = diagnostics.time_span(&mut pass, "nvf_medium_air");
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[offset.offset]);
+        pass.set_bind_group(0, group, &[offset.offset]);
         // One group deep: its four layers of invocations are the columns' chunks of slices.
         pass.dispatch_workgroups(gpu.grid.nx.div_ceil(WORKGROUP), gpu.grid.ny.div_ceil(WORKGROUP), 1);
         span.end(&mut pass);
@@ -1621,11 +1874,16 @@ fn filter_layout() -> BindGroupLayoutDescriptor {
 /// that was not written this frame.
 pub(crate) fn air_filter_pass(view: ViewQuery<&AirViewGpu>, mut state: ResMut<AirState>, cache: Res<PipelineCache>, device: Res<RenderDevice>, mut ctx: RenderContext) {
     let gpu = view.into_inner();
-    let Some(target) = gpu.filter_target.as_ref() else { return };
+    let Some(target) = gpu.filter_target.as_ref() else {
+        state.filter_group = None;
+        return;
+    };
     if !state.drawn {
+        state.filter_group = None;
         return;
     }
     let (Some(id), Some(layout)) = (state.filter_pipeline, state.filter_layout.clone()) else {
+        state.filter_group = None;
         state.drawn = false;
         return;
     };
@@ -1640,18 +1898,24 @@ pub(crate) fn air_filter_pass(view: ViewQuery<&AirViewGpu>, mut state: ResMut<Ai
         _ => None,
     };
     let Some(pipeline) = pipeline else {
+        state.filter_group = None;
         state.drawn = false;
         return;
     };
     let layout = cache.get_bind_group_layout(&layout);
-    let group = device.create_bind_group("medium_air_filter_bind_group", &layout, &BindGroupEntries::sequential((&gpu.grid_view, target)));
+    let filter_key = (layout.id(), gpu.grid_view.id(), target.id());
+    if state.filter_group.as_ref().is_none_or(|(cached, _)| *cached != filter_key) {
+        let built = device.create_bind_group("medium_air_filter_bind_group", &layout, &BindGroupEntries::sequential((&gpu.grid_view, target)));
+        state.filter_group = Some((filter_key, built));
+    }
+    let group = &state.filter_group.as_ref().unwrap().1;
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     {
         let mut pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor { label: Some("medium_air_filter"), timestamp_writes: None });
         let span = diagnostics.time_span(&mut pass, "nvf_medium_air_filter");
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(0, group, &[]);
         pass.dispatch_workgroups(gpu.grid.nx.div_ceil(WORKGROUP), gpu.grid.ny.div_ceil(WORKGROUP), gpu.grid.nz);
         span.end(&mut pass);
     }
@@ -1732,19 +1996,36 @@ pub(crate) mod tests {
         out
     }
 
+    /// The import of the lookups the air shares with the surfaces (#6219), as
+    /// medium_air_grid.wesl writes it: the near map's faded T, where the surfaces read the
+    /// near and the far map's parts (sun_visibility.rs tests `LOOKUP_IMPORT`).
+    const AIR_LOOKUP_IMPORT: &str = "import nvforever::sun_visibility_lookup::{nvf_cloud_image_transmittance, nvf_cloud_volume_transmittance, nvf_terrain_map_visibility};";
+
     /// The grid shader of one variant as plain WGSL text: [`AIR_VOLUME_DEF`]'s and the walk's
-    /// conditions resolved and, in the light volume's variant, the shared reader's text in its
+    /// conditions resolved, the lookups shared with the surfaces (sun_visibility_lookup.wesl)
+    /// and, in the light volume's variant, the shared reader, each module's text in its
     /// import's place.
     fn grid_variant(volume: bool, walk: GridWalk) -> String {
         const IMPORT: &str = "import nvforever::light_volume_reader::{LightVolumeWindow, lvr_optical_depth};";
+        const LOOKUP_IMPORT: &str = AIR_LOOKUP_IMPORT;
         let source = GRID.replace("\r\n", "\n");
         let has = |def: &str| walk.defs().contains(&def);
         let known = [(AIR_VOLUME_DEF, volume), ("AIR_CHUNKED", has("AIR_CHUNKED")), ("AIR_LONG_CHUNKS", has("AIR_LONG_CHUNKS"))];
         let resolved = crate::sun_visibility::tests::resolve_known(&source, &known);
         assert!(!resolved.contains("@if("), "volume {volume}, {walk:?}: every condition resolved");
         assert_eq!(resolved.lines().filter(|l| *l == IMPORT).count(), usize::from(volume), "volume {volume}: the reader's import");
+        assert_eq!(resolved.lines().filter(|l| *l == LOOKUP_IMPORT).count(), 1, "the lookups' import");
         let reader = include_str!("light_volume_reader.wesl").replace("\r\n", "\n");
-        let linked = resolved.lines().map(|l| if l == IMPORT { reader.clone() } else { l.to_string() }).collect::<Vec<_>>().join("\n");
+        let lookup = include_str!("sun_visibility_lookup.wesl").replace("\r\n", "\n");
+        let linked = resolved
+            .lines()
+            .map(|l| match l {
+                IMPORT => reader.clone(),
+                LOOKUP_IMPORT => lookup.clone(),
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         plain_wgsl(&linked, &[], &bevy_stand_ins())
     }
 
@@ -1762,6 +2043,49 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn diving_and_surfacing_keep_volumes_until_an_interior_cell_dwell() {
+        use crate::underwater::CameraSubmerged;
+        use nvf_play::Location;
+        use std::time::Duration;
+
+        let mut app = App::new();
+        add_main_world(&mut app);
+        app.init_resource::<crate::sky::SkyState>()
+            .init_resource::<Time<Real>>()
+            .insert_resource(Location { world: 1, interior: None })
+            .insert_resource(CameraSubmerged(false));
+        let entity = app.world_mut().spawn((
+            FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 },
+            Projection::default(),
+            GlobalTransform::default(),
+        )).id();
+        // Startup reads the developer aid before the test takes control of demand.
+        app.update();
+        app.insert_resource(AirWanted(true));
+        let step = |app: &mut App, seconds| {
+            app.world_mut().resource_mut::<Time<Real>>().advance_by(Duration::from_secs(seconds));
+            app.update();
+            *app.world().get::<AirCamera>(entity).unwrap()
+        };
+        assert!(step(&mut app, 0).outdoors);
+        app.world_mut().resource_mut::<CameraSubmerged>().0 = true;
+        let underwater = step(&mut app, 5);
+        assert!(!underwater.outdoors && !release_interior_froxels(&underwater));
+        app.world_mut().resource_mut::<CameraSubmerged>().0 = false;
+        let surfaced = step(&mut app, 5);
+        assert!(surfaced.outdoors && !release_interior_froxels(&surfaced));
+
+        app.world_mut().resource_mut::<Location>().interior = Some(2);
+        assert!(!release_interior_froxels(&step(&mut app, 1)));
+        assert!(!release_interior_froxels(&step(&mut app, 2)));
+        app.world_mut().resource_mut::<Location>().interior = Some(3);
+        assert!(!release_interior_froxels(&step(&mut app, 1)));
+        assert!(release_interior_froxels(&step(&mut app, 3)));
+        app.world_mut().resource_mut::<Location>().interior = None;
+        assert!(!release_interior_froxels(&step(&mut app, 1)));
+    }
+
     /// Without the light volume's def the grid is the flat path alone (the Volumetric clouds row off:
     /// the layout's bindings 0-7, no reader, no mean entry, K the image's); with it the variant adds
     /// the uniform, the two levels and the mean's buffer after them.
@@ -1776,7 +2100,8 @@ pub(crate) mod tests {
         for text in [&flat, &volume] {
             assert_eq!(text.matches("fn air_clouds(").count(), 1);
             assert_eq!(text.matches("fn air_cloud_weather(").count(), 1);
-            assert_eq!(text.matches("textureSampleLevel(cloud_map").count(), 1, "the image is read in one place");
+            assert_eq!(text.matches("nvf_cloud_image_transmittance(cloud_map, cloud_sampler,").count(), 1, "the image is read in one place");
+            assert!(!text.contains("textureSampleLevel(cloud_map"), "only through the shared lookup");
         }
         assert!(block(&flat, "fn air_clouds(").ends_with("{\n    return air_cloud_weather(P, L);\n}"), "flat: K is the image's");
         for binding in [
@@ -1825,7 +2150,7 @@ pub(crate) mod tests {
         // The mean takes the same volume K (the read and the two lines after it are `air_clouds`'),
         // on the far level's node spacing, and never the image.
         let part = block_after(&grid, "@if(AIR_LIGHT_VOLUME)\nfn air_volume_part(P: vec3<f32>, L: vec3<f32>) -> vec3<f32>");
-        for start in ["let r = ", "let k = ", "let faded = ", "if up <= "] {
+        for start in ["let r = ", "let faded = ", "if up <= "] {
             let line = |text: &str| text.lines().find(|l| l.trim().starts_with(start)).map(|l| l.trim().to_string()).expect(start);
             assert_eq!(line(part), line(air), "{start}");
         }
@@ -1937,7 +2262,7 @@ pub(crate) mod tests {
     #[test]
     fn the_airs_cloud_source_is_the_surfaces() {
         use crate::sun_visibility::{AutoGate, CloudSource, WeatherWhy};
-        let gate = AutoGate { row: true, sky_shown: true, traced: true };
+        let gate = AutoGate { row: true, sky_shown: true, traced: true, archetype: false };
         let decide = |on: bool, asked: CloudSource, gate: AutoGate| CloudSourceInUse::decide(on, asked, [true; 2], gate);
         let volume = decide(true, CloudSource::Auto, gate);
         assert!(air_cloud_source(volume, VolumePipelines::Ready).reads_volume());
@@ -1948,6 +2273,7 @@ pub(crate) mod tests {
             (decide(true, CloudSource::Auto, AutoGate { sky_shown: false, ..gate }), WeatherWhy::SkyNotShown),
             (decide(true, CloudSource::Auto, AutoGate { traced: false, ..gate }), WeatherWhy::SkyNotShown),
             (CloudSourceInUse::decide(true, CloudSource::Auto, [false; 2], gate), WeatherWhy::NoFront),
+            (decide(true, CloudSource::Auto, AutoGate { archetype: true, ..gate }), WeatherWhy::Archetype),
             (volume.without_room(), WeatherWhy::NoRoom),
         ] {
             assert_eq!(surfaces, CloudSourceInUse::Weather { why });
@@ -2359,7 +2685,7 @@ pub(crate) mod tests {
     #[test]
     fn the_terrain_map_counts_only_for_its_own_light() {
         let light = Vec3::new(0.3, 0.5, -0.8).normalize();
-        let publication = AirTerrainPublication { uv_scale: Vec2::new(1.0 / 65_536.0, -1.0 / 65_536.0), uv_offset: Vec2::new(0.5, 0.5), texel: 256.0, side: 256, light_dir: light, on_gpu: true };
+        let publication = AirTerrainPublication { uv_scale: Vec2::new(1.0 / 65_536.0, -1.0 / 65_536.0), uv_offset: Vec2::new(0.5, 0.5), texel: 256.0, side: 256, light_dir: light, base_y: 0.0, on_gpu: true };
         let block = terrain_block(Some(&publication), light);
         assert_eq!(block.terrain.x, 1.0);
         assert_eq!(block.uv, Vec4::new(1.0 / 65_536.0, -1.0 / 65_536.0, 0.5, 0.5));
@@ -2381,14 +2707,18 @@ pub(crate) mod tests {
         assert_eq!((u.terrain_uv, u.terrain, u.terrain_light), (block.uv, block.terrain, block.light));
     }
 
-    /// CPU mirror of medium_air_grid.wesl `air_terrain_lit`.
+    /// CPU mirror of sun_visibility_lookup.wesl `nvf_terrain_lit` (which `air_terrain` reads with).
     fn terrain_lit_mirror(s: Vec4, y: f32, extra: f32, texel: f32) -> f32 {
-        let band = (s.y * 0.01).max(0.25 * texel) + extra;
+        if s.x <= crate::terrain_shadows::NO_SHADOW_F16_CUTOFF {
+            return 1.0;
+        }
+        let band = (s.y * (crate::terrain_shadows::DIST_SCALE * 0.01)).max(0.25 * texel) + extra;
         let t = ((y - s.x) / band + 1.0).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }
 
-    /// CPU mirror of medium_air_grid.wesl `air_terrain`, line for line.
+    /// CPU mirror of medium_air_grid.wesl `air_terrain` (sun_visibility_lookup.wesl
+    /// `nvf_terrain_map_visibility` behind its gate), line for line.
     fn terrain_mirror(u: &AirGpuUniform, load: impl Fn(IVec2) -> Vec4, p: Vec3, l: Vec3) -> f32 {
         if u.terrain.x < 0.5 {
             return 1.0;
@@ -2410,15 +2740,16 @@ pub(crate) mod tests {
         let (t00, t10, t01, t11) = (load(i0), load(IVec2::new(i1.x, i0.y)), load(IVec2::new(i0.x, i1.y)), load(i1));
         let (w00, w10, w01, w11) = ((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
         let relief = w00 * t00.z + w10 * t10.z + w01 * t01.z + w11 * t11.z;
-        let y = p.y + 16.0 + 2.0 * relief;
+        let y = (p.y - u.terrain_light.w) + 16.0 + 2.0 * relief;
         let tan_e = (l.y / Vec2::new(l.x, l.z).length().max(1.0e-4)).clamp(0.0, 1.0);
         let extra = 0.5 * texel * tan_e;
         let lit = w00 * terrain_lit_mirror(t00, y, extra, texel) + w10 * terrain_lit_mirror(t10, y, extra, texel) + w01 * terrain_lit_mirror(t01, y, extra, texel) + w11 * terrain_lit_mirror(t11, y, extra, texel);
         1.0 + (lit - 1.0) * edge
     }
 
-    /// The air reads the terrain map as the surfaces do: the shader's constants are
-    /// sun_visibility's, and the mirror of the air's receiver equals sun_visibility.rs
+    /// The air reads the terrain map as the surfaces do: through the surfaces' own lookup
+    /// (sun_visibility_lookup.wesl, #6219) with the air's bindings, so with their constants; and
+    /// the mirror of the air's receiver equals sun_visibility.rs
     /// `terrain_visibility` (the surface receiver's own mirror) on a map produced as the
     /// surface tests produce theirs (terrain_shadows.rs `march_params`, `produce_output`): a
     /// ridge 3,000 units high across a flat map, the sun 10 degrees up in the south.
@@ -2426,17 +2757,16 @@ pub(crate) mod tests {
     fn the_air_reads_the_terrain_map_as_the_surfaces_do() {
         use crate::sun_visibility as sv;
         let grid = GRID.replace("\r\n", "\n");
-        for (name, value) in [
-            ("PENUMBRA", sv::TERRAIN_PENUMBRA),
-            ("SOFT_MIN", sv::TERRAIN_SOFT_MIN),
-            ("SOFT_TEXELS", sv::TERRAIN_SOFT_TEXELS),
-            ("TAN_MAX", sv::TERRAIN_TAN_MAX),
-            ("BIAS_RELIEF", sv::TERRAIN_BIAS_RELIEF),
-            ("BIAS_MIN", sv::TERRAIN_BIAS_MIN),
-            ("EDGE_TEXELS", sv::TERRAIN_EDGE_TEXELS),
-        ] {
-            assert!(grid.contains(&format!("const AIR_TERRAIN_{name}: f32 = {value:?};")), "AIR_TERRAIN_{name} = {value:?}");
-        }
+        assert!(!grid.contains("AIR_TERRAIN_") && !grid.contains("textureLoad(terrain_map"), "no copy of the receiver");
+        assert!(block(&grid, "fn air_terrain(").contains("return nvf_terrain_map_visibility(terrain_map, air.terrain_uv, air.terrain.z, air.terrain.w, air.terrain_light.w, P, L);"));
+        let surfaces = include_str!("sun_visibility.wesl").replace("\r\n", "\n");
+        // The surfaces read the near map's part with the same fields (and meet the far map
+        // under it, docs/design/far-shadows.md, where one is published; the air reads rows
+        // 0..side only), and the air's T is that part faded by its edge weight.
+        assert!(surfaces.contains("let near_t = nvf_terrain_map_near(nvf_terrain_texture, nvf_sun.terrain_uv, nvf_sun.terrain.z, nvf_sun.terrain.w, nvf_sun.terrain_base.x, P, tan_e);"), "the surfaces' call, the same fields");
+        assert!(surfaces.contains("if (nvf_sun.mode.x & 64u) == 0u {\n        return mix(1.0, near_t.x, near_t.y);\n    }"), "without the far map, the near map's faded T");
+        let lookup = include_str!("sun_visibility_lookup.wesl").replace("\r\n", "\n");
+        assert!(block(&lookup, "fn nvf_terrain_map_visibility(").contains("let near_t = nvf_terrain_map_near(map, uv, texel, side, base_y, P, nvf_terrain_tan(L));\n    return mix(1.0, near_t.x, near_t.y);"), "the air's T: the same faded near part");
         const TEXEL: f32 = 256.0;
         let side = 32usize;
         let heights: Vec<f32> = (0..side * side).map(|i| if i / side == 12 { 3_000.0 } else { 0.0 }).collect();
@@ -2445,14 +2775,14 @@ pub(crate) mod tests {
         // Game axes (x east, y north, z up), towards the light: the sun in the south.
         let toward_game = Vec3::new(0.0, -elevation.cos(), elevation.sin());
         let params = crate::terrain_shadows::march_params(toward_game, TEXEL, side as u32, 0.0, 3_000.0).expect("a light above the horizon");
-        let out = crate::terrain_shadows::produce_output(&heights, &valid, &params);
+        let (out, base_y) = crate::terrain_shadows::produce_output_f16(&heights, &valid, &params);
         let (uv_scale, uv_offset) = crate::terrain_shadows::TerrainShadows::uv_transform(Vec2::ZERO, TEXEL, side as u32);
         let bevy = |g: Vec3| Vec3::new(g.x, g.z, -g.y);
         let l = bevy(toward_game).normalize();
-        let publication = AirTerrainPublication { uv_scale, uv_offset, texel: TEXEL, side: side as u32, light_dir: l, on_gpu: true };
+        let publication = AirTerrainPublication { uv_scale, uv_offset, texel: TEXEL, side: side as u32, light_dir: l, base_y, on_gpu: true };
         let u = AirGpuUniform::default().with_terrain(terrain_block(Some(&publication), l));
         assert_eq!(u.terrain.x, 1.0);
-        let surface = sv::SunVisibilityUniform { terrain_uv: u.terrain_uv, terrain: Vec4::new(0.0, 0.0, TEXEL, side as f32), mode: UVec4::new(sv::MASK_TERRAIN, 0, 0, 0), ..default() };
+        let surface = sv::SunVisibilityUniform { terrain_uv: u.terrain_uv, terrain: Vec4::new(0.0, 0.0, TEXEL, side as f32), terrain_base: Vec4::new(base_y, 0.0, 0.0, 0.0), mode: UVec4::new(sv::MASK_TERRAIN, 0, 0, 0), ..default() };
         let load = |c: IVec2| {
             assert!(c.x >= 0 && c.y >= 0 && (c.x as usize) < side && (c.y as usize) < side, "a load outside the map: {c}");
             out[c.y as usize * side + c.x as usize]
@@ -2537,33 +2867,14 @@ pub(crate) mod tests {
         let low = Vec3::new((1.0 - mid * mid).sqrt(), mid, 0.0);
         let k = clouds_mirror(&u, |_| 0.0, Vec3::ZERO, low);
         assert!((k - (1.0 - 0.5 * crate::cloud_shadows::STRENGTH)).abs() < 1e-5, "{k}");
-        // The shader's lines are the surfaces' (sun_visibility.wesl), bar the names.
+        // The shader reads the image through the surfaces' own lookup (sun_visibility_lookup.wesl,
+        // #6219), the same uniform fields as theirs (sun_visibility.wesl `nvf_cloud_weather`).
         let grid = GRID.replace("\r\n", "\n");
         let body = block(&grid, "fn air_cloud_weather(");
-        for line in [
-            "if up <= air.cloud.z || P.y >= height {",
-            "let hit = P.xz + L.xz * ((height - P.y) / up);",
-            "let uv = hit * air.cloud_uv.xy + air.cloud_uv.zw;",
-            "let transmittance = textureSampleLevel(cloud_map, cloud_sampler, uv, 0.0).r;",
-            "let k = saturate(1.0 - air.cloud.y * (1.0 - transmittance));",
-            "return mix(1.0, k, smoothstep(air.cloud.z, air.cloud.w, up));",
-        ] {
-            assert!(body.contains(line), "{line}");
-        }
+        assert!(body.contains("if air.cloud_mode.x < 0.5 {"));
+        assert!(body.contains("return nvf_cloud_image_transmittance(cloud_map, cloud_sampler, air.cloud_uv, air.cloud, P, L);"));
         let surfaces = include_str!("sun_visibility.wesl").replace("\r\n", "\n");
-        // The weather layers' receiver (since #3032 stage 2i M2 `nvf_cloud_weather`, behind the
-        // dispatcher `nvf_cloud_transmittance` that may read the light volume instead, as the air's
-        // `air_clouds` does: `the_air_reads_the_light_volume_as_the_surfaces_do`).
-        let theirs = block(&surfaces, "fn nvf_cloud_weather(P: vec3<f32>, L: vec3<f32>) -> f32 {");
-        for line in [
-            "if up <= nvf_sun.cloud.z || P.y >= height {",
-            "let hit = P.xz + L.xz * ((height - P.y) / up);",
-            "let uv = hit * nvf_sun.cloud_uv.xy + nvf_sun.cloud_uv.zw;",
-            "let k = saturate(1.0 - nvf_sun.cloud.y * (1.0 - transmittance));",
-            "return mix(1.0, k, smoothstep(nvf_sun.cloud.z, nvf_sun.cloud.w, up));",
-        ] {
-            assert!(theirs.contains(line), "the surfaces' receiver changed: {line}");
-        }
+        assert!(surfaces.contains("return nvf_cloud_image_transmittance(nvf_cloud_texture, nvf_sun_visibility_sampler, nvf_sun.cloud_uv, nvf_sun.cloud, P, L);"));
         // The occluders' codes: all multiplies K in, 4 is the clouds alone.
         assert!(grid.contains("if code == 0u || code == 4u {") && grid.contains("return k * min(c, t);"));
     }
@@ -3432,6 +3743,7 @@ pub(crate) mod tests {
             to_light: Vec3::Y,
             has_light: true,
             outdoors: true,
+            release_interior_volumes: false,
             share: 0.5,
             draws: true,
         };
@@ -3974,5 +4286,90 @@ pub(crate) mod tests {
         app.update();
         assert!((mean(&app) - 0.8).abs() < 1e-6, "the new texels' mean: {}", mean(&app));
         assert_eq!(app.world().resource::<AirCloudMean>().image, Some(image.id()));
+    }
+
+    #[test]
+    fn air_grid_early_returns_clear_cached_bind_groups_while_view_stays_prepared() {
+        let (raw_device, _raw_queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+        let device = RenderDevice::from(raw_device);
+        let layout = device.create_bind_group_layout(None, &[]);
+        let bg = device.create_bind_group(None, &layout, &[]);
+        let buf = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let tex = device.create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba16Float,
+            usage: TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let tv = tex.create_view(&Default::default());
+        let sampler = device.create_sampler(&SamplerDescriptor::default());
+
+        let seed = |state: &mut AirState| {
+            let key = AirGridBindGroupKey {
+                layout: layout.id(),
+                uniform: buf.id(),
+                grid_view: tv.id(),
+                lights: buf.id(),
+                depths: tv.id(),
+                comparison: sampler.id(),
+                terrain: tv.id(),
+                cloud: tv.id(),
+                cloud_sampler: sampler.id(),
+                volume: None,
+            };
+            state.grid_group = Some((key, bg.clone()));
+            state.filter_group = Some(((layout.id(), tv.id(), tv.id()), bg.clone()));
+        };
+
+        let gpu = AirViewGpu {
+            grid: AirGrid::for_view(16.0 / 9.0, None, None),
+            _volumes: (tex.clone(), None),
+            grid_view: tv.clone(),
+            filter_target: None,
+            volume_view: tv.clone(),
+            uniform: UniformBuffer::default(),
+            view: AirView::None,
+            compose: None,
+            terrain_view: Some(tv.clone()),
+            cloud_view: Some(tv.clone()),
+            compose_kept: std::sync::Mutex::new(Default::default()),
+        };
+        let light_meta = LightMeta::default();
+        let shadows = ViewShadowBindings {
+            point_light_depth_texture: tex.clone(),
+            point_light_depth_texture_view: tv.clone(),
+            nvf_point_light_far_depth_texture_view: tv.clone(),
+            directional_light_depth_texture: tex.clone(),
+            directional_light_depth_texture_view: tv.clone(),
+        };
+        let offset = ViewLightsUniformOffset { offset: 0 };
+        let samplers = ShadowSamplers {
+            point_light_comparison_sampler: sampler.clone(),
+            point_light_linear_sampler: sampler.clone(),
+            directional_light_comparison_sampler: sampler.clone(),
+            directional_light_linear_sampler: sampler.clone(),
+        };
+
+        // 1. Missing shadow/light bindings clears retained groups in AirState.
+        let mut state = AirState::default();
+        seed(&mut state);
+        assert!(resolve_air_grid_bindings(&mut state, &gpu, None, Some(&offset), Some(&samplers), &light_meta).is_none());
+        assert!(state.grid_group.is_none());
+        assert!(state.filter_group.is_none());
+
+        // 2. Missing uniform / view_gpu_lights buffers clears retained groups in AirState.
+        seed(&mut state);
+        assert!(resolve_air_grid_bindings(&mut state, &gpu, Some(&shadows), Some(&offset), Some(&samplers), &light_meta).is_none());
+        assert!(state.grid_group.is_none());
+        assert!(state.filter_group.is_none());
     }
 }

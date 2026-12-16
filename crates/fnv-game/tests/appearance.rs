@@ -278,6 +278,9 @@ fn a_child_in_a_fight_only_flees() {
     assert!(g.wants_weapon_out(joe), "an adult fighting draws its weapon");
     call(&mut g, Some(joe), AGE_RACE, &[num(-1.0)]);
     assert!(is_race(&mut g, joe, HUMAN_CHILD));
+    // Hostile with no script's order behind it (a hit, a crime): a StartCombat order
+    // makes a child fight (#6084, the next test).
+    g.awareness.forced.remove(&(joe, P));
     assert!(g.never_fights(joe));
     assert!(g.awareness.state(joe).in_combat(), "a child still turns hostile");
     assert!(g.flee_check(joe, 0.0).flees, "a child flees, unhurt");
@@ -288,6 +291,73 @@ fn a_child_in_a_fight_only_flees() {
     g.boost_confidence(joe);
     assert!(g.flee_check(joe, 0.0).flees, "boosted to foolhardy, a child still flees");
     assert!(!g.never_fights(P), "the player is never held to the rule");
+}
+
+/// A cornered child (#7053, #2438): with its foe in sight near it and no way out, it is
+/// sent to flee on once, not on every update (each new flight made `fnv_ai` search for a
+/// way out again and log Cornered); it stays at its spot until the flee wait has passed,
+/// then flees on again, and it never turns to fight.
+#[test]
+fn a_cornered_child_flees_on_once_per_wait_not_every_update() {
+    let f = fixture();
+    let mut g = game(&f);
+    let joe = FormId(JOE_REF);
+    call(&mut g, Some(joe), AGE_RACE, &[num(-1.0)]);
+    assert!(g.never_fights(joe));
+    g.start_flight(joe, P, [0.0; 3]);
+    let mut fled_on = 0;
+    for _ in 0..8 {
+        g.time += 0.5;
+        // A new flight (not arrived) runs `flee_from`: no way, it stands there, cornered.
+        let now = g.time;
+        if let Some(fl) = g.awareness.tactics.flights.get_mut(&joe).filter(|fl| fl.arrived.is_none()) {
+            fl.arrived = Some(now);
+        }
+        // The engine's combat AI at its spot, its foe seen within the boost radius.
+        if g.cornered_anew(joe, true, true, false) {
+            g.boost_confidence(joe);
+            assert!(g.flee_check(joe, 0.0).flees, "a child never fights");
+            g.start_flight(joe, P, [0.0; 3]);
+            fled_on += 1;
+        }
+    }
+    assert_eq!(fled_on, 1, "sent on once, not every update");
+    assert!(g.awareness.tactics.flights[&joe].arrived.is_some(), "it waits at its spot: no new search for a way out");
+    // After the flee wait it tries again (a way may have opened), and still only flees.
+    let wait = g.group_settings().flee_wait;
+    g.time += wait;
+    assert!(g.cornered_anew(joe, true, true, false));
+    g.boost_confidence(joe);
+    assert!(g.flee_check(joe, 0.0).flees);
+}
+
+/// A child fights the target a script's StartCombat gave it (#6084, Fallout 3's
+/// birthday party: Butch and the young player): no flee, its weapon (fists) out, until
+/// StopCombat. Hostile without such an order it only flees (#2438).
+#[test]
+fn a_child_fights_the_target_startcombat_gave_it() {
+    let f = fixture();
+    let mut g = game(&f);
+    let joe = FormId(JOE_REF);
+    call(&mut g, Some(joe), AGE_RACE, &[num(-1.0)]);
+    assert!(is_race(&mut g, joe, HUMAN_CHILD));
+    assert!(g.never_fights(joe), "a child at peace is held to the rule");
+    g.start_combat(joe, P);
+    assert!(g.awareness.state(joe).in_combat());
+    assert!(!g.never_fights(joe), "a child a script set on the player fights it");
+    assert!(!g.flee_check(joe, 0.0).flees, "it does not flee from nobody");
+    assert!(g.wants_weapon_out(joe), "it draws its weapon");
+    // The same fight with no order behind it (a hit, a crime): the child only flees.
+    g.awareness.forced.remove(&(joe, P));
+    assert!(g.awareness.state(joe).in_combat(), "still hostile");
+    assert!(g.never_fights(joe));
+    assert!(g.flee_check(joe, 0.0).flees, "without the order a child flees");
+    assert!(!g.wants_weapon_out(joe));
+    // StopCombat ends an order: the child is held to the rule again.
+    g.start_combat(joe, P);
+    assert!(!g.never_fights(joe));
+    g.stop_combat(joe);
+    assert!(g.never_fights(joe), "after StopCombat");
 }
 
 /// SexChange on an NPC: a given sex, or the other one; GetIsSex reads it; reset counts

@@ -6,6 +6,9 @@
 
 use crate::common;
 
+#[path = "armo_overrides/upper_body_rating.rs"]
+mod upper_body_rating;
+
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::combat::worn_armor_class;
@@ -32,6 +35,10 @@ const REPAIR_LIST_A: u32 = 0x810;
 const REPAIR_LIST_B: u32 = 0x811;
 const NPC_BASE: u32 = 0x820;
 const NPC_REF: FormId = FormId(0x301);
+const CONTAINER_BASE: u32 = 0x821;
+const CONTAINER_REF: FormId = FormId(0x302);
+const NPC_LIST: u32 = 0x822;
+const LEVELED_NPC_REF: FormId = FormId(0x303);
 
 const SLOT_UPPER_BODY: u32 = 1 << 2; // 4
 const SLOT_HAT: u32 = 1 << 10; // 1024
@@ -103,13 +110,13 @@ fn npc_with_items(fid: u32, edid: &str, items: &[u32]) -> Vec<u8> {
     record(b"NPC_", 0, fid, &subs)
 }
 
-fn placed_npc(fid: FormId, base: u32) -> Vec<u8> {
+fn placed_npc(fid: FormId, base: u32, edid: &str) -> Vec<u8> {
     let data = [100.0f32, 0.0, 0.0, 0.0, 0.0, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
     record(
         b"ACHR",
         0,
         fid.0,
-        &[sub(b"EDID", z("TestOutfitNpcRef")), sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"DATA", data)],
+        &[sub(b"EDID", z(edid)), sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"DATA", data)],
     )
 }
 
@@ -130,7 +137,19 @@ fn plugin_bytes() -> Vec<u8> {
         npc_with_items(NPC_BASE, "TestOutfitNpc", &[ARMOR_A, ARMOR_B]),
     ]
     .concat();
-    let refs = placed_npc(NPC_REF, NPC_BASE);
+    let container = record(b"CONT", 0, CONTAINER_BASE, &[sub(b"EDID", z("TestContainer"))]);
+    let container_ref = record(
+        b"REFR", 0, CONTAINER_REF.0,
+        &[sub(b"EDID", z("TestContainerRef")), sub(b"NAME", CONTAINER_BASE.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])],
+    );
+    let lvlo = [1u32.to_le_bytes(), NPC_BASE.to_le_bytes(), 1u32.to_le_bytes()].concat();
+    let npc_list = record(b"LVLN", 0, NPC_LIST, &[sub(b"LVLO", lvlo)]);
+    let refs = [
+        placed_npc(NPC_REF, NPC_BASE, "TestOutfitNpcRef"),
+        placed_npc(LEVELED_NPC_REF, NPC_LIST, "TestLeveledNpcRef"),
+        container_ref,
+    ]
+    .concat();
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestArmoCell"))]);
     let cell2 = record(b"CELL", 0, CELL_UNVISITED, &[sub(b"EDID", z("TestUnvisitedCell"))]);
     let cells = [cell, cell2, group(CELL_UNVISITED.to_le_bytes(), 6, &group(CELL_UNVISITED.to_le_bytes(), 9, &refs))].concat();
@@ -139,6 +158,8 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"ARMO", &armors),
         top(b"FLST", &lists),
         top(b"NPC_", &npcs),
+        top(b"LVLN", &npc_list),
+        top(b"CONT", &container),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cells))),
     ]
     .concat()
@@ -457,4 +478,47 @@ fn armor_with_zero_equipment_slots_mask_cannot_be_equipped() {
     q(&mut g, "SetEquipmentSlotsMask 0 TestArmorA");
     assert!(matches!(g.world.equip(p, FormId(ARMOR_A)), Err(fnv_sim::world::SimError::NotEquippable(_))));
     assert!(!g.world.peek(p).unwrap().inventory.as_ref().unwrap().is_equipped(FormId(ARMOR_A)));
+}
+
+#[test]
+fn worn_armour_counts_in_combat_strength() {
+    // #5542: the threat ratios' health counts the actor's armour rating,
+    // health / (1 − rating / 100) [documented: GECK wiki Confidence, Health Calculation].
+    let f = fixture();
+    let mut g = game(&f);
+    let p = FormId::PLAYER_REF;
+    q(&mut g, "player.SetActorValue Health 80");
+    let (health, _) = g.health_now_and_full(p);
+    assert_eq!(health, 80.0);
+    // Unarmoured: its health as it is.
+    assert_eq!(g.armour_rating(p), 0.0);
+    let bare = g.combat_strength(p, 12.0);
+    assert_eq!((bare.health, bare.dps), (health, 12.0));
+    // TestArmorA has DR 500 raw, 5 %: the same health counts as health / 0.95.
+    q(&mut g, "player.AddItemHealthPercent TestArmorA 1 1.0\nplayer.EquipItem TestArmorA");
+    assert!((g.armour_rating(p) - 5.0).abs() < 1e-4);
+    assert_eq!(num(&mut g, "player.GetArmorRating"), 5.0, "GetArmorRating is the same sum");
+    let armoured = g.combat_strength(p, 12.0);
+    assert!((armoured.health - health / 0.95).abs() < 1e-3, "{} against {}", armoured.health, health / 0.95);
+    assert!(armoured.health > bare.health && armoured.dps == bare.dps);
+}
+
+#[test]
+fn get_armor_rating_counts_armour_condition_and_the_damage_resist_actor_value() {
+    // #4331 (reported from the uncommitted probe `w6d6p3_10b_armor_rating_dr1000`): a DR
+    // 10 piece reads 10 at full condition, 25 after `ModAV DamageResist 15`, and 8 at
+    // 25 % condition: 10 × (1 − 0.25 × 0.8) = 8.0 at the original's armour condition
+    // slope (#7272, docs/spec-notes/combat-rules.md), the probe's 8.00 with no rounding.
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "SetArmorArmorRating 1000 TestArmorA\nplayer.AddItemHealthPercent TestArmorA 1 1.0\nplayer.EquipItem TestArmorA");
+    assert_eq!(num(&mut g, "player.GetArmorRating"), 10.0);
+    q(&mut g, "player.ModAV DamageResist 15");
+    assert_eq!(num(&mut g, "player.GetArmorRating"), 25.0);
+    q(&mut g, "player.ModAV DamageResist -15\nplayer.UnequipItem TestArmorA\nplayer.RemoveItem TestArmorA 1");
+    assert_eq!(num(&mut g, "player.GetArmorRating"), 0.0);
+    q(&mut g, "player.AddItemHealthPercent TestArmorA 1 0.25\nplayer.EquipItem TestArmorA");
+    assert_eq!(num(&mut g, "player.GetArmorRating"), 8.0);
+    // The combat AI's armour rating reads the same scaled sum, unrounded.
+    assert!((g.armour_rating(FormId::PLAYER_REF) - 8.0).abs() < 1e-6);
 }

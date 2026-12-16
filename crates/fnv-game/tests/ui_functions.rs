@@ -4,6 +4,9 @@
 
 use crate::common;
 
+#[path = "ui_functions/childcount.rs"]
+mod childcount;
+
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::game::{Game, GameConfig};
@@ -15,13 +18,13 @@ use fnv_sim::{FormStore, RefTable, SimConfig, World};
 use fnv_ui::MemSource;
 use serde_json::Value as Json;
 
-struct Fixture {
+pub(super) struct Fixture {
     data: GameData,
     forms: FormStore,
     refs: RefTable,
 }
 
-fn fixture() -> Fixture {
+pub(super) fn fixture() -> Fixture {
     let plugins = vec![Plugin::parse(&tes4(), "Empty.esm".into()).unwrap()];
     let lo = LoadOrder::new(&plugins).unwrap();
     let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
@@ -46,7 +49,7 @@ fn files() -> MemSource {
         .with("menus\\prefabs\\mod\\gauge.xml", "<text name=\"ModText\"> <string> hello </string> </text>")
 }
 
-fn game(f: &Fixture) -> Game<'_> {
+pub(super) fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
     let mut g = Game::new(&f.data, world, GameConfig::default());
     let src = files();
@@ -678,7 +681,7 @@ fn barter_and_container_menu_click_handlers_support_wildcards_indices_and_remova
     // Stewie plugin gate promoted to 970 (#3184) with menu-click consumers verified.
     assert_eq!(
         g.run_query("Begin Function { }\nSetFunctionValue (GetPluginVersion \"lStewieAl's Tweaks\")\nEnd\n", RunCtx::default()).unwrap(),
-        XVal::Num(970.0),
+        XVal::Num(975.0),
     );
 
     let src = MemSource::default()
@@ -826,4 +829,33 @@ End) 1 "ChildMenu/Main/ActionBtn""#,
     assert_eq!(g.ui_tree.get_float("ChildMenu/_hits"), Some(1.0));
     assert_eq!(g.ui_tree.get_float("ChildMenu/_id"), Some(7.0));
     assert_eq!(g.ui_tree.get_string("ChildMenu/_name").as_deref(), Some("actionbtn"));
+}
+
+#[test]
+fn set_ui_string_creates_omitted_builtin_string_traits_matching_tile_kind() {
+    let f = fixture();
+    let mut g = game(&f);
+    let src = MemSource::default().with(
+        "menus\\sample_barter.xml",
+        r#"<menu name="BarterMenu"> <class> &BarterMenu; </class>
+           <rect name="ContentRect">
+             <text name="LabelText"> <font> 2 </font> </text>
+             <image name="BadgeIcon"> <width> 24 </width> </image>
+           </rect> </menu>"#,
+    );
+    g.ui_tree.load_menu(&src, "menus\\sample_barter.xml").unwrap();
+    g.ui_tree.update();
+    g.menu = Some(fnv_game::game::menus::BARTER);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\ContentRect\\LabelText\\string"), s("1234")])), 1.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\ContentRect\\BadgeIcon\\filename"), s("textures\\test\\badge.dds")])), 1.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\ContentRect\\BadgeIcon\\texatlas"), s("textures\\test\\atlas.xml")])), 0.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\ContentRect\\BadgeIcon\\clicksound"), s("UIActivate")])), 0.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\ContentRect\\LabelText\\clicksound"), s("UIActivate")])), 0.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\ContentRect\\LabelText\\filename"), s("nope.dds")])), 0.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\ContentRect\\BadgeIcon\\string"), s("nope")])), 0.0);
+    assert_eq!(n(run(&mut g, "SetUIStringAlt", &[s("BarterMenu\\ContentRect\\LabelText\\bogus"), s("nope")])), 0.0);
+    assert_eq!(g.ui_tree.get_string("BarterMenu/ContentRect/LabelText/string").as_deref(), Some("1234"));
+    assert_eq!(g.ui_tree.get_string("BarterMenu/ContentRect/BadgeIcon/filename").as_deref(), Some("textures\\test\\badge.dds"));
+    assert_eq!(g.ui_tree.get_string("BarterMenu/ContentRect/BadgeIcon/texatlas"), None);
+    assert_eq!(g.ui_tree.get_string("BarterMenu/ContentRect/LabelText/clicksound"), None);
 }

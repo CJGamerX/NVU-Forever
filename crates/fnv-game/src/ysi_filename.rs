@@ -67,6 +67,8 @@ pub(crate) struct State {
     categories: OnceLock<Option<YsiCategoryIndex>>,
     // Cached `Data\NVSE\Plugins\yUI.ini` (with `Data\menus\ySI\ySI.ini` overlay) snapshot.
     yui_ini: OnceLock<Option<crate::yui_ini::YuiConfig>>,
+    // Cached `Data\menus\ySI\ySI.xml` existence check for `yui_installed` [design].
+    yui_xml: OnceLock<bool>,
 }
 struct Rule {
     priority: i64,
@@ -96,6 +98,17 @@ pub(crate) enum Match {
     Unknown,
 }
 
+/// Whether yUI/ySI mod files (`NVSE\Plugins\yUI.ini`, `menus\ySI\ySI.ini`, or
+/// `menus\ySI\ySI.xml`) are installed in Data (or explicitly configured via
+/// [`Game::set_yui_config`]). Returns `false` in unmodded vanilla sessions [design].
+pub(crate) fn yui_installed(g: &Game<'_>) -> bool {
+    yui_config(g).is_some()
+        || *g
+            .ysi_filename
+            .yui_xml
+            .get_or_init(|| crate::mod_files::exists(crate::ui_ysi::YSI_XML_PATH))
+}
+
 /// Returns the session's cached `yUI.ini` (+ `menus\ySI\ySI.ini` overlay) configuration,
 /// loading it lazily once on first query (`None` when neither INI exists).
 pub(crate) fn yui_config(g: &Game<'_>) -> Option<crate::yui_ini::YuiConfig> {
@@ -107,6 +120,7 @@ pub(crate) fn yui_config(g: &Game<'_>) -> Option<crate::yui_ini::YuiConfig> {
 /// Replaces the session's cached `yUI.ini` configuration (primarily for isolated tests).
 pub(crate) fn set_yui_config(g: &mut Game<'_>, cfg: Option<crate::yui_ini::YuiConfig>) {
     g.ysi_filename.yui_ini = OnceLock::from(cfg);
+    g.ysi_filename.yui_xml = OnceLock::new();
 }
 /// Resolves a form's certain JSON-configured ySI tag using the session's cached
 /// configuration snapshot (returns `None` when configuration is unavailable,
@@ -577,29 +591,10 @@ impl CompiledTags {
                         continue;
                     };
                     if mode == 0 && idx <= 255 {
-                        let mut parsed = Vec::new();
-                        let mut all_valid = true;
-                        match form_val {
-                            Json::Array(arr) => {
-                                for v in arr {
-                                    if let Some(local) = parse_local_form(v) {
-                                        parsed.push(FormId(((idx as u32) << 24) | local));
-                                    } else {
-                                        all_valid = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            v => {
-                                if let Some(local) = parse_local_form(v) {
-                                    parsed.push(FormId(((idx as u32) << 24) | local));
-                                } else {
-                                    all_valid = false;
-                                }
-                            }
-                        }
-                        if all_valid {
-                            for fid in parsed {
+                        let forms = form_val.as_array().map_or_else(|| std::slice::from_ref(form_val), Vec::as_slice);
+                        if let Some(parsed) = forms.iter().map(parse_hex_form).collect::<Option<Vec<_>>>() {
+                            for local in parsed.into_iter().filter(|&id| id <= 0x00ff_ffff) {
+                                let fid = FormId(((idx as u32) << 24) | local);
                                 let bucket = by_explicit_form.entry(fid).or_default();
                                 if bucket.last() != Some(&rule_idx) {
                                     bucket.push(rule_idx);
@@ -830,9 +825,14 @@ impl Rule {
             return Match::No;
         };
         let matches = |v: &Json| {
-            let Some(local) = parse_local_form(v) else {
+            let Some(local) = parse_hex_form(v) else {
                 return Match::Unknown;
             };
+            // [design] A load-order byte is outside the explicit local selector's
+            // domain. It cannot match this item or suppress a valid generic rule.
+            if local > 0x00ff_ffff {
+                return Match::No;
+            }
             if index > 255 {
                 return Match::Unknown;
             }
@@ -900,6 +900,10 @@ impl Rule {
 }
 
 pub(crate) fn parse_local_form(v: &Json) -> Option<u32> {
+    parse_hex_form(v).filter(|n| *n <= 0x00ff_ffff)
+}
+
+fn parse_hex_form(v: &Json) -> Option<u32> {
     let text = v.as_str()?;
     u32::from_str_radix(
         text.strip_prefix("0x")
@@ -908,7 +912,6 @@ pub(crate) fn parse_local_form(v: &Json) -> Option<u32> {
         16,
     )
     .ok()
-    .filter(|n| *n <= 0x00ff_ffff)
 }
 
 pub(crate) fn any(values: impl Iterator<Item = Match>) -> Match {

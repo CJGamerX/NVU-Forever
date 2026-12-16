@@ -150,7 +150,13 @@ fn limp(
         let game = &mut rt.game;
         for (rig, mut lo) in &mut actors {
             let id = FormId(rig.reference);
-            let want = LEGS.iter().any(|&c| game.is_crippled(id, c));
+            // A corpse does not limp (#6602: dead ghouls drawn again were set limping).
+            if game.is_dead(id) {
+                continue;
+            }
+            // No limp under Ignore Crippled Limbs (72) [documented: GECK wiki Stats List,
+            // "movement animations and speed are unaffected by having crippled legs"].
+            let want = !game.ignores_crippled_limbs(id) && LEGS.iter().any(|&c| game.is_crippled(id, c));
             // Slower on crippled legs, limping clips or not; given next frame.
             let pace = game.leg_speed_mult(id) as f32;
             if stats.legs.get(&rig.reference).copied().unwrap_or(1.0) != pace {

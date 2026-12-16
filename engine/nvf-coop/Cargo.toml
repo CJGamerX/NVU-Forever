@@ -15,6 +15,8 @@ getrandom = "0.3.4"
 # The co-op crate's notes reach the game's log (Bevy's LogPlugin takes `log` records):
 # the `co-op connect:` line and the online checks' notes. MIT/Apache.
 log = "0.4"
+# Which build this is: a nightly plays co-op only with the same nightly (docs/design/nightly-channel.md §3).
+nvf-build.workspace = true
 # Noise (noise.rs, docs/design/coop-networking.md §4): every co-op packet sealed and
 # authenticated, a key per player. Apache-2.0/MIT.
 snow = "0.10"
@@ -32,13 +34,18 @@ igd-next = { version = "0.18.0", default-features = false, features = ["io_sync"
 # the matchmaking service's client, both sans-IO, from this repository's crates.
 nvf-nat = { path = "../../crates/nvf-nat" }
 nvf-signal = { path = "../../crates/nvf-signal" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
 # The matchmaking service's I/O (signal_io.rs): HTTPS as player reports do it (the
 # system's TLS and certificates, nvforever/Cargo.toml), and its lobby WebSocket the same.
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "native-tls"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 
 [dev-dependencies]
+# The matchmaking service on loopback (the stand-in behind HTTP and WebSocket), for the
+# tests of what a host's game tells it on leaving (stack.rs, #7517). This repository's crate.
+nvf-signal-server = { path = "../../crates/nvf-signal-server" }
 # Arbitrary and mutated bytes against every decoder (src/fuzz.rs, #4948). MIT/Apache.
 proptest = "1"

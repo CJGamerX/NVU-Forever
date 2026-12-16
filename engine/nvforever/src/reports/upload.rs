@@ -1,6 +1,7 @@
 //! Sending reports (player-reports.md §8): at a start, after the main menu shows, a thread
 //! of its own sends what is waiting in `<home>\reports\pending\`, oldest first, at most
-//! [`MAX_PER_START`], and moves what was sent to `reports\sent\` (the last [`KEEP_SENT`]
+//! [`MAX_PER_START`] posts (sessions first, then kept benchmark results: one budget), and
+//! moves what was sent to `reports\sent\` (the last [`KEEP_SENT`]
 //! kept for the player to see). Nothing here blocks a frame, a load or the exit: the
 //! thread is never joined, every request has a [`TIMEOUT`], nothing is retried in the same
 //! run, and being offline is normal and silent (one `info!` line).
@@ -10,7 +11,17 @@
 //! `sent`; refused as malformed or too large (`400`, `413`) or from a deleted install or a
 //! turned-away build (`403`, `410`) deletes it (no retry loop, §5.1); a rate limit or a
 //! server error (`429`, `5xx`) or no answer keeps it for the next start; the kill switch
-//! (`503`, or `kill` in `/v1/config`) stops sending for this run.
+//! (`503`, or `kill` in `/v1/config`, or this build's channel in its `kill_channels`) stops
+//! sending for this run.
+//!
+//! A benchmark result an upload by hand could not send (bench_upload.rs: no answer, `429`,
+//! `5xx`, the server not taking results) waits in `pending` as `benchmark-<time>-<pid>.json`
+//! with the server it was made for beside it (`.endpoint`). Before the server is asked
+//! anything, kept results too old, written under another install ID or with no server
+//! recorded are deleted, and those made for another server are left as they are
+//! (bench_upload.rs `prune_kept`); the rest are sent after the sessions, when `/v1/config`
+//! says `benchmark: true` and no session had to wait or was stopped, within what the
+//! session posts left of [`MAX_PER_START`].
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -147,13 +158,28 @@ pub fn old_sent(dir: &Path, names: &[String], keep: usize) -> Vec<PathBuf> {
 /// The server's `/v1/config` answer, the parts sending needs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ServerConfig {
+    /// The server takes nothing from this build: `kill`, or this build's channel listed in
+    /// `kill_channels` (a bad nightly silenced without touching Stable,
+    /// docs/design/nightly-channel.md §8, #7822).
     pub kill: bool,
     pub sampling: f64,
+    /// `/v1/benchmark` takes results (#5219); a server that does not say takes none.
+    pub benchmark: bool,
 }
 
 pub fn parse_config(body: &[u8]) -> Option<ServerConfig> {
+    parse_config_for(body, nvf_build::channel())
+}
+
+/// [`parse_config`] for a build of `channel`.
+pub fn parse_config_for(body: &[u8], channel: nvf_build::Channel) -> Option<ServerConfig> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    Some(ServerConfig { kill: v["kill"].as_bool().unwrap_or(false), sampling: v["sampling"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0) })
+    let channel_killed = v["kill_channels"].as_array().is_some_and(|l| l.iter().any(|c| c.as_str() == Some(channel.as_str())));
+    Some(ServerConfig {
+        kill: v["kill"].as_bool().unwrap_or(false) || channel_killed,
+        sampling: v["sampling"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0),
+        benchmark: v["benchmark"].as_bool().unwrap_or(false),
+    })
 }
 
 /// Whether a clean session is sent under `sampling` (0..1): decided by its session id, so
@@ -189,7 +215,18 @@ pub fn pid_of(summary: &Path) -> Option<u32> {
 /// `unknown` then, and sending it would report that run as a native crash (#2260). It is
 /// sent at a later start, once it has ended.
 pub fn sendable(p: &Pending, own: u32, running: impl Fn(u32) -> bool) -> bool {
-    pid_of(&p.summary).is_none_or(|pid| pid != own && !running(pid))
+    sendable_file(&p.summary, own, running)
+}
+
+/// [`sendable`] for one file named `<kind>-<time>-<pid>.json` (a kept benchmark result too:
+/// the run that wrote it sends it itself while it lives).
+pub fn sendable_file(file: &Path, own: u32, running: impl Fn(u32) -> bool) -> bool {
+    pid_of(file).is_none_or(|pid| pid != own && !running(pid))
+}
+
+/// Whether a pending file is older than [`MAX_AGE`] (dropped unsent, §8).
+fn too_old(file: &Path) -> bool {
+    std::fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > MAX_AGE)
 }
 
 /// Whether process `pid` is an NVForever run still going (its image name starts with
@@ -243,28 +280,35 @@ fn names_in(dir: &Path) -> Vec<String> {
 
 fn send_all(active: &super::Active, pending: &Path, sent: &Path, pid: u32) {
     let logs = fnv_install::EngineHome::user().map(|h| h.logs());
-    let mut uploads: Vec<Pending> = pending_in(pending, &names_in(pending)).into_iter().filter(|p| sendable(p, pid, still_running)).collect();
+    let names = names_in(pending);
+    let mut uploads: Vec<Pending> = pending_in(pending, &names).into_iter().filter(|p| sendable(p, pid, still_running)).collect();
     // Too old to send: dropped (§8).
     uploads.retain(|p| {
-        let old = std::fs::metadata(&p.summary).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > MAX_AGE);
+        let old = too_old(&p.summary);
         if old {
             p.files().for_each(|f| _ = std::fs::remove_file(f));
         }
         !old
     });
-    if uploads.is_empty() {
+    let (install_id, _) = super::identity(active);
+    let results = super::bench_upload::prune_kept(pending, &names, pid, still_running, too_old, &install_id, &active.endpoint);
+    if uploads.is_empty() && results.is_empty() {
         return;
     }
+    let waiting = uploads.len() + results.len();
     let config = http::get(&format!("{}/v1/config", active.endpoint)).and_then(|(s, b)| (s == 200).then(|| parse_config(&b)).flatten());
     let Some(config) = config else {
-        bevy::log::info!("reports: the server could not be reached; {} report(s) wait for a later start", uploads.len());
+        bevy::log::info!("reports: the server could not be reached; {waiting} report(s) wait for a later start");
         return;
     };
     if config.kill {
-        bevy::log::info!("reports: the server is not taking reports now; {} wait", uploads.len());
+        bevy::log::info!("reports: the server is not taking reports now; {waiting} wait");
         return;
     }
+    let mut stopped = false;
     let mut sent_n = 0;
+    // One budget for the start: the posts the sessions did not make go to the kept results.
+    let mut session_posts = 0;
     for p in uploads.into_iter().take(MAX_PER_START) {
         let p = match &logs {
             Some(l) => super::finish_earlier(&p.summary, l).unwrap_or(p),
@@ -303,6 +347,7 @@ fn send_all(active: &super::Active, pending: &Path, sent: &Path, pid: u32) {
         let path = if is_crash(&end) { "/v1/crash" } else { "/v1/session" };
         let (_, token) = super::identity(active);
         let status = http::post(&format!("{}{path}", active.endpoint), &body, &ctype, &token);
+        session_posts += 1;
         let name = p.summary.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         match outcome(status) {
             Outcome::Sent => {
@@ -320,20 +365,38 @@ fn send_all(active: &super::Active, pending: &Path, sent: &Path, pid: u32) {
             }
             Outcome::Keep => {
                 bevy::log::info!("reports: {name} not sent ({}); kept for a later start", status.map_or("no answer".to_string(), |s| s.to_string()));
+                stopped = true;
                 break;
             }
             Outcome::Stop => {
                 bevy::log::info!("reports: the server is not taking reports now");
+                stopped = true;
                 break;
             }
         }
     }
-    for f in old_sent(sent, &names_in(sent), KEEP_SENT) {
+    if !results.is_empty() {
+        if results_go(&config, stopped) {
+            let (_, token) = super::identity(active);
+            sent_n += super::bench_upload::resend(&active.endpoint, &token, &results, sent, MAX_PER_START.saturating_sub(session_posts), http::post_for);
+        } else {
+            bevy::log::info!("reports: {} benchmark result(s) wait for a later start", results.len());
+        }
+    }
+    let sent_names = names_in(sent);
+    for f in old_sent(sent, &sent_names, KEEP_SENT).into_iter().chain(super::bench_upload::old_sent(sent, &sent_names, KEEP_SENT)) {
         let _ = std::fs::remove_file(f);
     }
     if sent_n > 0 {
         bevy::log::info!("reports: {sent_n} report(s) sent");
     }
+}
+
+/// Whether kept benchmark results are sent at this start: the server takes them
+/// (`benchmark: true`, no `kill`) and no session had to wait or was stopped (a `429`, no
+/// answer, a `503`: the results would meet the same).
+pub fn results_go(config: &ServerConfig, sessions_stopped: bool) -> bool {
+    !sessions_stopped && !config.kill && config.benchmark
 }
 
 /// HTTP through the system's TLS and certificates (Windows: SChannel; elsewhere the
@@ -345,6 +408,12 @@ fn send_all(active: &super::Active, pending: &Path, sent: &Path, pid: u32) {
 pub(crate) mod http {
     use super::TIMEOUT;
 
+    /// Every request says the build's channel (`stable` / `nightly`), so the server can refuse
+    /// a switched-off channel before reading the body (NVForever-Data `docs/wire-format.md`).
+    fn channel() -> &'static str {
+        nvf_build::channel().as_str()
+    }
+
     fn agent() -> ureq::Agent {
         let tls = ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).root_certs(ureq::tls::RootCerts::PlatformVerifier).build();
         ureq::Agent::config_builder().tls_config(tls).timeout_global(Some(TIMEOUT)).http_status_as_error(false).user_agent(concat!("NVForever/", env!("CARGO_PKG_VERSION"))).build().into()
@@ -352,20 +421,20 @@ pub(crate) mod http {
 
     /// (status, body), or `None` without an answer.
     pub fn get(url: &str) -> Option<(u16, Vec<u8>)> {
-        let mut r = agent().get(url).header("X-NVF-Build", env!("CARGO_PKG_VERSION")).call().ok()?;
+        let mut r = agent().get(url).header("X-NVF-Build", env!("CARGO_PKG_VERSION")).header("X-NVF-Channel", channel()).call().ok()?;
         let status = r.status().as_u16();
         Some((status, r.body_mut().with_config().limit(64 * 1024).read_to_vec().unwrap_or_default()))
     }
 
     /// `DELETE` with the install's token (§5.1); the status, or `None` without an answer.
     pub fn delete(url: &str, delete_token: &str) -> Option<u16> {
-        agent().delete(url).header("X-NVF-Build", env!("CARGO_PKG_VERSION")).header("X-NVF-Delete-Token", delete_token).call().ok().map(|r| r.status().as_u16())
+        agent().delete(url).header("X-NVF-Build", env!("CARGO_PKG_VERSION")).header("X-NVF-Channel", channel()).header("X-NVF-Delete-Token", delete_token).call().ok().map(|r| r.status().as_u16())
     }
 
     /// `POST` returning the answer's body too (a hand report's reference, form.rs); the
     /// delete token only with an install ID.
     pub fn post_for(url: &str, body: &[u8], content_type: &str, delete_token: Option<&str>) -> Option<(u16, Vec<u8>)> {
-        let mut req = agent().post(url).header("X-NVF-Build", env!("CARGO_PKG_VERSION"));
+        let mut req = agent().post(url).header("X-NVF-Build", env!("CARGO_PKG_VERSION")).header("X-NVF-Channel", channel());
         if let Some(t) = delete_token {
             req = req.header("X-NVF-Delete-Token", t);
         }
@@ -378,6 +447,7 @@ pub(crate) mod http {
         agent()
             .post(url)
             .header("X-NVF-Build", env!("CARGO_PKG_VERSION"))
+            .header("X-NVF-Channel", channel())
             .header("X-NVF-Delete-Token", delete_token)
             .content_type(content_type)
             .send(body)
@@ -487,6 +557,8 @@ mod tests {
         assert_eq!(http::delete(&format!("{url}/v1/install/abc"), "tok-2"), Some(202));
         let got: Vec<String> = served.join().unwrap().into_iter().map(|r| r.to_ascii_lowercase()).collect();
         assert!(got[0].starts_with("get /v1/config ") && got[0].contains("x-nvf-build:"), "{}", got[0]);
+        let says_channel = format!("x-nvf-channel: {}", nvf_build::channel().as_str());
+        assert!(got.iter().all(|r| r.contains(&says_channel)), "#7822: every request says its channel: {got:?}");
         assert!(got[1].starts_with("post /v1/session ") && got[1].contains("x-nvf-delete-token: tok-1") && got[1].ends_with("the body"), "{}", got[1]);
         assert!(got[2].starts_with("post /v1/report ") && !got[2].contains("x-nvf-delete-token") && got[2].ends_with("by hand"), "{}", got[2]);
         assert!(got[3].starts_with("delete /v1/install/abc ") && got[3].contains("x-nvf-delete-token: tok-2"), "{}", got[3]);
@@ -497,12 +569,39 @@ mod tests {
 
     #[test]
     fn the_server_config_and_sampling() {
-        assert_eq!(parse_config(br#"{"kill":true,"sampling":0.5}"#), Some(ServerConfig { kill: true, sampling: 0.5 }));
-        assert_eq!(parse_config(br#"{}"#), Some(ServerConfig { kill: false, sampling: 1.0 }));
+        assert_eq!(parse_config(br#"{"kill":true,"sampling":0.5}"#), Some(ServerConfig { kill: true, sampling: 0.5, benchmark: false }));
+        assert_eq!(parse_config(br#"{}"#), Some(ServerConfig { kill: false, sampling: 1.0, benchmark: false }));
+        assert!(parse_config(br#"{"benchmark":true}"#).is_some_and(|c| c.benchmark), "#5219: the route's switch");
+    }
+
+    /// #7822: `kill_channels` silences one channel; plain `kill` still silences every build,
+    /// and a server that predates the field leaves both sending.
+    #[test]
+    fn a_channel_kill_silences_only_that_channel() {
+        use nvf_build::Channel::{Nightly, Stable};
+        let killed = |body: &[u8], ch| parse_config_for(body, ch).map(|c| c.kill);
+        let nightly_off = br#"{"kill":false,"kill_channels":["nightly"]}"#;
+        assert_eq!((killed(nightly_off, Nightly), killed(nightly_off, Stable)), (Some(true), Some(false)));
+        let stable_off = br#"{"kill_channels":["stable"]}"#;
+        assert_eq!((killed(stable_off, Nightly), killed(stable_off, Stable)), (Some(false), Some(true)));
+        let all = br#"{"kill":true,"kill_channels":[]}"#;
+        assert_eq!((killed(all, Nightly), killed(all, Stable)), (Some(true), Some(true)));
+        assert_eq!((killed(br#"{"kill":false}"#, Nightly), killed(br#"{"kill_channels":"nightly"}"#, Nightly)), (Some(false), Some(false)), "no list, or not a list");
         let s = br#"{"session_id":"9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"}"#;
         assert!(sampled_in(s, 1.0));
         assert!(!sampled_in(s, 0.0));
         assert_eq!(sampled_in(s, 0.5), sampled_in(s, 0.5), "the same answer every time");
+    }
+
+    /// #5090: kept benchmark results go only when the server takes them and the sessions
+    /// went through.
+    #[test]
+    fn kept_results_go_only_when_the_server_takes_them() {
+        let takes = ServerConfig { kill: false, sampling: 1.0, benchmark: true };
+        assert!(results_go(&takes, false));
+        assert!(!results_go(&takes, true), "a session had to wait or was stopped");
+        assert!(!results_go(&ServerConfig { benchmark: false, ..takes }, false), "benchmark: false");
+        assert!(!results_go(&ServerConfig { kill: true, ..takes }, false), "kill");
     }
 
     #[test]

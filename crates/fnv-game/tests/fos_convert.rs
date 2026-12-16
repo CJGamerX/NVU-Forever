@@ -81,6 +81,8 @@ const WEAP2_ID: u32 = 0x0000_08DF;
 const AMMO2_ID: u32 = 0x0000_08E0;
 const MESG_RENAME_ID: u32 = 0x0000_08E1;
 const DEST_MID_REF: u32 = 0x0000_08E2;
+/// A second "Start game enabled" quest, which the v4 save stops (#5686).
+const STOPPED_QUEST_ID: u32 = 0x0000_08E3;
 
 struct Fixture {
     data: GameData,
@@ -142,7 +144,14 @@ fn fixture() -> Fixture {
         &[
             sub(b"EDID", z("OwnTestQuest")),
             sub(b"SCRI", SCRIPT_ID.to_le_bytes().to_vec()),
+            sub(b"DATA", [vec![fnv_game::quest::START_GAME_ENABLED, 0, 0, 0], 0.0f32.to_le_bytes().to_vec()].concat()),
         ],
+    );
+    let stopped_quest = record(
+        b"QUST",
+        0,
+        STOPPED_QUEST_ID,
+        &[sub(b"EDID", z("OwnStoppedQuest")), sub(b"DATA", [vec![fnv_game::quest::START_GAME_ENABLED, 0, 0, 0], 0.0f32.to_le_bytes().to_vec()].concat())],
     );
     let item = record(
         b"MISC",
@@ -575,7 +584,7 @@ fn fixture() -> Fixture {
         tes4(),
         top(b"GLOB", &globals),
         top(b"SCPT", &scripts_all),
-        top(b"QUST", &quest),
+        top(b"QUST", &[quest, stopped_quest].concat()),
         top(b"MISC", &item),
         top(b"ARMO", &armor),
         top(b"WEAP", &[weap, weap2].concat()),
@@ -1139,7 +1148,9 @@ fn malformed_truncated_and_unknown_extra_data_are_handled_without_panicking() {
     };
     let converted = convert_fos(&fos, &f.data, &f.forms, &f.refs, &opts).unwrap();
     assert!(converted.shot.is_empty());
-    assert!(converted.report.skipped.contains_key("player_inventory: not read (missing player record or unmapped layout)"));
+    // The skip names why the inventory was not read (#6235): here the unknown extra type.
+    let why = converted.report.skipped.keys().find(|k| k.starts_with("player_inventory: not read, inventory and perks not carried over: "));
+    assert!(why.is_some_and(|k| k.to_lowercase().contains("0xfe")), "{:?}", converted.report.skipped);
     assert!(!converted.report.hypothesis_fields.contains_key("player_item_conditions (extra 0x25) [hypothesis]"));
     assert!(!converted.report.hypothesis_fields.contains_key("player_equipped (extra 0x16) [hypothesis]"));
     assert!(!converted.report.hypothesis_fields.contains_key("thumbnail_rgb_order (header screenshot) [hypothesis]"));
@@ -2103,13 +2114,25 @@ fn v2_player_skills_limbs_perks_companions_world_and_radio_round_trip() {
     assert_eq!(pe.av_damage.get(&12), Some(&15.0));
     assert_eq!(pe.av_damage.get(&26), Some(&30.0));
     assert_eq!(pe.av_damage.get(&16), Some(&40.0));
-    assert_eq!(pe.actor_values.get(&54), Some(&120.0));
-    assert_eq!(pe.actor_values.get(&73), Some(&200.0));
-    assert_eq!(pe.actor_values.get(&74), Some(&150.0));
-    assert_eq!(pe.actor_values.get(&75), Some(&100.0));
+    assert_eq!(pe.av_damage.get(&54), Some(&120.0));
+    assert_eq!(pe.av_damage.get(&73), Some(&200.0));
+    assert_eq!(pe.av_damage.get(&74), Some(&150.0));
+    assert_eq!(pe.av_damage.get(&75), Some(&100.0));
+    assert!(!pe.actor_values.contains_key(&54));
+    assert!(!pe.actor_values.contains_key(&73));
+    assert!(!pe.actor_values.contains_key(&74));
+    assert!(!pe.actor_values.contains_key(&75));
     assert_eq!(restored.world.peek(FormId::PLAYER_REF).unwrap().scale, Some(1.05));
     assert_eq!(pe.factions.get(&FormId(FACT_A)), Some(&2));
     assert_eq!(pe.factions.get(&FormId(FACT_B)), Some(&-1));
+    // Verify RestoreAV drains FOS-imported growing meters from av_damage while GetBaseAV stays 0.
+    assert_eq!(fnv_game::functions::actor_value(&mut restored, FormId::PLAYER_REF, 54).unwrap(), 120.0);
+    assert_eq!(fnv_game::functions::actor_value(&mut restored, FormId::PLAYER_REF, 73).unwrap(), 200.0);
+    fnv_game::functions::restore_actor_value_damage(&mut restored, FormId::PLAYER_REF, 54, 120.0);
+    fnv_game::functions::restore_actor_value_damage(&mut restored, FormId::PLAYER_REF, 73, 200.0);
+    assert_eq!(fnv_game::functions::actor_value(&mut restored, FormId::PLAYER_REF, 54).unwrap(), 0.0);
+    assert_eq!(fnv_game::functions::actor_value(&mut restored, FormId::PLAYER_REF, 73).unwrap(), 0.0);
+    assert_eq!(fnv_game::functions::actor_value_parts(&mut restored, FormId::PLAYER_REF, 54).unwrap()[0], 0.0);
     assert_eq!(restored.player.skill_points.get(&38), Some(&25.0));
     assert_eq!(restored.player.skill_points.get(&43), Some(&18.0));
     assert_eq!(restored.player.perks.get(&FormId(PERK_ID)), Some(&2));
@@ -2968,7 +2991,8 @@ fn v3_havok_terminals_destructibles_limbs_ash_packages_avs_created_actors_pgre_t
     assert!(comp_ex.talked_to_pc);
     assert_eq!(comp_ex.current_package, Some(FormId(PACK_ID)));
     assert_eq!(comp_ex.av_damage.get(&16), Some(&25.0));
-    assert_eq!(comp_ex.actor_values.get(&54), Some(&140.0));
+    assert_eq!(comp_ex.av_damage.get(&54), Some(&140.0));
+    assert!(!comp_ex.actor_values.contains_key(&54));
     assert_eq!(comp_ex.av_permanent.get(&5), Some(&4.0));
     // BUG #16: bit-20 AV1 active modifiers (18, 41) must NOT be double-counted into av_permanent!
     assert!(!comp_ex.av_permanent.contains_key(&18));
@@ -3193,6 +3217,7 @@ fn v4_hotkeys_chosen_ammo_active_effects_mid_low_avs_created_ref_vars_and_factio
         DOOR_REF,       // 17
         DOOR_SCRIPT_ID, // 18
         FACT_A,         // 19
+        STOPPED_QUEST_ID, // 20
     ];
 
     let mut h = Build { b: Vec::new() };
@@ -3313,6 +3338,10 @@ fn v4_hotkeys_chosen_ammo_active_effects_mid_low_avs_created_ref_vars_and_factio
     let mut q = Build { b: Vec::new() };
     q.vs(1).bar().u32(0x8000_0002).bar().r(12).bar().vs(0).bar().vs(0).bar();
     push_record(&mut b, 16, 1 << 30, TYPE_QUST, &q.b);
+    // 5b. Start-game-enabled STOPPED_QUEST_ID, its flags changed to not running (#5686).
+    let mut sq = Build { b: Vec::new() };
+    sq.u8(0x00).bar();
+    push_record(&mut b, 20, 1 << 1, TYPE_QUST, &sq.b);
 
     // 6. Door REFR with 0x0D ref var 2 (rLinker) pointing to created 0xFF00_0302 (r(14))
     let mut dr = Build { b: Vec::new() };
@@ -3336,7 +3365,7 @@ fn v4_hotkeys_chosen_ammo_active_effects_mid_low_avs_created_ref_vars_and_factio
     b.extend(0u32.to_le_bytes());
     let tail = b.len();
     b.extend([5, 0, 0, 0, 0, 0, 0, 0, BAR]);
-    let table = [fid, tail, g1, cf, g2, 0, 1, 8].map(|v| v as u32);
+    let table = [fid, tail, g1, cf, g2, 0, 1, 9].map(|v| v as u32);
     for (i, v) in table.iter().enumerate() {
         b[table_at + 4 * i..table_at + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
     }
@@ -3403,7 +3432,8 @@ fn v4_hotkeys_chosen_ammo_active_effects_mid_low_avs_created_ref_vars_and_factio
     let comp_ex = restored.extra.get(&FormId(COMPANION_REF)).unwrap();
     assert_eq!(comp_ex.current_package, Some(FormId(PACK_ID)));
     assert_eq!(comp_ex.av_damage.get(&16), Some(&30.0));
-    assert_eq!(comp_ex.actor_values.get(&54), Some(&55.0));
+    assert_eq!(comp_ex.av_damage.get(&54), Some(&55.0));
+    assert!(!comp_ex.actor_values.contains_key(&54));
     let npc_ex = restored.extra.get(&FormId(NPC_REF)).unwrap();
     assert_eq!(npc_ex.av_damage.get(&16), Some(&15.0));
     assert_eq!(npc_ex.av_permanent.get(&18), Some(&22.0));
@@ -3413,6 +3443,10 @@ fn v4_hotkeys_chosen_ammo_active_effects_mid_low_avs_created_ref_vars_and_factio
     let dyn_achr = FormId(FormId::FIRST_DYNAMIC.0 + 1);
     let q_inst = restored.instances.get(&InstKey::Quest { quest: FormId(QUEST_ID) }).unwrap();
     assert_eq!(q_inst.vars.get(&2), Some(&Value::Ref(dyn_ref.0)));
+    // A start-game-enabled quest whose record carries no flags runs, as in the original;
+    // one whose flags the save changed to not running stays stopped (#5686).
+    assert!(restored.quests[&FormId(QUEST_ID)].running, "a start-game-enabled quest with no saved flags runs");
+    assert!(!restored.quests[&FormId(STOPPED_QUEST_ID)].running, "a quest the save stopped stays stopped");
     let dr_inst = restored.instances.get(&InstKey::Ref { reference: FormId(DOOR_REF) }).unwrap();
     assert_eq!(dr_inst.vars.get(&2), Some(&Value::Ref(dyn_achr.0)));
 

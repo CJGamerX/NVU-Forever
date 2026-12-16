@@ -171,6 +171,13 @@ pub struct Attacker {
     /// actor-values.md §4); 0 for everyone else. Not part of any report.
     #[serde(skip)]
     pub nerve: f32,
+    /// A creature's own blow (its CREA DATA Damage as the weapon's damage): an unarmed
+    /// blow without the UnarmedDamage actor value, neither its base from the Unarmed
+    /// skill nor its modifiers [observed: issue #7420's capture of 2026-12-11, a coyote's
+    /// 15 with UnarmedDamage 0 and 50 alike; docs/spec-notes/combat-rules.md §10.2].
+    /// Not part of any report.
+    #[serde(skip)]
+    pub creature: bool,
 }
 
 impl Default for Attacker {
@@ -187,6 +194,7 @@ impl Default for Attacker {
             sneaking: false,
             in_vats: false,
             nerve: 0.0,
+            creature: false,
         }
     }
 }
@@ -290,8 +298,16 @@ impl Damage {
     /// and GetHitHealthDamage, docs/handoff/observer-jip-audit-2026-10-25.md §3.6, guns;
     /// melee: two machete hits did not fit]. A Limb Dmg Mult of 0 deals none.
     pub fn limb_damage(&self, limb_dmg_mult: f32) -> f32 {
-        let unscaled = if self.part_mult > 0.0 { self.dealt / self.part_mult } else { self.dealt };
-        (unscaled * limb_dmg_mult.max(0.0)).max(0.0)
+        (self.through_armour() * limb_dmg_mult.max(0.0)).max(0.0)
+    }
+
+    /// The health damage dealt without the body part's damage multiplier: the hit's
+    /// damage after DT and DR (and the armour floor). The armour's wear is taken from it
+    /// (`condition::armor_wear`): a head hit wore the helmet as much as a body hit wore
+    /// the body armour, although it dealt twice the Health damage [observed: batch o41,
+    /// #7739, campaign o41_armor_wear].
+    pub fn through_armour(&self) -> f32 {
+        if self.part_mult > 0.0 { self.dealt / self.part_mult } else { self.dealt }
     }
 }
 
@@ -315,8 +331,9 @@ pub fn skill_bonus(r: &Rules, skill: f32) -> f32 {
 pub use fnv_sim::inventory::{condition_mult, CONDITION_DAMAGE_PENALTY, CONDITION_DAMAGE_THRESHOLD};
 
 /// The MeleeDamage actor value's base: Strength × mult + offset [documented].
+/// Rounded down [observed: o43a, 2026-12-13, #4363: Strength 3 reads 1, Strength 10 reads 5].
 pub fn melee_damage_av(r: &Rules, strength: f32) -> f32 {
-    r.melee_damage_strength_mult * (r.melee_damage_strength_offset + strength)
+    (r.melee_damage_strength_mult * (r.melee_damage_strength_offset + strength)).floor()
 }
 
 /// The UnarmedDamage actor value's base [documented].
@@ -355,6 +372,7 @@ pub fn hit(
     let base = match kind {
         AttackKind::Gun => weapon_base * cond * skill_bonus(r, a.skill) / n,
         AttackKind::Melee => weapon_base * cond * skill_bonus(r, a.skill) + melee_damage_av(r, a.strength) + a.melee_damage_bonus + arm,
+        AttackKind::Unarmed if a.creature => weapon_base * cond + arm,
         AttackKind::Unarmed => weapon_base * cond + unarmed_damage_av(r, a.unarmed_skill) + a.unarmed_damage_bonus + arm,
     };
     let base = (base * h.power.max(0.0)).max(0.0);
@@ -397,17 +415,25 @@ pub fn hit(
     };
     // DR cuts every weapon's hit, a laser's and a plasma rifle's too [observed, §4].
     let dr = if ignores_armour { 0.0 } else { apply_effects(target.dr * armour, h.ammo_effects, "DR Mod").clamp(0.0, r.max_armor_rating) };
-    // A damage type other than DR: the target's value of that resistance cuts the hit as
-    // well, under the same cap (docs/spec-notes/weapon-data-fields.md §3) [hypothesis].
-    let resist = if ignores_armour || resistance_of(w).is_none() { 0.0 } else { target.resist.clamp(0.0, r.max_armor_rating) };
-    // DT subtracts, DR scales what is left; the hit never deals less than the floor's
-    // share of its damage before the ammunition's Damage Mod, and DR does not cut the
-    // floor; the body part's multiplier comes last, on what armour let through
-    // [observed 2026-11-21, docs/spec-notes/damage-armour.md §1-2].
-    let through = (raw - dt) * (1.0 - dr / 100.0) * (1.0 - resist / 100.0);
+    // A named damage-type resistance other than DR (EMP, Fire, Poison, Energy, Electric):
+    // scales post-armour damage up to full immunity (100%), bypassing fMaxArmorRating (85%)
+    // and the normal DT/DR 20% floor, and is not bypassed by "Ignores Normal Weapon
+    // Resistance" [observed 2026-12-07: tools/capture/nvse/catalogs/wave6d14_named_resist_cap.json,
+    // w6d14_named_resist_cap & w6d14_energy_resist_cap; docs/spec-notes/weapon-data-fields.md §3].
+    let resist = if resistance_of(w).is_none() { 0.0 } else { target.resist.clamp(0.0, 100.0) };
+    // DT subtracts, DR scales what is left; normal armour (DT + DR) never deals less than
+    // the floor's share of its damage before the ammunition's Damage Mod, and DR does not
+    // cut the floor [observed 2026-11-21, docs/spec-notes/damage-armour.md §1-2; observed:
+    // w6d6_02_pure_dr_85_floor_and_armour_penetrated]. Named resistance applies after the
+    // armour floor so >= 100% resistance deals 0 damage and `armour_penetrated` is false
+    // (`ap100=0` at DT=0, DR=0, Resist=100 in unpatched FNV with `bIgnoreDTDRFix=0`)
+    // [observed 2026-12-07: w6d14_named_resist_cap, w6d14_energy_resist_cap]. The body
+    // part's multiplier comes last.
+    let through_armour = (raw - dt) * (1.0 - dr / 100.0);
     let floor = before_ammo * t.dt_floor;
-    let armour_penetrated = !target.child && !miss && through > floor;
-    let dealt = if target.child || miss { 0.0 } else { through.max(floor) * part_mult };
+    let armour_penetrated = !target.child && !miss && resist < 100.0 && through_armour > floor;
+    let after_resist = through_armour.max(floor) * (1.0 - resist / 100.0);
+    let dealt = if target.child || miss { 0.0 } else { after_resist * part_mult };
     Damage { kind, base, modified, sneak_mult, part_mult, crit_chance, critical, crit_bonus, raw, dt, dr, dealt, armour_penetrated, miss }
 }
 

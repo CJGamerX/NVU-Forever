@@ -162,7 +162,7 @@ fn host_quest_notices(def: Option<&fnv_game::quest::QuestDef>, old: Option<&Host
         };
         let text = def.objectives.get(i).and_then(|o| o.text.as_deref()).map(str::trim).unwrap_or("");
         if tell && !text.is_empty() {
-            objectives.push(Objective { quest: n.quest.0, text: text.to_string(), completed: done });
+            objectives.push(Objective { quest: n.quest.0, index: *i, text: text.to_string(), completed: done });
         }
     }
     if !objectives.is_empty() {
@@ -230,6 +230,15 @@ fn send_out(coop: &mut Coop, p: &mut CoopProgress) {
     }
 }
 
+/// The host's players' stand-in actors by player id (none on a guest or alone, nor for a
+/// player with no actor yet).
+fn stand_ins(host: bool, peers: impl Iterator<Item = (u8, Option<FormId>)>) -> std::collections::BTreeMap<u8, FormId> {
+    if !host {
+        return Default::default();
+    }
+    peers.filter_map(|(id, a)| Some((id, a?))).collect()
+}
+
 /// Each frame: the mailbox between the link and `nvf_play::coop_progress` (module notes).
 pub(super) fn progress(
     mut coop: ResMut<Coop>,
@@ -248,10 +257,17 @@ pub(super) fn progress(
     };
     p.role = role;
     p.my_id = coop.link.as_ref().and_then(Link::id);
+    // The host's proven key (a join by online code), whose sync choice this guest keeps.
+    p.host_key = if role == Role::Guest { coop.control.as_ref().and_then(|c| c.host_key()).map(|k| k.iter().map(|b| format!("{b:02x}")).collect()) } else { None };
     // Who is here, who is heard from now, and their names (the host's catch-up for a
     // player that drops and comes back, `nvf_play::coop_progress::Returns`).
     p.present = coop.peers.keys().copied().collect();
     p.connected = coop.peers.iter().filter(|(_, q)| !q.lost).map(|(id, _)| *id).collect();
+    // The host: each player's stand-in actor in this world, which the kill, hit and stage
+    // credits are addressed by. Without it every guest credit is dropped (no kill XP for a
+    // guest) and no stage offer reaches a guest.
+    p.peer_actors = stand_ins(role == Role::Host, coop.peers.iter().map(|(&id, q)| (id, q.actor)));
+    p.peer_spots = if role == Role::Host { coop.peers.iter().filter_map(|(&id, q)| q.newest().map(|s| (id, (space_of(s.place), s.feet)))).collect() } else { Default::default() };
     // Kept after a player leaves: its drop is told by its name, not "Player 2".
     let names: Vec<(u8, String)> = coop.peers.iter().map(|(id, q)| (*id, label(*id, &q.name))).collect();
     p.peer_names.extend(names);
@@ -274,7 +290,9 @@ pub(super) fn progress(
             // The host's quest messages, once this game's scripts are there to name them.
             if let Some(told) = coop.progress.quest_untold.take() {
                 let new = coop.progress.host_quest.as_ref();
-                for n in host_quest_notices(new.and_then(|n| g.data.quests.get(&n.quest)), told.as_ref(), new) {
+                let notices = host_quest_notices(new.and_then(|n| g.data.quests.get(&n.quest)), told.as_ref(), new);
+                // Not what the story's lines showed already (`story::untold`).
+                for n in super::story::untold(&mut coop.story.told, new.map_or(0, |n| n.quest.0), notices) {
                     info!("co-op: the host's quest: {}", nvf_play::quest_messages::describe(&n));
                     if let Some(l) = quest_lines.as_deref_mut() {
                         l.push(n);
@@ -321,6 +339,16 @@ mod tests {
         for p in all {
             assert_eq!(net_of(shared_of(p.clone())), p);
         }
+    }
+
+    #[test]
+    fn the_host_addresses_credits_by_each_players_stand_in() {
+        let peers = || [(0u8, Some(FormId(0x301))), (1, None), (2, Some(FormId(0x302)))].into_iter();
+        let m = stand_ins(true, peers());
+        assert_eq!(m.get(&0), Some(&FormId(0x301)));
+        assert_eq!(m.get(&1), None);
+        assert_eq!(m.get(&2), Some(&FormId(0x302)));
+        assert!(stand_ins(false, peers()).is_empty());
     }
 
     #[test]
