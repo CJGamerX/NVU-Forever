@@ -230,7 +230,7 @@ fn plugin_bytes() -> Vec<u8> {
         record(b"NPC_", id, &subs)
     };
     let npcs = cat(&[
-        &npc(BASE, "Base", 0, 0, vec![cnto(OUTFIT), cnto(ARMOR), cnto(GLOVES), sub(b"PNAM", fid(BEARD)), sub(b"HNAM", fid(HAIR))]),
+        &npc(BASE, "Base", 0, 0, vec![cnto(OUTFIT), cnto(ARMOR), cnto(GLOVES), sub(b"PNAM", fid(BEARD)), sub(b"HNAM", fid(HAIR)), sub(b"NAM6", 1.05f32.to_le_bytes().to_vec())]),
         &npc(HATTED, "Hatted", 0, 0, vec![cnto(COWBOY_HAT), sub(b"HNAM", fid(HAIR))]),
         &npc(HELMETED, "Helmeted", 0, 0, vec![cnto(HELMET), sub(b"PNAM", fid(BEARD)), sub(b"HNAM", fid(HAIR))]),
         &npc(WIGGED, "Wigged", 0, 0, vec![cnto(WIG), sub(b"HNAM", fid(HAIR))]),
@@ -242,7 +242,7 @@ fn plugin_bytes() -> Vec<u8> {
             "Templated",
             1,
             template::TRAITS | template::MODEL_ANIMATION,
-            vec![sub(b"TPLT", fid(LEVELED)), cnto(WIG)],
+            vec![sub(b"TPLT", fid(LEVELED)), cnto(WIG), sub(b"NAM6", 0.9f32.to_le_bytes().to_vec())],
         ),
         &record(b"NPC_", MARKER, &[sub(b"EDID", z("Marker")), sub(b"MODL", z("marker_creature.nif")), acbs(0, 0), sub(b"RNAM", fid(RACE))]),
     ]);
@@ -423,6 +423,13 @@ fn the_first_person_arms_wear_a_fist_weapons_only_model() {
     assert!(first_person::wears_weapon_addons_of(&f.actors, &gloves));
     assert!(!first_person::model_is_own_addon(&f.actors, &f.actors.weapons[&FormId(POWER_FIST)]));
     assert!(!first_person::wears_weapon_addons_of(&f.actors, &f.actors.weapons[&FormId(POWER_FIST)]));
+    // Any view's model is judged the same way (the third-person body and NPCs, #6595):
+    // the addon's model, spelt with other case, slashes and a `meshes\` prefix, is it;
+    // the power fist's rigid model and another path are not.
+    assert!(first_person::is_own_addon_model(&f.actors, &gloves, r"meshes\weapons\hand2hand\bladedguantlet.nif"));
+    let fist = &f.actors.weapons[&FormId(POWER_FIST)];
+    assert!(!first_person::is_own_addon_model(&f.actors, fist, fist.model.as_deref().unwrap()));
+    assert!(!first_person::is_own_addon_model(&f.actors, &gloves, "Weapons/Hand2Hand/Other.NIF"));
     let r = Resolver { actors: &f.actors, forms: &f.forms };
     // (the first-person rig's parts, the addons it wears)
     let first = |wearing: &[u32]| {
@@ -485,6 +492,9 @@ fn templates_follow_their_groups() {
     assert_eq!(a.worn, vec![FormId(WIG)]);
     assert!(roles(&a).contains(&"head_part beard.nif".to_string()));
     assert!(roles(&a).iter().all(|p| !p.starts_with("hair")));
+    // Height (NAM6) is on the Traits tab: BASE's, not its own 0.9 (#7380).
+    assert_eq!(a.height, f64::from(1.05f32));
+    assert_eq!(r.resolve(FormId(BASE), FormId(0x906)).unwrap().height, f64::from(1.05f32));
 }
 
 #[test]

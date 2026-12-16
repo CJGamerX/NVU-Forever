@@ -63,6 +63,43 @@ pub struct AuxTimer {
     pub in_frames: bool,
 }
 
+fn default_aux_timer_flags() -> u32 {
+    7
+}
+
+/// Whether a ShowOff aux timer name is save-persistent (savebaked): plain private
+/// (`"name"`) and `_`-prefixed public (`"_name"`) timers are saved with the game, while
+/// `*`-prefixed temporary timers (`"*name"`, `"*_name"`) are not saved [documented: GECK
+/// Wiki `AuxTimerStart` (ShowOff 1.55, <https://geckwiki.com/index.php?title=AuxTimerStart>)
+/// and `Auxiliary Variables` (<https://geckwiki.com/index.php?title=Auxiliary_Variables>),
+/// where `*`-prefixed temporary names do not save with the game; no ShowOff DLL or source
+/// consulted].
+pub fn is_persistent_aux_timer(name: &str) -> bool {
+    !name.starts_with('*')
+}
+
+/// Snapshot of one persistent ShowOff aux timer for `GameSnapshot::aux_timers`,
+/// re-anchored to the restored game clock (`Game::time`) or frame counter
+/// (`Jip2State::aux_timer_frames`) on load [design].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SavedAuxTimer {
+    pub owner: FormId,
+    pub name: String,
+    /// Remaining countdown (seconds if `flags & 4 != 0`, frames if `flags & 4 == 0`) at save time.
+    pub remaining: f64,
+    /// Original countdown passed to `AuxTimerStart`.
+    pub countdown: f64,
+    /// Original flags passed to `AuxTimerStart` (default `7`: bit `4` selects seconds vs frames).
+    #[serde(default = "default_aux_timer_flags")]
+    pub flags: u32,
+    /// Whether `AuxTimerPaused` was active at save time.
+    #[serde(default)]
+    pub paused: bool,
+    /// Originating plugin (lower case) for `ClearShowoffSavedData`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plugin: String,
+}
+
 impl AuxTimer {
     /// Remaining countdown (seconds or frames) at clock value `now`.
     pub fn left(&self, now: f64) -> f64 {
@@ -139,6 +176,8 @@ impl Game<'_> {
     /// 2026-11-24, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, probes
     /// `w4c_a02_set_in_chargen_menus`, `w4c_a02_chargen_all_menus`, `w4c_a02b_set_in_chargen_xp`
     /// (`wave4c_extenders.json`), and `w4d_01_tagskills_chargen` (`wave4d_extenders.json`)].
+    /// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+    /// contested-rule: is-in-chargen [observed: w4c_a02_set_in_chargen_menus, w4c_a02_chargen_all_menus, w4c_a02b_set_in_chargen_xp, w4d_01_tagskills_chargen] [hypothesis: the new game's own character creation]
     pub fn is_in_chargen(&self) -> bool {
         use crate::game::menus;
         self.menu_open(menus::TAG_SKILLS)
@@ -237,7 +276,84 @@ impl Game<'_> {
         for k in done {
             self.jip2.timers.remove(&k);
             self.showoff.countdowns.remove(&k);
+            self.showoff.timer_mods.remove(&k);
             self.aux_timer_stopped(k.0, &k.1);
+        }
+    }
+
+    /// Snapshot all live, save-persistent ShowOff aux timers (`!name.starts_with('*')`)
+    /// with positive remaining time/frames, sorted deterministically by `(owner, name)`
+    /// [documented: GECK wiki `AuxTimerStart` / `Auxiliary Variables`; design: remaining
+    /// countdown is evaluated against the live clock at snapshot time and expired timers
+    /// (`left <= 0`) are omitted].
+    pub(crate) fn saved_aux_timers(&self) -> Vec<SavedAuxTimer> {
+        let time_now = self.time;
+        let frame_now = self.jip2.aux_timer_frames as f64;
+        let mut out: Vec<SavedAuxTimer> = self
+            .jip2
+            .timers
+            .iter()
+            .filter_map(|(k, t)| {
+                if !is_persistent_aux_timer(&k.1) {
+                    return None;
+                }
+                let now = if t.in_frames { frame_now } else { time_now };
+                let remaining = t.left(now);
+                if !remaining.is_finite() || remaining <= 0.0 {
+                    return None;
+                }
+                let countdown = if t.countdown.is_finite() { t.countdown.max(remaining) } else { remaining };
+                let default_flags = if t.in_frames { 0 } else { default_aux_timer_flags() };
+                let flags = self.showoff.countdowns.get(k).map_or(default_flags, |c| c.1);
+                let plugin = self.showoff.timer_mods.get(k).cloned().unwrap_or_default();
+                Some(SavedAuxTimer {
+                    owner: k.0,
+                    name: k.1.clone(),
+                    remaining,
+                    countdown,
+                    flags,
+                    paused: t.paused,
+                    plugin,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| (a.owner, &a.name).cmp(&(b.owner, &b.name)));
+        out
+    }
+
+    /// Restore saved ShowOff aux timers from `GameSnapshot::aux_timers`, clearing any
+    /// prior in-memory timers and re-anchoring each restored timer to `self.time` (seconds)
+    /// or `self.jip2.aux_timer_frames` (frames) [design].
+    pub(crate) fn restore_aux_timers(&mut self, saved: &[SavedAuxTimer]) {
+        self.jip2.timers.clear();
+        self.showoff.countdowns.clear();
+        self.showoff.timer_mods.clear();
+        let time_now = self.time;
+        let frame_now = self.jip2.aux_timer_frames as f64;
+        for s in saved {
+            let name = s.name.to_ascii_lowercase();
+            if !is_persistent_aux_timer(&name) || !s.remaining.is_finite() || s.remaining <= 0.0 {
+                continue;
+            }
+            let in_frames = s.flags & 4 == 0;
+            let countdown = if s.countdown.is_finite() { s.countdown.max(s.remaining) } else { s.remaining };
+            let key = (s.owner, name);
+            self.jip2.timers.insert(
+                key.clone(),
+                AuxTimer {
+                    remaining: s.remaining,
+                    countdown,
+                    started_at: if in_frames { frame_now } else { time_now },
+                    paused: s.paused,
+                    in_frames,
+                },
+            );
+            self.showoff.countdowns.insert(key.clone(), (countdown, s.flags));
+            if !s.plugin.is_empty() {
+                self.showoff.timer_mods.insert(key, s.plugin.to_ascii_lowercase());
+            } else {
+                self.showoff.timer_mods.remove(&key);
+            }
         }
     }
 }
@@ -514,7 +630,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // `name [form]`: the base's name [observed: on the base and on its references].
         "lnsetname" => {
             let Some(f) = form(args, 1).or(subject).map(|f| base(g, f)) else { return Some(Ok(zero)) };
-            g.name_overrides.insert(f, text(args, 0));
+            g.set_name_override(f, text(args, 0));
             zero
         }
         "getkiller" => XVal::Ref(subject.and_then(|a| g.extra.get(&a)).and_then(|e| e.killer).map_or(0, |k| k.0)),
@@ -575,12 +691,22 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let rot = if num(args, 0, 0.0) != 0.0 { p.rot } else { g.ref_pos_rot(r).map_or(p.rot, |x| x.1) };
             yes(g.place_ref(r, p.cell, p.pos, rot))
         }
-        // `cell x y z` [observed: GetParentCell is the cell the next frame].
+        // `cellOrWorld x y z` [observed: GetParentCell is the cell the next frame;
+        // documented: GECK Wiki MoveToCell <https://geckwiki.com/index.php?title=MoveToCell>].
         "movetocell" => {
-            let (Some(r), Some(c)) = (subject, form(args, 0)) else { return Some(Ok(zero)) };
-            let rot = g.ref_pos_rot(r).map_or([0.0; 3], |x| x.1);
+            let (Some(r), Some(destination)) = (subject, form(args, 0)) else { return Some(Ok(zero)) };
             let pos = [num(args, 1, 0.0) as f32, num(args, 2, 0.0) as f32, num(args, 3, 0.0) as f32];
-            yes(g.place_ref(r, Some(c), pos, rot))
+            let cell = if g.data.sig(destination) == Some(*b"WRLD") {
+                // A worldspace destination supplies the grid; resolve to the exterior
+                // cell at the coordinates so normal streaming can draw it, returning 0
+                // when no grid cell exists at those coordinates [hypothesis].
+                let Some(cell) = g.world.placed.world_cell_at(destination, pos) else { return Some(Ok(zero)) };
+                cell
+            } else {
+                destination
+            };
+            let rot = g.ref_pos_rot(r).map_or([0.0; 3], |x| x.1);
+            yes(g.place_ref(r, Some(cell), pos, rot))
         }
         // ---- N9: JohnnyGuitar, ShowOff ----
         // Not clamped [observed: t 1.5 gives 15 between 0 and 10].
@@ -648,6 +774,10 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 // [documented: AuxTimerStop fires the stop event only with fireEvent non-0]
                 "auxtimerstop" => {
                     let had = g.jip2.timers.remove(&key).is_some();
+                    if had {
+                        g.showoff.countdowns.remove(&key);
+                        g.showoff.timer_mods.remove(&key);
+                    }
                     if had && num(args, 1, 0.0) != 0.0 {
                         g.aux_timer_stopped(key.0, &key.1);
                     }

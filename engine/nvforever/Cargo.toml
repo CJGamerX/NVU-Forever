@@ -10,6 +10,12 @@ autobins = false
 [lib]
 path = "src/main.rs"
 crate-type = ["rlib"]
+# The library's own unit tests (about 3,900) are left out of a plain `cargo test` in engine/
+# and run as a check of their own, `cargo test --release --locked -p nvforever --lib`, which
+# CI gives a parallel job (#6725): compiling this crate a second time with its tests was the
+# longest part of the engine job, beside `nvf-play`'s, and the two no longer share a runner.
+# An explicit `--lib`, and `--all-targets` (clippy), still select them.
+test = false
 
 [[bin]]
 name = "nvforever"
@@ -28,13 +34,20 @@ fnv-install.workspace = true
 fnv-util.workspace = true
 # The DLSS download, its checks and the DLSS folder, shared with the launcher (#2765).
 nvf-dlss-files.workspace = true
+# Which build this is: stable or nightly, and the nightly's id (docs/design/nightly-channel.md §3).
+nvf-build.workspace = true
 fnv-save.workspace = true
 texpresso.workspace = true
 fnv-spt.workspace = true
 fnv-font.workspace = true
 nvf-play.workspace = true
+# Split screen asks which controllers connected with no mapping (split.rs, #6303); the
+# vendored gilrs bevy_gilrs already builds (engine/vendor/README.md). Apache-2.0/MIT.
+gilrs = "0.11"
 # The bounce light volume the lighting reads, and its read on the CPU (rtgi_volume.rs, #3009).
 nvf-rtgi.workspace = true
+# The bounce light solved on the GPU with ray queries as a room is entered (rtgi_volume/entry.rs, #3009).
+nvf-rtgi-live.workspace = true
 nvf-coop.workspace = true
 # Online lobby codes as players type them (co-op's join screen, coop/connect.rs).
 nvf-signal = { path = "../../crates/nvf-signal" }
@@ -155,12 +168,16 @@ core-foundation-sys = "0.8"
 [target.'cfg(target_os = "android")'.dependencies]
 bevy = { workspace = true, features = ["android-native-activity"] }
 jni = "0.21"
+# Reuse the libc version used on Linux for Android CPU clocks and RAM sizing.
+libc = "0.2"
 
 [build-dependencies]
 # The program icon in the Windows executable (build.rs); MIT.
 winresource = "0.1"
 
 [dev-dependencies]
+tempfile = "3"
+wat = "=1.263.0"
 # wgpu's no-op backend: a device without a GPU for the bind group layout and view key tests
 # (rtgi_volume/tests.rs). A feature of the wgpu already in the build.
 wgpu = { version = "30", default-features = false, features = ["noop"] }
@@ -170,6 +187,10 @@ nvf-play = { workspace = true, features = ["test-support", "report-test-support"
 # [design, review of #6124] A ready reflection cube and its attach step for the physical IBL
 # tests (physical_ibl.rs).
 nvf-assets = { workspace = true, features = ["test-support"] }
+# [#6725] The feature nvf-play's own tests turn on (its dev-dependencies), named here too so
+# that `cargo test -p nvforever --lib` resolves the same features as the whole workspace's
+# `cargo test` and reuses its build of the Bevy stack instead of building it again.
+bevy_winit = { version = "=0.20.1", features = ["cursor-test-support"] }
 
 [[example]]
 name = "dialogue_model_capture"

@@ -147,16 +147,38 @@ pub fn shaft_covered(sh: &Shaft, area: f32) -> bool {
 /// A model's glow: where its round glowing shapes sit (their centre weighted by the light
 /// they show, in the model's space below the root: a placed reference's transform takes it
 /// to the world), how far they reach from it, their colour (display values, brightest
-/// channel 1), how many shapes glow, and its long parts as shafts. `shafts_only`: every
-/// glowing part is a shaft, so there is no round glow.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// channel 1), calibrated relative intensity ([`model_intensity`]), how many shapes glow,
+/// and its long parts as shafts. `shafts_only`: every glowing part is a shaft, so there is
+/// no round glow.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelGlow {
     pub centre: [f32; 3],
     pub radius: f32,
     pub colour: [f32; 3],
+    /// Relative intensity from the glowing parts' mean brightness (`1.0` at unity, `~0.45`
+    /// for dim porch cards, up to `2.0` for high-multiplier Strip neon); read under Physical lighting only
+    /// (nvforever distant_lights.rs `static_source`) [design].
+    pub intensity: f32,
     pub shapes: usize,
     pub shafts: [Option<Shaft>; MAX_SHAFTS],
     pub shafts_only: bool,
+}
+
+impl Default for ModelGlow {
+    fn default() -> Self {
+        Self { centre: [0.0; 3], radius: 0.0, colour: [0.0; 3], intensity: 1.0, shapes: 0, shafts: [None; MAX_SHAFTS], shafts_only: false }
+    }
+}
+
+/// Relative intensity for a glowing model from its parts' area-weighted mean brightness
+/// (`visible / radius²`): `1.0` at unity brightness, gently compressed across dim porch
+/// lamps (`~0.08` → `~0.45`) and high-multiplier neon signs (`~15.0` → `2.0`, matching
+/// `MERGED_MAX` so merging never dims a bright sign) [design].
+pub fn model_intensity(mean_bright: f32) -> f32 {
+    if !mean_bright.is_finite() || mean_bright <= 0.0 {
+        return 1.0;
+    }
+    mean_bright.clamp(0.05, 25.0).powf(0.35).clamp(0.45, 2.0)
 }
 
 /// The glow of a model's glowing parts; `None` without any, or when together they show less
@@ -176,16 +198,22 @@ pub fn combine(parts: &[GlowPart]) -> Option<ModelGlow> {
     }
     let round: Vec<&GlowPart> = parts.iter().filter(|p| !long.iter().any(|l| std::ptr::eq(*l, *p))).collect();
     let weight = |p: &GlowPart| p.visible.max(0.0);
+    let mean_bright = |group: &[&GlowPart], sum_vis: f32| {
+        let area: f32 = group.iter().map(|p| p.radius.max(1.0).powi(2)).sum();
+        if area > 0.0 { sum_vis / area } else { 1.0 }
+    };
     let round_total: f32 = round.iter().map(|p| p.visible.max(0.0)).sum();
     if round.is_empty() || round_total <= 0.0 {
+        let long_total: f32 = long.iter().map(|p| p.visible.max(0.0)).sum();
         let s = long.first().and_then(|p| p.shape).unwrap_or_default();
         let mid = (Vec3::from_array(s.a) + Vec3::from_array(s.b)) * 0.5;
-        return Some(ModelGlow { centre: mid.to_array(), radius: 0.0, colour: long.first().map_or([1.0; 3], |p| p.colour), shapes: parts.len(), shafts, shafts_only: true });
+        return Some(ModelGlow { centre: mid.to_array(), radius: 0.0, colour: long.first().map_or([1.0; 3], |p| p.colour), intensity: model_intensity(mean_bright(&long, long_total)), shapes: parts.len(), shafts, shafts_only: true });
     }
     let centre = round.iter().fold(Vec3::ZERO, |a, p| a + p.centre * weight(p)) / round_total;
     let radius = round.iter().map(|p| p.centre.distance(centre) + p.radius).fold(0.0f32, f32::max);
     let colour = hue(round.iter().fold(Vec3::ZERO, |a, p| a + Vec3::from_array(p.colour) * weight(p)) / round_total);
-    Some(ModelGlow { centre: centre.to_array(), radius, colour, shapes: parts.len(), shafts, shafts_only: false })
+    let intensity = model_intensity(mean_bright(&round, round_total));
+    Some(ModelGlow { centre: centre.to_array(), radius, colour, intensity, shapes: parts.len(), shafts, shafts_only: false })
 }
 
 /// The shape of a glowing part from its vertices (model space) and, when it has them, its
@@ -353,21 +381,36 @@ fn dxt5_alpha(b: &[u8]) -> [f32; 16] {
     std::array::from_fn(|i| pal[((bits >> (3 * i)) & 7) as usize] / 255.0)
 }
 
-/// What a DDS texture shows ([`TextureLook`]), from the first mip level of at most
-/// [`LOOK_TEXELS`] texels, every texel of it (without such a level, a grid of the smallest
-/// level's blocks or texels of about that many), blocks decoded with their selectors and
-/// an edge block's texels past the image left out. `None` when the file does not parse or its format is not
-/// read here (BC5): unreadable, which is not the same as dark.
-pub fn texture_look(bytes: &[u8]) -> Option<TextureLook> {
-    let bytes = fnv_dds::normalize_dds(bytes).ok()?;
-    let dds = Dds::parse(&bytes).ok()?;
-    let mips = dds.levels.first()?;
+/// Outcome of probing a DDS texture for [`texture_look`]: decoded luminance/hue, a
+/// compressed format whose texels are not decoded here (BC4/BC5/BC7), or missing/unparseable.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TextureProbe {
+    Read(TextureLook),
+    Unsupported,
+    Missing,
+}
+
+/// Whether a glowing shape with texture probe `probe` should be kept: an explicit glow mask
+/// on a lit shape (`is_glow_map`) in an undecoded compressed format (BC4/BC5/BC7) is skipped
+/// conservatively rather than assumed full-white over the whole surface.
+fn glow_mask_supported(is_glow_map: bool, probe: TextureProbe) -> bool {
+    !(is_glow_map && matches!(probe, TextureProbe::Unsupported))
+}
+
+fn texture_probe(bytes: &[u8]) -> TextureProbe {
+    // A PNG stored under a .dds name is converted first, as main's texture_look does (#6272).
+    let Ok(bytes) = fnv_dds::normalize_dds(bytes) else { return TextureProbe::Missing };
+    let Ok(dds) = Dds::parse(&bytes) else { return TextureProbe::Missing };
+    if matches!(dds.format, Format::Bc4U | Format::Bc4S | Format::Bc5U | Format::Bc5S | Format::Bc7) {
+        return TextureProbe::Unsupported;
+    }
+    let Some(mips) = dds.levels.first() else { return TextureProbe::Missing };
     let (w0, h0) = (dds.header.width as usize, dds.header.height as usize);
     let side = |m: usize| ((w0 >> m).max(1), (h0 >> m).max(1));
     // The first level small enough is read whole; without one, a grid of the smallest
     // level's blocks or texels, at most about LOOK_TEXELS texels.
     let small = (0..mips.len()).find(|&m| side(m).0 * side(m).1 <= LOOK_TEXELS);
-    let m = small.unwrap_or(mips.len().checked_sub(1)?);
+    let Some(m) = small.or_else(|| mips.len().checked_sub(1)) else { return TextureProbe::Missing };
     let (level, (w, h)) = (mips[m], side(m));
     let stride = |units: usize, per: usize| if small.is_some() { 1 } else { ((units as f64 / (LOOK_TEXELS / per).max(1) as f64).sqrt().ceil() as usize).max(1) };
     let (mut n, mut lum, mut lum_a, mut sum, mut sum_a) = (0usize, 0.0f32, 0.0f32, Vec3::ZERO, Vec3::ZERO);
@@ -382,7 +425,7 @@ pub fn texture_look(bytes: &[u8]) -> Option<TextureLook> {
     };
     match dds.format {
         Format::Dxt1 | Format::Dxt3 | Format::Dxt5 => {
-            let size = dds.format.block_bytes()?;
+            let Some(size) = dds.format.block_bytes() else { return TextureProbe::Missing };
             let (across, down) = (w.div_ceil(4), h.div_ceil(4));
             let step = stride(across * down, 16);
             for by in (0..down).step_by(step) {
@@ -406,9 +449,9 @@ pub fn texture_look(bytes: &[u8]) -> Option<TextureLook> {
                 }
             }
         }
-        Format::Bc4U | Format::Bc4S | Format::Bc5U | Format::Bc5S | Format::Bc7 => return None,
+        Format::Bc4U | Format::Bc4S | Format::Bc5U | Format::Bc5S | Format::Bc7 => return TextureProbe::Unsupported,
         f if small.is_some() => {
-            let rgba = to_rgba8(f, level)?;
+            let Some(rgba) = to_rgba8(f, level) else { return TextureProbe::Missing };
             for p in rgba.as_chunks::<4>().0 {
                 add([p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0, p[3] as f32 / 255.0]);
             }
@@ -416,7 +459,7 @@ pub fn texture_look(bytes: &[u8]) -> Option<TextureLook> {
         f => {
             // The sampled texels' bytes gathered once and converted in one call; only
             // uncompressed formats carry a per-pixel byte width.
-            let bpp = f.bytes_per_pixel()?;
+            let Some(bpp) = f.bytes_per_pixel() else { return TextureProbe::Missing };
             let step = stride(w * h, 1);
             let mut picked = Vec::with_capacity(LOOK_TEXELS * bpp);
             for y in (0..h).step_by(step) {
@@ -427,13 +470,26 @@ pub fn texture_look(bytes: &[u8]) -> Option<TextureLook> {
                     }
                 }
             }
-            for p in to_rgba8(f, &picked)?.as_chunks::<4>().0 {
+            let Some(rgba) = to_rgba8(f, &picked) else { return TextureProbe::Missing };
+            for p in rgba.as_chunks::<4>().0 {
                 add([p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0, p[3] as f32 / 255.0]);
             }
         }
     }
     let n = n.max(1) as f32;
-    Some(TextureLook { lum: lum / n, lum_alpha: lum_a / n, hue: hue(sum), hue_alpha: hue(sum_a) })
+    TextureProbe::Read(TextureLook { lum: lum / n, lum_alpha: lum_a / n, hue: hue(sum), hue_alpha: hue(sum_a) })
+}
+
+/// What a DDS texture shows ([`TextureLook`]), from the first mip level of at most
+/// [`LOOK_TEXELS`] texels, every texel of it (without such a level, a grid of the smallest
+/// level's blocks or texels of about that many), blocks decoded with their selectors and
+/// an edge block's texels past the image left out. `None` when the file does not parse or its format is not
+/// read here (BC4/BC5/BC7): unreadable, which is not the same as dark.
+pub fn texture_look(bytes: &[u8]) -> Option<TextureLook> {
+    match texture_probe(bytes) {
+        TextureProbe::Read(look) => Some(look),
+        TextureProbe::Unsupported | TextureProbe::Missing => None,
+    }
 }
 
 /// The glow of the model at `path` (an archive path, `meshes\…`), read from its file;
@@ -473,7 +529,7 @@ fn read_glow(data: &GameData, path: &str) -> Option<ModelGlow> {
     let hidden = |b: usize| dec.blocks[b].as_ref().ok().and_then(|s| s.int("flags")).unwrap_or(0) & 1 != 0 || is_editor_marker(by_block.get(&b).and_then(|o| o.name.as_deref()));
     // The renderer's own exclusion of helper geometry (model.rs, `Props::is_helper`).
     let shaded = shaded_model(&file, &dec);
-    let mut textures: HashMap<String, Option<TextureLook>> = HashMap::new();
+    let mut textures: HashMap<String, TextureProbe> = HashMap::new();
     let mut parts = Vec::new();
     for o in objects.iter().filter(|o| !o.is_node && SHAPE_TYPES.contains(&o.type_name.as_str())) {
         // The transform below the root's own, as model.rs's shapes have it; hidden
@@ -513,12 +569,22 @@ fn read_glow(data: &GameData, path: &str) -> Option<ModelGlow> {
             continue;
         }
         // The texture that glows (a lit shape's glow map, else its own texture): its look,
-        // or none when the shape names none or it cannot be read.
-        let raw = if traits.unlit { None } else { props.glow_part() }.or(props.textures.first().map(String::as_str));
-        let look = raw.filter(|r| !r.is_empty()).and_then(|r| {
+        // or none when the shape names none or it cannot be read. An explicit glow map in an
+        // undecoded compressed format (BC4/BC5/BC7) is skipped rather than assumed full-white.
+        let glow_map = if traits.unlit { None } else { props.glow_part() };
+        let is_glow_map = glow_map.is_some();
+        let raw = glow_map.or(props.textures.first().map(String::as_str));
+        let probe = raw.filter(|r| !r.is_empty()).map_or(TextureProbe::Missing, |r| {
             let p = fnv_vfs::texture_path(r);
-            *textures.entry(p.clone()).or_insert_with(|| data.read(&p).and_then(|b| texture_look(&b)))
+            *textures.entry(p.clone()).or_insert_with(|| data.read(&p).map_or(TextureProbe::Missing, |b| texture_probe(&b)))
         });
+        if !glow_mask_supported(is_glow_map, probe) {
+            continue;
+        }
+        let look = match probe {
+            TextureProbe::Read(l) => Some(l),
+            TextureProbe::Unsupported | TextureProbe::Missing => None,
+        };
         let blended = matches!(alpha, AlphaMode::Add | AlphaMode::Blend | AlphaMode::Premultiplied);
         let light = emissive.iter().copied().fold(0.0f32, f32::max) * traits.mult;
         let Some((bright, tex_hue)) = shape_light(look, blended, traits.unlit, light) else { continue };
@@ -828,5 +894,30 @@ mod tests {
         let bc4_large = vec![0u8; 128 * 128 * 8];
         assert!(texture_look(&crate::texture::bc5_tests::dds(b"BC4U", 512, 512, 1, &bc4_large)).is_none());
         assert!(texture_look(&crate::texture::bc5_tests::dds(b"BC4S", 512, 512, 1, &bc4_large)).is_none());
+    }
+
+    /// An explicit glow mask in an undecoded compressed format (BC4/BC5/BC7) is distinguished
+    /// from missing textures and rejected conservatively on lit shapes instead of glowing white.
+    #[test]
+    fn unsupported_compressed_glow_map_is_skipped_conservatively() {
+        assert_eq!(texture_probe(&dx10_dds(98, 4, 4, &[0u8; 16])), TextureProbe::Unsupported);
+        assert_eq!(texture_probe(&crate::texture::bc5_tests::dds(b"BC4U", 4, 4, 1, &[0u8; 8])), TextureProbe::Unsupported);
+        assert_eq!(texture_probe(&crate::texture::bc5_tests::dds(b"ATI2", 4, 4, 1, &[0u8; 16])), TextureProbe::Unsupported);
+        assert_eq!(texture_probe(b"not a dds"), TextureProbe::Missing);
+        assert!(!glow_mask_supported(true, TextureProbe::Unsupported));
+        assert!(glow_mask_supported(false, TextureProbe::Unsupported));
+        assert!(glow_mask_supported(true, TextureProbe::Missing));
+    }
+
+    /// Model glow intensity preserves brightness hierarchy from dim porch cards to hot neon.
+    #[test]
+    fn model_intensity_preserves_brightness_hierarchy() {
+        assert_eq!(ModelGlow::default().intensity, 1.0);
+        let dim = combine(&[part(Vec3::ZERO, 30.0, [1.0, 0.7, 0.4], 0.08)]).expect("dim card");
+        let lamp = combine(&[part(Vec3::ZERO, 10.0, [1.0, 0.8, 0.5], 1.0)]).expect("lamp");
+        let neon = combine(&[part(Vec3::ZERO, 20.0, [1.0, 0.2, 0.6], 15.0)]).expect("neon");
+        assert!(dim.intensity < 0.55 && dim.intensity >= 0.45, "dim={}", dim.intensity);
+        assert!((lamp.intensity - 1.0).abs() < 1e-6, "lamp={}", lamp.intensity);
+        assert!(neon.intensity >= 1.9 && neon.intensity <= 2.0, "neon={}", neon.intensity);
     }
 }

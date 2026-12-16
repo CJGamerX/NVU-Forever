@@ -34,6 +34,18 @@
 //! the player sets is handled as any other binding (a swap with the control that had it)
 //! [design, #3000: the maintainer's decision on #3002].
 //!
+//! **Vanity Camera** (NVForever's own, Gameplay › Camera › Vanity camera on a key;
+//! `crate::vanity`) acts on a double tap of its key, Z by default: the game's Grab key, which
+//! it shares [design, #6536: the owner's choice of key]. Its key is Grab's until the player
+//! binds it elsewhere: rebinding Grab takes it along while they share one; binding it
+//! elsewhere leaves the key to Grab, and the control that had the new key is left with none
+//! (a shared key is no key to hand on, as the controller's split holds' built-in place); the
+//! two never swap with each other, and an INI from before it gives it Grab's key. While it
+//! works (its switch on, playing in third person) [`KeyTaps`] reads its key: a second press
+//! within [`crate::control::DOUBLE_TAP`] of the first is the double tap, and Grab on the same
+//! key acts on a hold of it from then on; a single tap does neither. Otherwise Grab acts at
+//! once as before. Off, its row is greyed and cannot be rebound, as Sprint's.
+//!
 //! **The controller** (`crate::pad`, docs/design/controller.md): `Input Device` in
 //! `[Controls]` (`Keyboard and Mouse` or `Controller`, [`InputDevice`]) says which works
 //! the controls; the controller's buttons are kept in `[Controller]`, one line per
@@ -51,6 +63,7 @@
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use crate::pad::binding::PadBinding;
+use crate::pad::resolver::VirtualButton;
 use crate::pad::PadInput;
 use fnv_install::{guard_write, ini_get, ini_set};
 use std::path::Path;
@@ -108,6 +121,9 @@ pub enum Control {
     /// glance is up and are Q and E there, [`Control::in_glance`]).
     GlancePagePrev,
     GlancePageNext,
+    /// Start or end the vanity camera on a double tap of its key (NVForever's own; acts only
+    /// with Gameplay › Camera › Vanity camera on a key on, `crate::vanity`; [`KeyTaps`]).
+    VanityCamera,
     // The Tweaks tab's keys (`crate::tweaks`, docs/design/tweaks.md): none bound unless
     // the player binds them.
     /// Holster the weapon at once (Stewie's Tweaks iHolsterWeaponKey).
@@ -171,6 +187,10 @@ pub enum Control {
     /// Open the emote wheel (`crate::emotes`), NVForever's own, unbound until the player
     /// binds it [design].
     Emote,
+    /// Co-op voice chat: talk while held, in Push to Talk mode (`crate::coop_voice`), NVForever's
+    /// own, bound to B by default: V, the natural key, is the original's VATS key and a binding
+    /// never shares its key, and B is free in the original's key layout [design].
+    VoicePushToTalk,
     /// Toggle the active visual preset on/off (A/B comparison against Default;
     /// `nvforever::tone_presets`), unbound until the player binds it [design].
     ToggleVisualPreset,
@@ -203,8 +223,9 @@ pub enum Control {
 /// with no controller button either, until the player binds it [design, #3000: the
 /// maintainer's decision on #3002]; Photo Mode unbound, no key and no controller button,
 /// until the player binds it under Controls, Actions (the pause menu's Photo Mode entry
-/// opens it meanwhile) [design, #3634: the maintainer's decision].
-pub const GAME_CONTROLS: [(Control, &str, u32); 71] = [
+/// opens it meanwhile) [design, #3634: the maintainer's decision]; Vanity Camera on Z, Grab's
+/// key, with no controller button (module notes) [design, #6536: the owner's choice of key].
+pub const GAME_CONTROLS: [(Control, &str, u32); 73] = [
 
     (Control::Forward, "Forward", 0x0011FF13),
     (Control::Back, "Back", 0x001FFF14),
@@ -241,6 +262,8 @@ pub const GAME_CONTROLS: [(Control, &str, u32); 71] = [
     // Q and E, in the glance's input mode only (`Control::in_glance`).
     (Control::GlancePagePrev, "Glance Previous Page", 0x0010FFFF),
     (Control::GlancePageNext, "Glance Next Page", 0x0012FFFF),
+    // Z, Grab's, read only as a double tap (module notes).
+    (Control::VanityCamera, "Vanity Camera", 0x002CFFFF),
     (Control::HolsterWeapon, "Holster Weapon", 0xFFFFFFFF),
     (Control::ToggleLight, "Toggle Light", 0xFFFFFFFF),
     (Control::ToggleCrosshair, "Toggle Crosshair", 0xFFFFFFFF),
@@ -273,6 +296,7 @@ pub const GAME_CONTROLS: [(Control, &str, u32); 71] = [
     (Control::ActivateGrab, "Activate Grab", 0xFFFFFFFF),
     (Control::Ping, "Ping", 0xFFFFFFFF),
     (Control::Emote, "Emote", 0xFFFFFFFF),
+    (Control::VoicePushToTalk, "Voice: Push to Talk", 0x0030FFFF),
     (Control::ToggleVisualPreset, "Toggle Visual Preset", 0xFFFFFFFF),
     (Control::VisualPresetEditor, "Visual Preset Editor", 0xFFFFFFFF),
     // Bound by default, as before they were bindings (the keys as the INI codes them).
@@ -351,12 +375,16 @@ pub const SCREEN_CONTROLS: [Control; 17] = [
 ];
 
 /// Where the Tweaks tab's keys start in [`GAME_CONTROLS`]: none is bound unless the
-/// player binds it (`crate::tweaks`), but the console's and the screenshot's at the end
-/// ([`BOUND_EXTRA_CONTROLS`]), bound by default.
-pub const TWEAK_CONTROLS: usize = 34;
+/// player binds it (`crate::tweaks`), but Push to Talk ([`Control::VoicePushToTalk`],
+/// bound to B by default, left unbound when an INI without its line already uses B) and,
+/// at the end, the console's and the screenshot's ([`BOUND_EXTRA_CONTROLS`]), bound by
+/// default.
+pub const TWEAK_CONTROLS: usize = 35;
 
-/// The controls after the Tweaks tab's that are bound by default: the console and the
-/// screenshot ([`Control::Console`], [`Control::Screenshot`]).
+/// The controls at the very end of [`GAME_CONTROLS`] that are bound by default as before
+/// they were bindings: the console and the screenshot ([`Control::Console`],
+/// [`Control::Screenshot`]). Push to Talk, also bound by default, sits before them and is
+/// not counted here (it is new, with its own rule on load).
 pub const BOUND_EXTRA_CONTROLS: usize = 2;
 
 /// How many of [`GAME_CONTROLS`] are the game's own (the extender's control codes 0–27).
@@ -578,6 +606,14 @@ impl Binding {
     pub fn from_ini(v: u32) -> Binding {
         Binding { key: dik_key((v >> 16) as u8), mouse: ini_mouse((v >> 8) as u8) }
     }
+
+    /// This binding with `input` as its key or mouse button.
+    pub fn with(self, input: Input) -> Binding {
+        match input {
+            Input::Key(key) => Binding { key: Some(key), ..self },
+            Input::Mouse(m) => Binding { mouse: Some(m), ..self },
+        }
+    }
 }
 
 /// The bindings in use.
@@ -615,6 +651,10 @@ pub struct Bindings {
     /// a scope, as a multiple of the unzoomed look's; 1 leaves the look as it is unzoomed
     /// (`crate::player::aim_scale`) [design: owner 2026-11-15].
     pub aim: [f32; 2],
+    /// The Controls tab's Pixel Velocity Match of keyboard and mouse and of the controller
+    /// ([`device_slot`]): when on, scales the look while aiming by Monitor Distance 0%
+    /// (`crate::aim_zoom::AimZoom::pixel_velocity_scale`) and disables Aim Sensitivity.
+    pub aim_pixel_velocity: [bool; 2],
 }
 
 /// The place of `device` in [`Bindings::vertical`] and [`Bindings::aim`].
@@ -651,6 +691,11 @@ impl Bindings {
         self.aim[device_slot(self.device)]
     }
 
+    /// Whether Pixel Velocity Match is on for the device in use ([`Bindings::aim_pixel_velocity`]).
+    pub fn aim_pixel_velocity(&self) -> bool {
+        self.aim_pixel_velocity[device_slot(self.device)]
+    }
+
     pub fn game_defaults() -> Bindings {
         Self::game_defaults_for_platform(cfg!(target_os = "android"))
     }
@@ -674,6 +719,7 @@ impl Bindings {
             allow_duplicates: false,
             vertical: [look_sens, look_sens],
             aim: [1.0, 1.0],
+            aim_pixel_velocity: [false, false],
         }
     }
 
@@ -777,17 +823,17 @@ impl Bindings {
         }
     }
 
-    /// What a prompt names for the control on the device in use: `[E]`, `[A]`, the shape
-    /// of the built-in `sPCMenuHint*` labels [design, #4495: in place of the key and ")"
-    /// read from the original's screen; with a controller NVForever writes the button's
-    /// letter where the original shows its picture].
+    /// What a prompt names for the control on the device in use: `E)`, `A)`, the key and
+    /// ")" as the original writes its hints [observed: screen-strings-observed.md, "Take
+    /// All A)" and "Exit E)" in the container menu, `o40d_menus.007.container`]; with a
+    /// controller the original shows the button's picture, NVForever its letter [design].
     pub fn prompt(&self, c: Control) -> String {
         let b = self.get(c);
         let name = match self.device {
             InputDevice::Controller => self.pad_binding(c).map(|_| self.pad_shown_of(c)),
             InputDevice::KeyboardMouse => b.key.and_then(key_name).map(String::from).or_else(|| b.mouse.map(mouse_name)),
         };
-        format!("[{}]", name.unwrap_or_else(|| "?".into()))
+        format!("{})", name.unwrap_or_else(|| "?".into()))
     }
 
     /// What the Controls tab shows for the control on the device in use.
@@ -821,34 +867,56 @@ impl Bindings {
     }
 
     /// Bind `input` to `c`; any other control that had it gets `c`'s old input of that
-    /// kind instead (a swap). The controls that gave it up.
+    /// kind instead (a swap). Vanity Camera and Grab share an input (module notes): they never
+    /// swap with each other, rebinding Grab takes Vanity Camera along while they share that
+    /// kind, and Vanity Camera leaving Grab's input hands none on. The other controls changed.
     pub fn rebind(&mut self, c: Control, input: Input) -> Vec<Control> {
         let old = self.get(c);
+        let partner = pair_of(c);
+        let shared = partner.is_some_and(|p| shares(old, self.get(p), input));
+        let along = (shared && c == Control::Grab && old.with(input) != old).then_some(Control::VanityCamera);
+        let handed = if shared && c == Control::VanityCamera { Binding::default() } else { old };
         let mut swapped = Vec::new();
         // The player's tweak lets two controls share an input [design: docs/design/tweaks.md].
         let swaps = !self.allow_duplicates;
         // A glance control and a game control may share an input: the glance's mode holds the
         // game's controls while it is up. Two glance controls may not.
-        for (k, b) in self.map.iter_mut().filter(|(k, _)| *k != c && (if c.in_glance() || k.in_glance() { c.in_glance() && k.in_glance() } else { swaps })) {
+        for (k, b) in self.map.iter_mut().filter(|(k, _)| *k != c && Some(*k) != partner && (if c.in_glance() || k.in_glance() { c.in_glance() && k.in_glance() } else { swaps })) {
             match input {
-                Input::Key(key) if b.key == Some(key) => b.key = old.key,
-                Input::Mouse(m) if b.mouse == Some(m) => b.mouse = old.mouse,
+                Input::Key(key) if b.key == Some(key) => b.key = handed.key,
+                Input::Mouse(m) if b.mouse == Some(m) => b.mouse = handed.mouse,
                 _ => continue,
             }
             swapped.push(*k);
         }
-        let mut new = old;
-        match input {
-            Input::Key(key) => new.key = Some(key),
-            Input::Mouse(m) => new.mouse = Some(m),
+        self.set(c, old.with(input));
+        if let Some(v) = along {
+            self.set(v, self.get(v).with(input));
+            swapped.push(v);
         }
-        self.set(c, new);
         swapped
     }
 
     /// Every control's binding, in the INI's order.
     pub fn all(&self) -> impl Iterator<Item = (Control, Binding)> + '_ {
         GAME_CONTROLS.iter().map(|&(c, _, _)| (c, self.get(c)))
+    }
+}
+
+/// The control that may share `c`'s input (module notes): Vanity Camera's is Grab's.
+fn pair_of(c: Control) -> Option<Control> {
+    match c {
+        Control::Grab => Some(Control::VanityCamera),
+        Control::VanityCamera => Some(Control::Grab),
+        _ => None,
+    }
+}
+
+/// Whether `a` and `b` have the same input of `input`'s kind (a key, or a mouse button).
+fn shares(a: Binding, b: Binding, input: Input) -> bool {
+    match input {
+        Input::Key(_) => a.key.is_some() && a.key == b.key,
+        Input::Mouse(_) => a.mouse.is_some() && a.mouse == b.mouse,
     }
 }
 
@@ -913,6 +981,7 @@ pub fn label(c: Control) -> &'static str {
         PhotoMode => "Photo Mode",
         GlancePagePrev => "Glance: Previous Page",
         GlancePageNext => "Glance: Next Page",
+        VanityCamera => "Vanity Camera",
         HolsterWeapon => "Holster Weapon",
         ToggleLight => "Pip-Boy Light",
         ToggleCrosshair => "Show/Hide Crosshair",
@@ -944,6 +1013,7 @@ pub fn label(c: Control) -> &'static str {
         ActivateGrab => "Grab (Hold)",
         Ping => "Ping",
         Emote => "Emote",
+        VoicePushToTalk => "Voice: Push to Talk",
         ToggleVisualPreset => "Toggle Visual Preset",
         VisualPresetEditor => "Visual Preset Editor",
         Console => "Console",
@@ -1108,6 +1178,9 @@ const VERTICAL_KEYS: [(&str, &str); 2] = [(SECTION, "Mouse Vertical Sensitivity"
 /// Where each device's Aim Sensitivity is kept ([`Bindings::aim`]): a multiple, two
 /// decimals, under the same name in each device's section.
 const AIM_KEYS: [(&str, &str); 2] = [(SECTION, "Mouse Aim Sensitivity"), (PAD_SECTION, "Stick Aim Sensitivity")];
+/// Where each device's Pixel Velocity Match toggle is kept ([`Bindings::aim_pixel_velocity`]):
+/// `1` or `0` in each device's section.
+const AIM_PIXEL_VELOCITY_KEYS: [(&str, &str); 2] = [(SECTION, "Mouse Aim Pixel Velocity Match"), (PAD_SECTION, "Stick Aim Pixel Velocity Match")];
 
 fn bit(on: bool) -> &'static str {
     if on {
@@ -1147,6 +1220,9 @@ pub fn with_controls(text: &str, b: &Bindings) -> String {
     for ((section, k), v) in VERTICAL_KEYS.iter().zip(b.vertical).chain(AIM_KEYS.iter().zip(b.aim)) {
         t = ini_set(&t, section, k, &format!("{v:.2}"));
     }
+    for ((section, k), on) in AIM_PIXEL_VELOCITY_KEYS.iter().zip(b.aim_pixel_velocity) {
+        t = ini_set(&t, section, k, bit(on));
+    }
     ini_set(&t, PAD_SECTION, RUMBLE_KEY, bit(b.rumble))
 }
 
@@ -1168,6 +1244,29 @@ pub fn read_controls(text: &str, b: &mut Bindings, bad: &mut Vec<String>) -> (us
             }
             Ok(_) => {}
             Err(e) => bad.push(format!("{name}={v} ({e})")),
+        }
+    }
+    // An INI written before Vanity Camera has no line for it: it takes Grab's key and button
+    // as read, so it shares no other control's (module notes) [design, #6536].
+    let vanity = Bindings::name(Control::VanityCamera);
+    if ini_get(text, SECTION, Bindings::name(Control::Grab)).is_some() && ini_get(text, SECTION, vanity).is_none() {
+        let (grab, was) = (b.get(Control::Grab), b.get(Control::VanityCamera));
+        if grab != was {
+            changed.push(format!("{vanity} {} -> {} (Grab's)", was.text(), grab.text()));
+            b.set(Control::VanityCamera, grab);
+        }
+    }
+    // An INI from before the voice chat has no Push to Talk line, so the control keeps its
+    // default key (B). If a control of that INI already holds the key, Push to Talk stays
+    // unbound: the chat's microphone must never open on a key the player uses for
+    // something else (the lines above are applied without a swap).
+    if ini_get(text, SECTION, Bindings::name(Control::VoicePushToTalk)).is_none() {
+        if let Some(key) = b.get(Control::VoicePushToTalk).key {
+            if b.map.iter().any(|(k, x)| *k != Control::VoicePushToTalk && x.key == Some(key)) {
+                let mut x = b.get(Control::VoicePushToTalk);
+                x.key = None;
+                b.set(Control::VoicePushToTalk, x);
+            }
         }
     }
     let switch = |section: &str, key: &str, at: &mut bool, found: &mut usize, changed: &mut Vec<String>, bad: &mut Vec<String>| {
@@ -1299,6 +1398,9 @@ pub fn read_controls(text: &str, b: &mut Bindings, bad: &mut Vec<String>) -> (us
             }
         }
     }
+    for (i, (section, k)) in AIM_PIXEL_VELOCITY_KEYS.iter().enumerate() {
+        switch(section, k, &mut b.aim_pixel_velocity[i], &mut found, &mut changed, bad);
+    }
     switch(PAD_SECTION, RUMBLE_KEY, &mut b.rumble, &mut found, &mut changed, bad);
     (found, changed)
 }
@@ -1306,7 +1408,7 @@ pub fn read_controls(text: &str, b: &mut Bindings, bad: &mut Vec<String>) -> (us
 /// The number of `[Controls]` and `[Controller]` lines a full INI has: each control's key
 /// (not the controller's split holds, [`PAD_ONLY`]) and button, the switches, the look
 /// settings, and `Binding Kinds`, `Hold Time`, `Double Tap Window`, `Combo Window`.
-const LINES: usize = 2 * GAME_CONTROLS.len() - PAD_ONLY.len() + 5 + LOOK_KEYS.len() + 2 + VERTICAL_KEYS.len() + AIM_KEYS.len() + 4;
+const LINES: usize = 2 * GAME_CONTROLS.len() - PAD_ONLY.len() + 5 + LOOK_KEYS.len() + 2 + VERTICAL_KEYS.len() + AIM_KEYS.len() + AIM_PIXEL_VELOCITY_KEYS.len() + 4;
 
 /// Read the player's keys from the INI (module notes) and fill in the lines it lacks.
 pub fn apply_stored(world: &mut World) {
@@ -1571,7 +1673,8 @@ pub fn cancel_input_holds(world: &mut World) {
         control.cancel_input_holds();
     }
     if let Some(mut grab) = world.get_resource_mut::<crate::grab::GrabState>() {
-        grab.tap = None;
+        // The grab key's key-up may never come either: what is held is let go (#6943).
+        grab.let_go();
     }
     if let Some(mut wheel) = world.get_resource_mut::<crate::weapon_wheel::WeaponWheel>() {
         wheel.cancel_input_hold();
@@ -1713,6 +1816,19 @@ pub fn set_aim_sensitivity(world: &mut World, m: f32) {
     store(world);
 }
 
+/// Set Pixel Velocity Match for the device in use (`on` = scale ADS sensitivity by Monitor
+/// Distance 0% instead of Aim Sensitivity); acts at once.
+pub fn set_aim_pixel_velocity(world: &mut World, on: bool) {
+    let Some(mut b) = world.get_resource_mut::<Bindings>() else { return };
+    let i = device_slot(b.device);
+    if b.aim_pixel_velocity[i] == on {
+        return;
+    }
+    b.aim_pixel_velocity[i] = on;
+    info!("controls: {} aim pixel velocity match {}", if i == 1 { "stick" } else { "mouse" }, if on { "on" } else { "off" });
+    store(world);
+}
+
 /// Take the key off `c` (the Controls page's Delete), keeping its mouse button.
 pub fn clear_key(world: &mut World, c: Control) {
     if greyed(world, c) {
@@ -1768,6 +1884,7 @@ pub fn changed_controls(b: &Bindings) -> Vec<crate::settings_view::ControlRow> {
         R::Sensitivity(InputDevice::KeyboardMouse) => ((b.mouse_sensitivity - d.mouse_sensitivity) / MOUSE_SENSITIVITY).abs() <= 1e-4,
         R::Sensitivity(InputDevice::Controller) => (b.stick_sensitivity - d.stick_sensitivity).abs() <= 1e-4,
         R::Vertical(dev) => (b.vertical[device_slot(dev)] - d.vertical[device_slot(dev)]).abs() <= 1e-4,
+        R::AimPixelVelocity(dev) => b.aim_pixel_velocity[device_slot(dev)] == d.aim_pixel_velocity[device_slot(dev)],
         R::AimSensitivity(dev) => (b.aim[device_slot(dev)] - d.aim[device_slot(dev)]).abs() <= 1e-4,
         R::Rumble => b.rumble == d.rumble,
     };
@@ -1798,6 +1915,7 @@ pub fn restore_rows(world: &mut World, rows: &[crate::settings_view::ControlRow]
             R::Sensitivity(InputDevice::KeyboardMouse) => b.mouse_sensitivity = d.mouse_sensitivity,
             R::Sensitivity(InputDevice::Controller) => b.stick_sensitivity = d.stick_sensitivity,
             R::Vertical(dev) => b.vertical[device_slot(dev)] = d.vertical[device_slot(dev)],
+            R::AimPixelVelocity(dev) => b.aim_pixel_velocity[device_slot(dev)] = d.aim_pixel_velocity[device_slot(dev)],
             R::AimSensitivity(dev) => b.aim[device_slot(dev)] = d.aim[device_slot(dev)],
             R::Rumble => b.rumble = d.rumble,
         }
@@ -1836,6 +1954,80 @@ fn write(path: &Path, b: &Bindings) -> Result<(), String> {
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyboardCapture(pub bool);
 
+/// The vanity camera's double tap on the keyboard (module notes; `crate::vanity`), worked out
+/// each frame from Vanity Camera's key and mouse button as the controller's binding kinds are
+/// (`crate::pad::resolver`) [design, #6536]. While armed (`crate::vanity::Vanity::armed`, the
+/// keyboard working the controls), a second press within [`crate::control::DOUBLE_TAP`] of the
+/// first is the double tap ([`KeyTaps::double`], down while that press is held), and the first
+/// press held that long is a hold ([`KeyTaps::held`], Grab's press where it shares the input,
+/// [`ControlInput`]); a single tap is neither. Not armed, neither.
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq)]
+pub struct KeyTaps {
+    phase: TapPhase,
+    /// Armed this frame.
+    pub armed: bool,
+    pub double: VirtualButton,
+    pub held: VirtualButton,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum TapPhase {
+    #[default]
+    Idle,
+    /// Down, the first press; seconds since it.
+    First(f32),
+    /// Held past the window, or since before the arming.
+    Held,
+    /// Up after a first press; seconds since that press.
+    Wait(f32),
+    /// Down again within the window: the double tap, until it comes up.
+    Second,
+}
+
+impl KeyTaps {
+    /// One frame of `dt` seconds: whether the double tap may act (`armed`), whether the input
+    /// is down and went down this frame, and the window, seconds.
+    pub fn step(&mut self, armed: bool, pressed: bool, just_pressed: bool, window: f32, dt: f32) {
+        use TapPhase::*;
+        let phase = match self.phase {
+            _ if !armed => Idle,
+            Idle if just_pressed => First(0.0),
+            Idle if pressed => Held,
+            Idle => Idle,
+            First(t) if !pressed => Wait(t + dt),
+            First(t) if t + dt >= window => Held,
+            First(t) => First(t + dt),
+            Held if pressed => Held,
+            Held => Idle,
+            Wait(t) if just_pressed && t + dt <= window => Second,
+            Wait(_) if just_pressed => First(0.0),
+            Wait(t) if t + dt > window => Idle,
+            Wait(t) => Wait(t + dt),
+            Second if pressed => Second,
+            Second => Idle,
+        };
+        // A press held from before the arming is a hold already: no fresh press of it.
+        let quiet = self.phase == Idle && phase == Held;
+        self.double = VirtualButton { pressed: phase == Second, before: self.double.pressed };
+        self.held = VirtualButton { pressed: phase == Held, before: self.held.pressed || quiet };
+        (self.phase, self.armed) = (phase, armed);
+    }
+}
+
+/// Step [`KeyTaps`] from Vanity Camera's key and mouse button (`PreUpdate`, after the switching
+/// filter, before every reader; `crate::pad::PadPlugin`). With a controller working the
+/// controls it is armed only under the Keyboard and Mouse With a Controller tweak, reading the
+/// presses as [`ControlInput`] then does.
+pub(crate) fn step_key_taps(bindings: Option<Res<Bindings>>, keys: crate::pad::ActionButtons<KeyCode>, mouse: crate::pad::ActionButtons<MouseButton>, vanity: Option<Res<crate::vanity::Vanity>>, time: Res<Time<Real>>, mut taps: ResMut<KeyTaps>) {
+    let Some(b) = bindings else { return };
+    let v = b.get(Control::VanityCamera);
+    let physical = b.device == InputDevice::Controller;
+    let pressed = v.key.is_some_and(|k| if physical { keys.physical_pressed(k) } else { keys.pressed(k) }) || v.mouse.is_some_and(|m| if physical { mouse.physical_pressed(m) } else { mouse.pressed(m) });
+    let just = v.key.is_some_and(|k| if physical { keys.physical_just_pressed(k) } else { keys.just_pressed(k) }) || v.mouse.is_some_and(|m| if physical { mouse.physical_just_pressed(m) } else { mouse.just_pressed(m) });
+    let armed = vanity.is_some_and(|v| v.armed) && (!physical || keys_with_pad());
+    taps.step(armed, pressed, just, crate::control::DOUBLE_TAP, time.delta_secs());
+}
+
 /// Presses follow [`InputDevice`]; releases query both devices [design, #2200].
 /// While the console's free camera flies (`crate::free_cam`) its
 /// keys are the camera's: no control reads as pressed; while a text field has the keys
@@ -1865,8 +2057,11 @@ pub struct ControlInput<'w, 's> {
     pub photo: Option<Res<'w, crate::photo_mode::PhotoMode>>,
     /// A live tool has the screen (`crate::live_tool`).
     pub live_tool: Option<Res<'w, crate::live_tool::LiveTool>>,
-    /// A screen in the world has its controls' keys and buttons ([`AskHold`]).
-    pub ask: Option<Res<'w, AskHold>>,
+    /// A screen in the world has its controls' keys and buttons ([`AskHold`]), paired with
+    /// Code Mods 0.2 per-frame vanilla control intercepts ([`ControlConsumeState`]).
+    pub ask: (Option<Res<'w, AskHold>>, Option<Res<'w, crate::codemod_p2b::ControlConsumeState>>),
+    /// The vanity camera's double tap on the keyboard ([`KeyTaps`]).
+    pub taps: Option<Res<'w, KeyTaps>>,
 }
 
 /// A screen in the world (a co-op question: an invitation, shared progress, the story
@@ -2185,13 +2380,19 @@ impl ControlInput<'_, '_> {
     /// A playing kill camera holds `c`: every control but those that open a menu or
     /// save, so the game can still be paused or left (`crate::kill_cam`, module notes).
     pub fn held(&self, c: Control) -> bool {
+        self.held_by_game(c) || self.ask.1.as_ref().is_some_and(|m| m.is_consumed(c))
+    }
+
+    /// [`Self::held`] but for a code mod's consumption: what holds `c` from everyone,
+    /// the mod that consumed it included.
+    fn held_by_game(&self, c: Control) -> bool {
         (self.kill_cam.as_ref().is_some_and(|k| k.active())
             && !matches!(c, Control::MenuMode | Control::Rest | Control::QuickSave | Control::QuickLoad)
             // The player's tweak leaves walking and running (docs/design/tweaks.md).
             && !(crate::kill_cam::move_during() && matches!(c, Control::Forward | Control::Back | Control::SlideLeft | Control::SlideRight | Control::Run | Control::AlwaysRun | Control::AutoMove)))
             // The glance's own buttons on a controller ([`ControlHold`]).
             || self.hold.as_ref().is_some_and(|h| h.holds(c, self.controller()))
-            || self.ask.as_ref().is_some_and(|a| a.holds(&self.bindings, c))
+            || self.ask.0.as_ref().is_some_and(|a| a.holds(&self.bindings, c))
     }
 
     /// A controller works the controls.
@@ -2261,6 +2462,27 @@ impl ControlInput<'_, '_> {
         (self.controller() && on_stick && !self.suppressed() && !self.held(Control::Forward)).then(|| crate::pad::stick(&self.pads, true))
     }
 
+    /// A movement key or button as a code mod's own move axes read it: a control a mod
+    /// consumed is kept from the game's walking, not from the mod (#8116).
+    pub fn digital_movement_for_mods(&self, c: Control) -> bool {
+        if !matches!(c, Control::Forward | Control::Back | Control::SlideLeft | Control::SlideRight)
+            || self.suppressed()
+            || self.held_by_game(c)
+        {
+            return false;
+        }
+        if self.controller() {
+            return self.pad_is(c, Ask::Pressed) || (keys_with_pad() && self.keys_pressed(c));
+        }
+        self.keys_pressed(c)
+    }
+
+    /// [`Self::move_stick`] as a code mod's own move axes read it (#8116).
+    pub fn move_stick_for_mods(&self) -> Option<Vec2> {
+        let on_stick = [Control::Forward, Control::Back, Control::SlideLeft, Control::SlideRight].iter().all(|&c| matches!(self.bindings.pad(c), Some(PadInput::Stick(_))));
+        (self.controller() && on_stick && !self.suppressed() && !self.held_by_game(Control::Forward)).then(|| crate::pad::stick(&self.pads, true))
+    }
+
     /// Digital movement for player arbitration: analog must not quantize itself.
     pub fn digital_movement_pressed(&self, c: Control) -> bool {
         matches!(c, Control::Forward | Control::Back | Control::SlideLeft | Control::SlideRight) && self.button_pressed(c)
@@ -2296,7 +2518,25 @@ impl ControlInput<'_, '_> {
     fn keys_pressed(&self, c: Control) -> bool {
         if self.controller() { return self.physical_pressed(c); }
         let b = self.bindings.get(c);
-        b.key.is_some_and(|k| self.keys.pressed(k) && self.open_key(k)) || b.mouse.is_some_and(|m| self.mouse.pressed(m) && self.open_button(m))
+        b.key.is_some_and(|k| self.open_key(k) && self.tapped(c, true).map_or_else(|| self.keys.pressed(k), |v| v.pressed))
+            || b.mouse.is_some_and(|m| self.open_button(m) && self.tapped(c, false).map_or_else(|| self.mouse.pressed(m), |v| v.pressed))
+    }
+
+    /// [`KeyTaps`]' say on `c`'s key (`key`) or mouse button: Vanity Camera's always (its input
+    /// acts only on its double tap), Grab's where it shares Vanity Camera's while armed (a hold
+    /// of it); `None`: the key or button as it is.
+    fn tapped(&self, c: Control, key: bool) -> Option<VirtualButton> {
+        let t = self.taps.as_deref();
+        match c {
+            Control::VanityCamera => Some(t.map_or_else(VirtualButton::default, |t| t.double)),
+            Control::Grab => {
+                let t = t.filter(|t| t.armed)?;
+                let (g, v) = (self.bindings.get(Control::Grab), self.bindings.get(Control::VanityCamera));
+                let same = if key { g.key.is_some() && g.key == v.key } else { g.mouse.is_some() && g.mouse == v.mouse };
+                same.then_some(t.held)
+            }
+            _ => None,
+        }
     }
 
     /// Only existing raw keyboard/mouse provenance, never a pad or virtual touch.
@@ -2312,14 +2552,16 @@ impl ControlInput<'_, '_> {
     fn physical_is(&self,c:Control,ask:Ask)->bool {
         if self.suppressed() || self.held(c) {return false;}
         let b=self.bindings.get(c);
-        b.key.is_some_and(|k|self.open_key(k) && match ask {
-            Ask::Pressed=>self.keys.physical_pressed(k),
-            Ask::JustPressed=>self.keys.physical_just_pressed(k),
-            Ask::JustReleased=>self.keys.physical_just_released(k),
-        }) || b.mouse.is_some_and(|m|self.open_button(m) && match ask {
-            Ask::Pressed=>self.mouse.physical_pressed(m),
-            Ask::JustPressed=>self.mouse.physical_just_pressed(m),
-            Ask::JustReleased=>self.mouse.physical_just_released(m),
+        b.key.is_some_and(|k|self.open_key(k) && match (self.tapped(c, true), ask) {
+            (Some(v), ask)=>virtual_is(v, ask),
+            (None, Ask::Pressed)=>self.keys.physical_pressed(k),
+            (None, Ask::JustPressed)=>self.keys.physical_just_pressed(k),
+            (None, Ask::JustReleased)=>self.keys.physical_just_released(k),
+        }) || b.mouse.is_some_and(|m|self.open_button(m) && match (self.tapped(c, false), ask) {
+            (Some(v), ask)=>virtual_is(v, ask),
+            (None, Ask::Pressed)=>self.mouse.physical_pressed(m),
+            (None, Ask::JustPressed)=>self.mouse.physical_just_pressed(m),
+            (None, Ask::JustReleased)=>self.mouse.physical_just_released(m),
         })
     }
 
@@ -2336,7 +2578,10 @@ impl ControlInput<'_, '_> {
             return false;
         }
         let b = self.bindings.get(c);
-        let keys = || b.key.is_some_and(|k| self.keys.just_pressed(k) && self.open_key(k)) || b.mouse.is_some_and(|m| self.mouse.just_pressed(m) && self.open_button(m));
+        let keys = || {
+            b.key.is_some_and(|k| self.open_key(k) && self.tapped(c, true).map_or_else(|| self.keys.just_pressed(k), VirtualButton::just_pressed))
+                || b.mouse.is_some_and(|m| self.open_button(m) && self.tapped(c, false).map_or_else(|| self.mouse.just_pressed(m), VirtualButton::just_pressed))
+        };
         if self.controller() {
             return self.pad_is(c, Ask::JustPressed) || (keys_with_pad() && self.physical_just_pressed(c));
         }
@@ -2349,8 +2594,20 @@ impl ControlInput<'_, '_> {
             return false;
         }
         let b = self.bindings.get(c);
-        let released = self.touch_direction(c, Ask::JustReleased) || self.pad_is(c, Ask::JustReleased) || b.key.is_some_and(|k| self.keys.just_released(k)) || b.mouse.is_some_and(|m| self.mouse.just_released(m));
+        let released = self.touch_direction(c, Ask::JustReleased)
+            || self.pad_is(c, Ask::JustReleased)
+            || b.key.is_some_and(|k| self.tapped(c, true).map_or_else(|| self.keys.just_released(k), VirtualButton::just_released))
+            || b.mouse.is_some_and(|m| self.tapped(c, false).map_or_else(|| self.mouse.just_released(m), VirtualButton::just_released));
         released && !self.pressed(c)
+    }
+}
+
+/// A worked-out button ([`KeyTaps`]) asked about as a key is.
+fn virtual_is(v: VirtualButton, ask: Ask) -> bool {
+    match ask {
+        Ask::Pressed => v.pressed,
+        Ask::JustPressed => v.just_pressed(),
+        Ask::JustReleased => v.just_released(),
     }
 }
 
@@ -2567,6 +2824,55 @@ mod tests {
         assert_eq!(app.world().resource::<Bindings>().aim, [0.5, 1.0]);
     }
 
+    #[test]
+    fn pixel_velocity_match_toggles_are_kept_apart_and_round_trip() {
+        use crate::settings_view::ControlRow as R;
+        let mut b = Bindings::game_defaults();
+        assert_eq!(b.aim_pixel_velocity, [false, false]);
+        assert!(!b.aim_pixel_velocity());
+        b.aim_pixel_velocity = [true, false];
+        assert!(b.aim_pixel_velocity());
+        b.device = InputDevice::Controller;
+        assert!(!b.aim_pixel_velocity());
+
+        let text = with_controls("", &b);
+        assert_eq!(ini_get(&text, SECTION, "Mouse Aim Pixel Velocity Match").as_deref(), Some("1"), "{text}");
+        assert_eq!(ini_get(&text, PAD_SECTION, "Stick Aim Pixel Velocity Match").as_deref(), Some("0"), "{text}");
+
+        let (mut back, mut bad) = (Bindings::game_defaults(), vec![]);
+        let (found, changed) = read_controls(&text, &mut back, &mut bad);
+        assert!(bad.is_empty(), "{bad:?}");
+        assert_eq!(found, LINES);
+        assert_eq!(back.aim_pixel_velocity, [true, false]);
+        assert!(changed.contains(&"Mouse Aim Pixel Velocity Match 1".to_string()), "{changed:?}");
+
+        // Missing lines read as false.
+        let old: String = text.lines().filter(|l| !l.contains("Pixel Velocity Match")).map(|l| format!("{l}\n")).collect();
+        let mut back = Bindings::game_defaults();
+        let (found, _) = read_controls(&old, &mut back, &mut bad);
+        assert_eq!((found, back.aim_pixel_velocity), (LINES - 2, [false, false]));
+
+        // Non-0/1 values are refused.
+        let invalid = ini_set(&text, PAD_SECTION, "Stick Aim Pixel Velocity Match", "yes");
+        let mut back = Bindings::game_defaults();
+        read_controls(&invalid, &mut back, &mut bad);
+        assert_eq!(bad, ["[Controller] Stick Aim Pixel Velocity Match=yes (not 1 or 0)"]);
+
+        // Setter, changed_controls, and restore_rows act per device.
+        let mut app = App::new();
+        app.insert_resource(Bindings::game_defaults());
+        set_aim_pixel_velocity(app.world_mut(), true);
+        app.world_mut().resource_mut::<Bindings>().device = InputDevice::Controller;
+        set_aim_pixel_velocity(app.world_mut(), true);
+        assert_eq!(app.world().resource::<Bindings>().aim_pixel_velocity, [true, true]);
+        assert_eq!(
+            changed_controls(app.world().resource::<Bindings>()),
+            [R::Device, R::AimPixelVelocity(InputDevice::KeyboardMouse), R::AimPixelVelocity(InputDevice::Controller)]
+        );
+        restore_rows(app.world_mut(), &[R::AimPixelVelocity(InputDevice::Controller)]);
+        assert_eq!(app.world().resource::<Bindings>().aim_pixel_velocity, [true, false]);
+    }
+
     /// #1632: centimetres of mouse travel for a full turn at 1600 dpi, reading the
     /// sensitivity as radians a count (see `MOUSE_SENSITIVITY` above).
     fn cm_per_turn_at_1600_dpi(m: f32) -> f32 {
@@ -2656,11 +2962,44 @@ mod tests {
             assert!(x.key.is_some() || x.mouse.is_some(), "{c:?}");
         }
         let extra = GAME_CONTROLS.len() - MODE_CONTROLS - BOUND_EXTRA_CONTROLS;
-        for (c, _, _) in &GAME_CONTROLS[TWEAK_CONTROLS..extra] {
+        // Push to Talk, the voice chat's, starts on B (a key no other default binding uses).
+        for (c, _, _) in GAME_CONTROLS[TWEAK_CONTROLS..extra].iter().filter(|(c, _, _)| *c != Control::VoicePushToTalk) {
             assert_eq!(b.get(*c), Binding { key: None, mouse: None }, "{c:?}");
         }
+        assert_eq!(b.get(Control::VoicePushToTalk), Binding { key: Some(KeyCode::KeyB), mouse: None });
         assert_eq!(b.get(Control::Console), Binding { key: Some(KeyCode::Backquote), mouse: None });
         assert_eq!(b.get(Control::Screenshot), Binding { key: Some(KeyCode::F12), mouse: None });
+    }
+
+    /// An INI from before the voice chat has no Push to Talk line: the default B must not
+    /// land on a control that already uses B (read without a swap), or the microphone would
+    /// open with that control. A free B, or a line the player wrote, is kept.
+    #[test]
+    fn push_to_talk_default_never_shares_a_key() {
+        let ptt = Control::VoicePushToTalk;
+        let b_key = Binding { key: Some(KeyCode::KeyB), mouse: None };
+        // An old INI binds Jump to B and has no Push to Talk line.
+        let mut taken = Bindings::game_defaults();
+        taken.set(Control::Jump, b_key);
+        let old: String = with_controls("", &taken).lines().filter(|l| !l.starts_with("Voice: Push to Talk")).map(|l| format!("{l}
+")).collect();
+        let mut back = Bindings::game_defaults();
+        assert_eq!(back.get(ptt), b_key);
+        read_controls(&old, &mut back, &mut vec![]);
+        assert_eq!(back.get(Control::Jump), b_key);
+        assert_eq!(back.get(ptt), Binding { key: None, mouse: None });
+        // B free in the old INI: the default stays.
+        let free: String = with_controls("", &Bindings::game_defaults()).lines().filter(|l| !l.starts_with("Voice: Push to Talk")).map(|l| format!("{l}
+")).collect();
+        let mut back = Bindings::game_defaults();
+        read_controls(&free, &mut back, &mut vec![]);
+        assert_eq!(back.get(ptt), b_key);
+        // A Push to Talk line (B written by the player) is theirs, shared or not.
+        let written = with_controls("", &taken);
+        assert!(written.contains("Voice: Push to Talk="), "{written}");
+        let mut back = Bindings::game_defaults();
+        read_controls(&written, &mut back, &mut vec![]);
+        assert_eq!(back.get(ptt), b_key);
     }
 
     /// Photo Mode's one binding, its opener (#3634, the maintainer's decision): no key and no
@@ -2800,6 +3139,93 @@ Rumble=1"), "{text}");
         assert_eq!(b.rebind(Control::Use, Input::Mouse(MouseButton::Right)), [Control::Block]);
         assert_eq!(b.get(Control::Block).mouse, Some(MouseButton::Left));
         assert_eq!(b.get(Control::Use).mouse, Some(MouseButton::Right));
+    }
+
+    /// #6536: Vanity Camera's key is Grab's (Z) until bound elsewhere: rebinding Grab takes it
+    /// along (the control that had the new key gets Z), a third control taking their key
+    /// moves both, and binding Vanity Camera elsewhere leaves Grab its key and hands the
+    /// control that had the new one none; an INI from before it gives it Grab's key.
+    #[test]
+    fn the_vanity_camera_key_is_grabs_until_bound_elsewhere() {
+        let (z, v, space) = (Some(KeyCode::KeyZ), Some(KeyCode::KeyV), Some(KeyCode::Space));
+        let mut b = Bindings::game_defaults();
+        assert_eq!((b.get(Control::Grab).key, b.get(Control::VanityCamera).key), (z, z));
+        assert_eq!(b.rebind(Control::Grab, Input::Key(KeyCode::KeyV)), [Control::Vats, Control::VanityCamera]);
+        assert_eq!((b.get(Control::Grab).key, b.get(Control::VanityCamera).key, b.get(Control::Vats).key), (v, v, z));
+        assert_eq!(b.rebind(Control::Jump, Input::Key(KeyCode::KeyV)), [Control::Grab, Control::VanityCamera]);
+        assert_eq!((b.get(Control::Grab).key, b.get(Control::VanityCamera).key), (space, space), "still together");
+        assert_eq!(b.rebind(Control::VanityCamera, Input::Key(KeyCode::KeyE)), [Control::Activate]);
+        assert_eq!((b.get(Control::VanityCamera).key, b.get(Control::Grab).key, b.get(Control::Activate).key), (Some(KeyCode::KeyE), space, None));
+        assert_eq!(b.get(Control::GlancePageNext).key, Some(KeyCode::KeyE), "the glance keeps its own");
+        assert!(b.rebind(Control::VanityCamera, Input::Key(KeyCode::Space)).is_empty(), "back on Grab's key, no swap");
+        // An INI from before Vanity Camera: Grab's key as read; one with its line keeps it.
+        let mut b = Bindings::game_defaults();
+        read_controls("[Controls]\nJump=Z\nGrab=Space\n", &mut b, &mut Vec::new());
+        assert_eq!(b.get(Control::VanityCamera).key, space);
+        let mut b = Bindings::game_defaults();
+        read_controls("[Controls]\nGrab=Space\nVanity Camera=K\n", &mut b, &mut Vec::new());
+        assert_eq!(b.get(Control::VanityCamera).key, Some(KeyCode::KeyK));
+    }
+
+    /// #6536: armed, a second press of Vanity Camera's key within the double-tap window is
+    /// its press and nothing else; the key held past the window is a hold (Grab's press); a
+    /// single tap, or two too far apart, is neither; not armed, neither.
+    #[test]
+    fn a_double_tap_is_the_vanity_cameras_and_a_hold_grabs() {
+        const DT: f32 = 1.0 / 60.0;
+        let w = crate::control::DOUBLE_TAP;
+        // Runs of frames (down, how many): the double tap's and the hold's presses.
+        let run = |armed: bool, runs: &[(bool, usize)]| {
+            let (mut t, mut before) = (KeyTaps::default(), false);
+            let (mut double, mut held) = (0, 0);
+            for &(down, n) in runs {
+                for _ in 0..n {
+                    t.step(armed, down, down && !before, w, DT);
+                    before = down;
+                    double += usize::from(t.double.just_pressed());
+                    held += usize::from(t.held.just_pressed());
+                }
+            }
+            (double, held)
+        };
+        assert_eq!(run(true, &[(true, 3), (false, 3), (true, 3), (false, 20)]), (1, 0), "a double tap");
+        assert_eq!(run(true, &[(true, 3), (false, 30)]), (0, 0), "a single tap");
+        assert_eq!(run(true, &[(true, 30), (false, 5)]), (0, 1), "a hold");
+        assert_eq!(run(true, &[(true, 3), (false, 20), (true, 3), (false, 30)]), (0, 0), "two taps too far apart");
+        assert_eq!(run(false, &[(true, 3), (false, 3), (true, 3), (false, 20), (true, 30)]), (0, 0), "not armed");
+        // Held from before the arming: a hold already, with no fresh press of it.
+        let mut t = KeyTaps::default();
+        t.step(false, true, true, w, DT);
+        t.step(true, true, false, w, DT);
+        assert!(t.held.pressed && !t.held.just_pressed());
+        t.step(true, false, false, w, DT);
+        assert!(t.held.just_released());
+    }
+
+    /// #6536: through the controls, Vanity Camera never takes a plain press of its key, and
+    /// while its double tap is armed Grab on the same key reads the hold, not the key.
+    #[test]
+    fn grab_on_the_vanity_key_reads_the_hold_while_armed() {
+        let w = crate::control::DOUBLE_TAP;
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>().init_resource::<ButtonInput<MouseButton>>().init_resource::<Bindings>().init_resource::<KeyTaps>();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyZ);
+        let mut sys = bevy::ecs::system::SystemState::<ControlInput>::new(app.world_mut());
+        let c = sys.get(app.world()).unwrap();
+        assert!(c.just_pressed(Control::Grab) && !c.pressed(Control::VanityCamera), "not armed: Z grabs at once");
+        app.world_mut().resource_mut::<KeyTaps>().step(true, true, true, w, 0.01);
+        let c = sys.get(app.world()).unwrap();
+        assert!(!c.pressed(Control::Grab) && !c.just_pressed(Control::Grab) && !c.pressed(Control::VanityCamera), "the first press: neither yet");
+        app.world_mut().resource_mut::<KeyTaps>().step(true, true, false, w, 0.5);
+        let c = sys.get(app.world()).unwrap();
+        assert!(c.just_pressed(Control::Grab) && c.pressed(Control::Grab) && !c.pressed(Control::VanityCamera), "held past the window: Grab's");
+        let mut t = KeyTaps::default();
+        t.step(true, true, true, w, 0.01);
+        t.step(true, false, false, w, 0.05);
+        t.step(true, true, true, w, 0.05);
+        *app.world_mut().resource_mut::<KeyTaps>() = t;
+        let c = sys.get(app.world()).unwrap();
+        assert!(c.just_pressed(Control::VanityCamera) && !c.pressed(Control::Grab), "a double tap: Vanity Camera's");
     }
 
     #[test]

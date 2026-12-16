@@ -9,7 +9,7 @@ winit and bevy_winit already split between AppKit and UIKit.
 | Name | Set on | Used for |
 |---|---|---|
 | `apple_metal` | macOS, iOS (Mac Catalyst too) | MetalFX (`src/apple/metalfx.rs`), FSR's Metal checks, the bindless slab limits of the materials (`nif_material.rs`, `nif_surface_blend.rs`, `terrain.rs`; Bevy's own Apple limit, `bevy_render` `bindless.rs`), the render schedule kept on the main thread (`main.rs`) |
-| `uikit` | iOS but not Mac Catalyst | the iPad's keyboard and mouse (`src/apple/ios_input.rs`, `ios_input.m`), the app sandbox's data folder and the native full-screen window (`main.rs`, `window_mode.rs`) |
+| `uikit` | iOS but not Mac Catalyst | keyboard and mouse (`src/apple/ios_input.rs`, `ios_input.m`), GameController pads (`src/apple/gamepad.rs`, `gamepad.m`), the app sandbox's data folder and the native full-screen window (`main.rs`, `window_mode.rs`) |
 
 `engine/nvforever/build.rs` and `engine/nvf-assets/build.rs` set them; another crate that
 needs one adds the same lines. Cargo's target tables cannot read them, so

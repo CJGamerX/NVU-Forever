@@ -58,6 +58,7 @@ impl Sample {
     }
 }
 
+#[cfg(uikit)]
 mod native {
     use super::*;
     use bevy::ecs::system::NonSendMarker;
@@ -159,6 +160,7 @@ mod native {
     }
 }
 
+#[cfg(uikit)]
 pub use native::GamepadPlugin;
 
 #[cfg(test)]

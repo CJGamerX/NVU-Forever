@@ -20,6 +20,7 @@ mod crosshair_prompt_tests;
 mod crosshair_sleeper_tests;
 mod crosshair_water_tests;
 mod perk_choice_tests;
+mod recipe_activation_tests;
 mod reticle_limb_tests;
 mod sip_pace_tests;
 
@@ -53,11 +54,11 @@ const SETTLER_REF: u32 = 0x30B; // ACHR of SETTLER
 const NPC_REF: u32 = 0x30C; // a living NPC (ACHR of NPC)
 const ROBOT_REF: u32 = 0x30D; // ACRE of ROBOT
 
-fn base(id: u32, name: Option<&str>, data: BaseData) -> BaseForm {
+pub(crate) fn base(id: u32, name: Option<&str>, data: BaseData) -> BaseForm {
     BaseForm { id: FormId(id), sig: *b"MISC", edid: Some(format!("Edid{id:X}")), name: name.map(Into::into), script: None, prompt: None, voice_filter: false, data }
 }
 
-fn item(kind: ItemKind) -> BaseData {
+pub(crate) fn item(kind: ItemKind) -> BaseData {
     BaseData::Item(Item { kind, value: Some(1), money: None, weight: Some(0.5), slots: None, projectile: None, health: None, non_playable: false, cant_drop: false, armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None })
 }
 
@@ -90,7 +91,7 @@ pub(crate) fn placed(id: u32, base: u32, cell: u32) -> PlacedRef {
         open_by_default: false,
         primitive: None,
         activate_parents: Vec::new(),
-        parent_activate_only: false,
+        parent_activate_only: false, ignored_by_sandbox: false,
         prompt: None,
         radiation: None,
         radius: None,
@@ -198,7 +199,7 @@ pub(crate) fn scene(colliding: &[(u32, f32)]) -> App {
     }
     let me = world.add_character(1, CharacterParams::default(), [0.0, 0.0, 0.0]);
     let mut phys = PhysState::default();
-    (phys.world, phys.player) = (world, Some(me));
+    (phys.world, phys.player) = (world.into(), Some(me));
     let mut app = App::new();
     app.insert_resource(sim())
         .insert_resource(PlayWorld(play_data(index())))
@@ -219,6 +220,7 @@ pub(crate) fn scene(colliding: &[(u32, f32)]) -> App {
         .add_message::<crate::lockpick::OpenLockpick>()
         .add_message::<crate::pickpocket::OpenPickpocket>()
         .add_message::<crate::pickpocket::Pickpocketed>()
+        .add_message::<crate::drink_world::BottleUsed>()
         .add_message::<crate::ui_sounds::UiSound>()
         .add_systems(Update, (find_target, activate, sync_visuals).chain());
     crate::visual_root_cache::install(&mut app);
@@ -409,6 +411,24 @@ fn a_door_sends_travel_and_a_locked_chest_to_the_lockpicking_menu() {
     // Without its key: the lockpicking menu is asked for (it opens or says why not).
     let asked: Vec<u32> = drain::<crate::lockpick::OpenLockpick>(&mut app).into_iter().map(|o| o.reference).collect();
     assert_eq!(asked, vec![SAFE_REF]);
+}
+
+#[test]
+fn a_key_locked_load_door_sends_no_open_sound() {
+    // A load door locked to need a key, tried without it: the lockpicking menu is asked
+    // for (it says the lock needs a key) and the door's open sound is not (#6980).
+    let mut app = scene(&[(DOOR_REF, 50.0)]);
+    app.world_mut().resource_mut::<SimState>().world.lock(FormId(DOOR_REF), Some(255)).unwrap();
+    app.update();
+    press_e(&mut app);
+    assert!(drain::<TravelRequest>(&mut app).is_empty());
+    assert_eq!(drain::<crate::lockpick::OpenLockpick>(&mut app).into_iter().map(|o| o.reference).collect::<Vec<_>>(), vec![DOOR_REF]);
+    assert!(drain::<crate::world_sounds::Activated>(&mut app).is_empty());
+    // Unlocked, it takes the player through with its open sound.
+    app.world_mut().resource_mut::<SimState>().world.unlock(FormId(DOOR_REF)).unwrap();
+    press_e(&mut app);
+    assert_eq!(drain::<TravelRequest>(&mut app).len(), 1);
+    assert_eq!(drain::<crate::world_sounds::Activated>(&mut app).into_iter().map(|a| a.reference).collect::<Vec<_>>(), vec![DOOR_REF]);
 }
 
 #[test]

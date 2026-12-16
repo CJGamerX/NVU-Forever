@@ -20,6 +20,10 @@ type GuestResult<T> = Result<T, types::Error>;
 #[derive(Default)]
 pub(super) struct State {
     filters: Vec<events::Filter>,
+    pub(super) events_v02_mask: u32,
+    pub(super) events_v03_mask: u32,
+    pub(super) events_v031_mask: u32,
+    pub(super) pre_damage_subscribed: bool,
     pub(super) hooks: u8,
     schema: ConfigSchema,
     values: BTreeMap<String, ConfigValue>,
@@ -250,6 +254,23 @@ impl ui::Host for Data {
 }
 
 impl Host {
+    /// [`Host::load_package_in_game`] without a game: a mod whose load reads
+    /// game state fails to load (a motion replay, `motion_capture`).
+    pub fn load_package(&mut self, package: &Package, home: &Path) -> anyhow::Result<()> {
+        let ini = crate::config::overrides(home);
+        let source = super::script_host::PackageSource::read(package, None)?;
+        self.load_impl(
+            &package.manifest,
+            source.borrow(),
+            None,
+            State::from_package(package, &ini)?,
+            false,
+            |engine| super::TICKERS.acquire(engine),
+        )?;
+        self.config_home = Some(home.to_owned());
+        Ok(())
+    }
+
     pub fn load_package_in_game(
         &mut self,
         package: &Package,
@@ -257,18 +278,24 @@ impl Host {
         vfs: Option<&fnv_vfs::Vfs>,
         game: &mut Game<'_>,
     ) -> anyhow::Result<()> {
+        self.purge_faulted_boxes(Some(game));
         let ini = crate::config::overrides(home);
+        let source = super::script_host::PackageSource::read(package, vfs)?;
         self.load_impl(
             &package.manifest,
-            &package.read_bytes(vfs)?,
+            source.borrow(),
             Some(game),
             State::from_package(package, &ini)?,
+            false,
             |engine| super::TICKERS.acquire(engine),
-        )
+        )?;
+        self.config_home = Some(home.to_owned());
+        Ok(())
     }
 
     /// Refreshes effective settings in load order and notifies guests in key order.
     pub fn reload_config(&mut self, home: &Path, mut game: Option<&mut Game<'_>>) {
+        self.purge_faulted_boxes(game.as_deref_mut());
         let ini = crate::config::overrides(home);
         for index in 0..self.mods.len() {
             let module = &mut self.mods[index];
@@ -287,6 +314,14 @@ impl Host {
             if !changed.is_empty() {
                 if let Some(visual) = module.visual.lock().unwrap().as_mut() {
                     visual
+                        .store
+                        .data_mut()
+                        .extensions
+                        .values
+                        .clone_from(&state.values);
+                }
+                if let Some(motion) = module.motion.as_mut() {
+                    motion
                         .store
                         .data_mut()
                         .extensions

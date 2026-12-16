@@ -106,9 +106,10 @@
 //!   `dismiss_message_boxes` act on the game's menu as the headless run does. A message
 //!   box no step is waiting for is answered after [`BOX_SECS`] s (headless such a box
 //!   holds nothing up): one with a single button is closed, as a player presses OK; of
-//!   several buttons the last one shown is picked, which is the way on in the boxes
-//!   seen so far (leaving Goodsprings: "Edit Name", "Rebuild Character", "Finished -
-//!   Travel Onward"; the first button there opened the name menu again and again).
+//!   several buttons the way on is picked: for the records in [`EXIT_BUTTONS`] the
+//!   button it names by index (leaving Goodsprings, the character revision box's last:
+//!   its first opened the name menu again and again; the Auto-Doc's first, #5234), else
+//!   a button whose label is a plain exit word ([`EXIT_WORDS`]), else the first shown.
 //!
 //! - **The player is driven like an NPC and acts directly.** It walks the navmesh paths
 //!   the NPCs walk (`fnv_nav`, through doors) on its own movement controls, so the
@@ -147,7 +148,7 @@
 //!   2. a talking activator within [`BESIDE_DOOR`] units: REPCONN's research labs are
 //!      opened by the intercom beside their door (REPCONMidToTopDoorIntercom), which
 //!      has no trigger and answers only the player's own activation (its OnActivate sets
-//!      the flag Chris's "I'm letting you in" greeting is conditioned on, and that
+//!      the flag Chris's greeting that lets the player in (INFO 000CD87E) is conditioned on, and that
 //!      line's end script unlocks the door); no step of the headless chain goes near it;
 //!   3. any other reference within [`BESIDE_DOOR`] whose script has an OnActivate block
 //!      and that is no actor: the button a player would press.
@@ -588,7 +589,7 @@ enum Errand {
     Search(FormId),
     /// Take an item from a holder, or where it lies (`from` is then the item's own
     /// reference).
-    Take { from: FormId, item: FormId, count: i32, lying: bool },
+    Take { from: FormId, item: FormId, collection: bool, lying: bool },
     /// Use the entry of a terminal that works a locked door.
     Terminal { reference: FormId, base: FormId, item: usize, door: u32 },
     /// Switch off a speaker whose noise sets the player's collar counting down: Dead
@@ -858,8 +859,10 @@ struct Pilot {
     woke: u8,
     /// Attackers the player could not kill: left alone for the rest of the chain.
     given_up: Vec<FormId>,
-    /// How many of an `add_item`'s item the player had when the step began.
-    mark_items: i32,
+    /// Items from the chain's initial inventory and items already credited to a step.
+    collection_stock: CollectionStock,
+    /// How many units the current collection step still needs.
+    collection_left: i32,
     /// For a `say_info` kept company: how many lines had been begun when the chain (in
     /// a campaign, the first chain) began, and since when the speaker has stood where it stands.
     mark: u64,
@@ -983,7 +986,8 @@ impl Pilot {
             known_seen: Vec::new(),
             woke: 0,
             given_up: Vec::new(),
-            mark_items: 0,
+            collection_stock: CollectionStock::default(),
+            collection_left: 0,
             mark: 0,
             completed_mark: 0,
             step_lines: 0,
@@ -1121,6 +1125,24 @@ impl Pilot {
         self.retalk = None;
         self.trigger_rewalks = 0;
         self.near_since = None;
+    }
+
+    /// Seed `collection_stock` from the player's current inventory after given-state setup.
+    fn init_collection_stock(&mut self, world: &mut fnv_sim::World) {
+        let inventory = world.inventory_mut(FormId::PLAYER_REF).ok();
+        self.collection_stock = inventory.map_or_else(CollectionStock::default, |inv| CollectionStock::new(inv.iter()));
+    }
+
+    /// Lower credited counts whenever the player's inventory shrinks (e.g. handover or drop).
+    fn reconcile_collection_stock(&mut self, world: &fnv_sim::World) {
+        let inventory = world.peek(FormId::PLAYER_REF).and_then(|state| state.inventory.as_ref());
+        self.collection_stock.reconcile(inventory);
+    }
+
+    /// Credit newly acquired units and return the current step's remaining count.
+    fn claim_collection(&mut self, item: FormId, have: i32) -> i32 {
+        self.collection_left -= self.collection_stock.claim(item, have, self.collection_left);
+        self.collection_left
     }
 
     /// A step, or a fallback, done as the headless run does it: counted.
@@ -1322,6 +1344,32 @@ fn fast_travel_leg(path: &fnv_nav::Path, scripted: impl Fn(u32) -> bool) -> Opti
     }
 }
 
+/// What of a long way up to a locked door is cut short (a stand-in for fast travel): the
+/// stretch that ends at the door when that stretch is out of doors, up to the door; when
+/// the door is indoors (Francine Garret's behind the Atomic Wrangler's bar, #5184), the
+/// last stretch out of doors before it, whole, as [`fast_travel_leg`] cuts an open way.
+/// An interior is never a fast travel away, so cutting the door's own leg cut nothing and
+/// the player walked from Goodsprings to Freeside. Never past a door whose script does
+/// something when used, as for an open way. `None` when nothing out of doors is left.
+fn locked_door_cut(path: &fnv_nav::Path, locked: impl Fn(u32) -> bool, scripted: impl Fn(u32) -> bool) -> Option<(Space, Vec<[f32; 3]>)> {
+    let (at, pts) = path.legs.iter().enumerate().find_map(|(i, leg)| {
+        if let Some(stop) = leg.door_stops.iter().find(|st| locked(st.door)) {
+            return Some((i, leg.points[..=stop.point.min(leg.points.len().saturating_sub(1))].to_vec()));
+        }
+        leg.door.is_some_and(|d| locked(d.door)).then(|| (i, leg.points.clone()))
+    })?;
+    let (at, pts) = if matches!(path.legs[at].space, Space::World(_)) {
+        (at, pts)
+    } else {
+        let before = path.legs[..at].iter().rposition(|l| matches!(l.space, Space::World(_)))?;
+        (before, path.legs[before].points.clone())
+    };
+    match path.legs[..at].iter().position(|l| l.door.is_some_and(|d| scripted(d.door))) {
+        Some(i) => matches!(path.legs[i].space, Space::World(_)).then(|| (path.legs[i].space, path.legs[i].points.clone())),
+        None => Some((path.legs[at].space, pts)),
+    }
+}
+
 /// An observed load-door crossing advances its leg or starts a new plan on the far side.
 fn crossed_load_door(w: &mut Walk, scripted: bool, same_space: bool, now: f64, feet: [f32; 3]) {
     if scripted {
@@ -1406,7 +1454,7 @@ fn update_walk_travel(w: &mut Walk, here: Place, moving_to: Option<Space>, now: 
 
 #[cfg(test)]
 mod scripted_door_travel_tests {
-    use super::{ByHand, Follower, MOJAVE, Place, Space, WALK_MAX, WalkTravel, crossed_load_door, fast_travel_leg, fast_travel_to, remember_scripted_load_door, update_walk_travel, walk_to};
+    use super::{ByHand, Follower, MOJAVE, Place, Space, WALK_MAX, WalkTravel, crossed_load_door, fast_travel_leg, fast_travel_to, locked_door_cut, remember_scripted_load_door, update_walk_travel, walk_to};
     use fnv_nav::{Leg, Path, graph::DoorEdge};
 
     const SCRIPTED: u32 = 1;
@@ -1429,6 +1477,46 @@ mod scripted_door_travel_tests {
         assert_eq!(fast_travel_leg(&route(Space::World(10)), scripted), Some(0));
         assert_eq!(fast_travel_leg(&route(Space::Interior(10)), scripted), None);
         assert_eq!(fast_travel_leg(&route(Space::World(10)), |_| false), Some(1));
+    }
+
+    /// Out of doors to an interior whose locked door is the way (#5184): the stretch out of
+    /// doors is cut, whole, not the interior's (never a fast travel away).
+    #[test]
+    fn a_locked_door_indoors_cuts_the_stretch_out_of_doors_before_it() {
+        const LOCKED: u32 = 7;
+        let door = |d| Some(DoorEdge { door: d, to_door: 0, arrival: [0.0; 3], arrival_heading: 0.0, to: 0, door_at: None });
+        let leg = |space, end: f32, door| Leg {
+            space, points: vec![[0.0, 0.0, 0.0], [end / 2.0, 0.0, 0.0], [end, 0.0, 0.0]],
+            corridor: Vec::new(), door, door_stops: Vec::new(), hops: Vec::new(),
+        };
+        let interior = Space::Interior(0x0010_0000);
+        let path = |legs: Vec<Leg>| Path { length: WALK_MAX * 3.0, legs, expanded: 0, start_snap: 0.0, goal_snap: 0.0 };
+        let locked = |d| d == LOCKED;
+
+        // Mojave, through the casino's door (unlocked), to the locked door at its end.
+        let indoors = path(vec![leg(Space::World(MOJAVE), WALK_MAX * 3.0, door(2)), leg(interior, 800.0, door(LOCKED)), leg(interior, 100.0, None)]);
+        let (space, pts) = locked_door_cut(&indoors, locked, |_| false).expect("a stretch out of doors");
+        assert_eq!(space, Space::World(MOJAVE));
+        assert_eq!(pts, indoors.legs[0].points);
+        assert!(fast_travel_to(Space::World(MOJAVE), space));
+
+        // The locked door opens in place inside: the same.
+        let mut stop = indoors.clone();
+        stop.legs[1].door = None;
+        stop.legs[1].door_stops.push(fnv_nav::DoorStop { door: LOCKED, point: 1 });
+        assert_eq!(locked_door_cut(&stop, locked, |_| false).map(|c| c.0), Some(Space::World(MOJAVE)));
+
+        // A locked door out of doors: its own stretch, up to the door.
+        let mut outdoors = path(vec![leg(Space::World(MOJAVE), WALK_MAX * 3.0, None)]);
+        outdoors.legs[0].door_stops.push(fnv_nav::DoorStop { door: LOCKED, point: 1 });
+        assert_eq!(locked_door_cut(&outdoors, locked, |_| false), Some((Space::World(MOJAVE), outdoors.legs[0].points[..=1].to_vec())));
+
+        // Nothing out of doors before it, or a scripted door from indoors in the way: none.
+        let inside = path(vec![leg(interior, 800.0, door(LOCKED))]);
+        assert_eq!(locked_door_cut(&inside, locked, |_| false), None);
+        let scripted = path(vec![leg(interior, 800.0, door(SCRIPTED)), leg(Space::World(MOJAVE), WALK_MAX * 3.0, door(2)), leg(interior, 800.0, door(LOCKED))]);
+        assert_eq!(locked_door_cut(&scripted, locked, |d| d == SCRIPTED), None);
+        assert_eq!(locked_door_cut(&scripted, locked, |_| false).map(|c| c.0), Some(Space::World(MOJAVE)));
     }
 
     #[test]
@@ -2184,17 +2272,7 @@ fn walk_inner(
                     Ok(path) if path.length > WALK_MAX && !w.cut && !h.locks.movement => {
                         w.cut = true;
                         let locked = |d: u32| nav.graph.door_locks.contains_key(&d);
-                        let mut upto: Option<(Space, Vec<[f32; 3]>)> = None;
-                        for leg in &path.legs {
-                            if let Some(stop) = leg.door_stops.iter().find(|st| locked(st.door)) {
-                                upto = Some((leg.space, leg.points[..=stop.point.min(leg.points.len() - 1)].to_vec()));
-                                break;
-                            }
-                            if leg.door.is_some_and(|d| locked(d.door)) {
-                                upto = Some((leg.space, leg.points.clone()));
-                                break;
-                            }
-                        }
+                        let upto = h.game(|g| locked_door_cut(&path, locked, |door| door_scripted(g, door))).flatten();
                         match upto.filter(|(space, pts)| (fast_travel_to(here.space, *space) || capital_world(h, *space)) && pts.len() > 1) {
                             Some((space, pts)) => {
                                 let at = Place { space, pos: tail_point(&pts, WALK_TAIL) };
@@ -3549,7 +3627,7 @@ fn fetch_key(p: &mut Pilot, poked: &mut Vec<(u32, u32)>, errand: &mut Option<(Er
         Some((from, cell, pos, lying)) => {
             let space = cell.and_then(|c| crate::nav::space_of_cell(world, c.0)).unwrap_or(space_of(h.location));
             info!("pilot: step {}: door {door:08X} wants {name} ({key:08X}): the player goes for it", p.i);
-            *errand = Some((Errand::Take { from, item: FormId(key), count: 1, lying }, Place { space, pos }));
+            *errand = Some((Errand::Take { from, item: FormId(key), collection: false, lying }, Place { space, pos }));
             true
         }
         None => {
@@ -6246,12 +6324,10 @@ fn step(p: &mut Pilot, h: &mut Hands) -> Option<Option<String>> {
             });
             let Some(Some((it, have, found))) = state else { return Some(Some(format!("{item}: no such item"))) };
             if p.part == 0 {
-                // What the player had when the step began decides when it has enough.
-                p.mark_items = have;
+                p.collection_left = (*count).max(0);
                 p.part = 1;
             }
-            let remaining = add_item_shortfall(p.mark_items, have, *count);
-            if remaining == 0 || (p.part == 1 && have >= *count && find_item_none(&found)) {
+            if p.claim_collection(it, have) == 0 {
                 info!("pilot: step {}: the player carries {have} {item}", p.i);
                 return Some(None);
             }
@@ -6259,7 +6335,7 @@ fn step(p: &mut Pilot, h: &mut Hands) -> Option<Option<String>> {
                 Some((from, cell, pos, lying)) if p.part == 1 => {
                     let space = cell.and_then(|c| crate::nav::space_of_cell(world, c.0)).unwrap_or(space_of(h.location));
                     info!("pilot: step {}: {item} is to be found: the player goes for it", p.i);
-                    p.errand = Some((Errand::Take { from, item: it, count: *count, lying }, walk_to(Place { space, pos }, None, NEAR_TARGET, p.now, feet), p.now, 0));
+                    p.errand = Some((Errand::Take { from, item: it, collection: true, lying }, walk_to(Place { space, pos }, None, NEAR_TARGET, p.now, feet), p.now, 0));
                     p.part = 2;
                     None
                 }
@@ -6273,9 +6349,16 @@ fn step(p: &mut Pilot, h: &mut Hands) -> Option<Option<String>> {
                     if matches!(&p.errand, Some((Errand::Take { item: i, .. }, ..)) if *i == it) {
                         p.errand = None;
                     }
-                    let fallback = Action::AddItem { to: to.clone(), item: item.clone(), count: remaining };
                     let mut applier = std::mem::take(&mut p.applier);
-                    let r = h.game(|g| runner::apply_now(g, &mut applier, &fallback));
+                    let grant = Action::AddItem { to: to.clone(), item: item.clone(), count: p.collection_left };
+                    let r = h.game(|g| {
+                        let result = runner::apply_now(g, &mut applier, &grant);
+                        if result.is_ok() {
+                            let have = g.world.item_count(FormId::PLAYER_REF, it).unwrap_or(0);
+                            p.claim_collection(it, have);
+                        }
+                        result
+                    });
                     p.applier = applier;
                     Some(r.and_then(|r| r.err()))
                 }
@@ -6606,10 +6689,15 @@ fn worth_taking(g: &Game, body: FormId) -> Vec<(FormId, i32)> {
 
 /// Transfer a stack taken by an errand and run its item script before
 /// `Runtime::player_action` snapshots the player's inventory.
-fn take_from_inventory(g: &mut Game, from: FormId, item: FormId, count: i32) -> i32 {
+///
+/// When `per_unit_on_add` is true (collection errands), `OnAdd` fires once per
+/// transferred unit so any quest, mod, or DLC counter maintained in an item's
+/// `OnAdd` block advances for every unit even when taken as a stack (`[design]`).
+fn take_from_inventory(g: &mut Game, from: FormId, item: FormId, count: i32, per_unit_on_add: bool) -> i32 {
     let player = FormId::PLAYER_REF;
     let moved = g.world.transfer(from, player, item, count).unwrap_or(0);
-    if moved > 0 {
+    let acquisitions = if per_unit_on_add { moved } else { moved.min(1) };
+    for _ in 0..acquisitions {
         g.item_event(player, item, fnv_game::game::event::ON_ADD, Some(fnv_script::vm::Value::Ref(player.0)));
     }
     moved
@@ -6708,7 +6796,7 @@ fn run_errand(p: &mut Pilot, h: &mut Hands) -> bool {
             let taken = h.game(|g| {
                 let take = worth_taking(g, body);
                 take.into_iter().filter_map(|(item, count)| {
-                    let moved = take_from_inventory(g, body, item, count);
+                    let moved = take_from_inventory(g, body, item, count, false);
                     (moved > 0).then(|| format!("{moved} {}", g.data.name(item)))
                 }).collect::<Vec<_>>()
             });
@@ -6719,14 +6807,25 @@ fn run_errand(p: &mut Pilot, h: &mut Hands) -> bool {
             }
             true
         }
-        Errand::Take { from, item, count, lying } => {
-            let (from, item, count, lying) = (*from, *item, *count, *lying);
-            let name = h.game(|g| g.data.name(item)).unwrap_or_default();
+        Errand::Take { from, item, collection, lying } => {
+            let (from, item, collection, lying) = (*from, *item, *collection, *lying);
+            let (name, left, moved) = h.game(|g| {
+                let left = if collection {
+                    let have = g.world.item_count(FormId::PLAYER_REF, item).unwrap_or(0);
+                    p.claim_collection(item, have)
+                } else {
+                    1
+                };
+                let moved = if lying || left == 0 { 0 } else { take_from_inventory(g, from, item, left, collection) };
+                (g.data.name(item), left, moved)
+            }).unwrap_or_default();
+            if left == 0 {
+                return true;
+            }
             if lying {
                 let done = h.activate(from);
                 info!("pilot: step {}: picks up {name} where it lies: {}", p.i, outcome(done.as_ref()));
             } else {
-                let moved = h.game(|g| take_from_inventory(g, from, item, count.max(1))).unwrap_or(0);
                 let holder = h.game(|g| g.data.name(from)).unwrap_or_default();
                 info!("pilot: step {}: takes {name} from {holder}: {}", p.i, if moved > 0 { "taken" } else { "not there any more" });
             }
@@ -7489,36 +7588,29 @@ fn shoot_object(p: &mut Pilot, h: &mut Hands, name: &str, weapon: &str, a: &Acti
     None
 }
 
-/// The deficit against the pre-step inventory plus the requested count.
-fn add_item_shortfall(before: i32, have: i32, count: i32) -> i32 {
-    let deficit = i64::from(before) + i64::from(count) - i64::from(have);
-    deficit.clamp(0, i64::from(i32::MAX)) as i32
-}
+/// Units in the player's current inventory that cannot satisfy another collection.
+#[derive(Default)]
+struct CollectionStock(std::collections::BTreeMap<FormId, i32>);
 
-#[cfg(test)]
-mod add_item_tests {
-    use super::add_item_shortfall;
-
-    #[test]
-    fn no_take_leaves_the_entire_requested_count() {
-        assert_eq!(add_item_shortfall(5, 5, 15), 15);
+impl CollectionStock {
+    fn new(initial: impl IntoIterator<Item = (FormId, i32)>) -> Self {
+        Self(initial.into_iter().filter(|&(_, count)| count > 0).collect())
     }
 
-    #[test]
-    fn a_partial_take_leaves_only_the_deficit() {
-        assert_eq!(add_item_shortfall(5, 6, 15), 14);
+    fn reconcile(&mut self, inventory: Option<&fnv_sim::inventory::Inventory>) {
+        self.0.retain(|&item, credited| {
+            *credited = (*credited).min(inventory.map_or(0, |inv| inv.count(item)));
+            *credited > 0
+        });
     }
 
-    #[test]
-    fn a_full_take_or_surplus_leaves_nothing_to_add() {
-        assert_eq!(add_item_shortfall(5, 20, 15), 0);
-        assert_eq!(add_item_shortfall(5, 21, 15), 0);
+    fn claim(&mut self, item: FormId, have: i32, requested: i32) -> i32 {
+        let credited = self.0.entry(item).or_default();
+        *credited = (*credited).min(have);
+        let claimed = (have - *credited).min(requested);
+        *credited += claimed;
+        claimed
     }
-}
-
-/// Whether nothing was found (for the `add_item` rule's reading).
-fn find_item_none(found: &Option<(FormId, Option<FormId>, [f32; 3], bool)>) -> bool {
-    found.is_none()
 }
 
 fn wait_for(p: &mut Pilot, seconds: f64) -> Option<Option<String>> {
@@ -7798,18 +7890,43 @@ fn held(real: Res<Time<Real>>, mut pilot: ResMut<Pilot>, watch: Option<Res<nvf_p
     exit.write(AppExit::Success);
 }
 
-/// Pick a visible exit or acknowledgement on an unattended message box.
-fn unwaited_box_button(boxed: &fnv_game::game::MessageBox, labels: &[String]) -> Option<Option<i32>> {
+/// The way on out of message boxes whose exit no plain word ([`EXIT_WORDS`]) tells: the
+/// message's Editor ID and the button's index in it (what GetButtonPressed returns)
+/// [observed: the masters' MESG records, read with a script over FalloutNV.esm and the
+/// add-ons, 2026-12-09]. Matched by record, never by the game's words (#6546). Boxes whose
+/// way out is their first button need no entry (the first shown is the fallback); those
+/// below are listed for the trouble they caused or would.
+const EXIT_BUTTONS: &[(&str, usize)] = &[
+    // The Sink's Auto-Doc menu and its implant menu: their last button bought an implant,
+    // and the insufficient-funds box led back to the same menu (#5234).
+    ("NVDLC03HQAutoDocMsg", 0),
+    ("NVDLC03HQAutodocImplantMSG", 0),
+    // The character revision box leaving Goodsprings: its first button opens the name
+    // menu again and again, its last lets the player go on.
+    ("VCG04Message", 2),
+    // Two-button boxes whose second button leaves them as they are.
+    ("NVCCLegionRadioMsg", 1),
+    ("NVDogTagFistUniqueMessage", 1),
+];
+
+/// Plain English words for a way out, NVForever's own list [design], matched whole against
+/// a button's label (trailing `.`, `!`, `?` and case aside). For the boxes no record names
+/// in [`EXIT_BUTTONS`], form-less ones (MessageBoxEx) among them.
+const EXIT_WORDS: &[&str] = &["Cancel", "Done", "No", "Exit", "Leave", "Back", "Close"];
+
+/// Pick a visible exit or acknowledgement on an unattended message box; `editor_id` is the
+/// message record's (none for a form-less box).
+fn unwaited_box_button(boxed: &fnv_game::game::MessageBox, editor_id: Option<&str>, labels: &[String]) -> Option<Option<i32>> {
     if boxed.buttons <= 1 {
         return (!boxed.hidden.contains(&0)).then_some(None);
     }
     let mut visible = (0..boxed.buttons).filter(|b| !boxed.hidden.contains(b));
     let is_exit = |b: &usize| {
-        labels.get(*b).is_some_and(|label| {
-            let label = label.trim().trim_end_matches(['.', '!', '?']).trim_end();
-            ["Do Nothing", "Cancel", "Done", "No", "Exit", "Leave", "Nevermind", "Never Mind", "Back", "Close"]
-                .iter().any(|exit| label.eq_ignore_ascii_case(exit))
-        })
+        editor_id.is_some_and(|e| EXIT_BUTTONS.iter().any(|(id, i)| i == b && id.eq_ignore_ascii_case(e)))
+            || labels.get(*b).is_some_and(|label| {
+                let label = label.trim().trim_end_matches(['.', '!', '?']).trim_end();
+                EXIT_WORDS.iter().any(|exit| label.eq_ignore_ascii_case(exit))
+            })
     };
     let button = visible.clone().find(is_exit).or_else(|| visible.next())?;
     i32::try_from(button).ok().map(Some)
@@ -7824,7 +7941,8 @@ fn answer_unwaited_box(script: &mut ScriptState, hud: &nvf_play::script_hud::Scr
         } else {
             hud.box_view(boxed.message, script).buttons
         };
-        unwaited_box_button(boxed, &labels)?
+        let editor_id = game.data.edid_of.get(&boxed.message).map(String::as_str);
+        unwaited_box_button(boxed, editor_id, &labels)?
     } else {
         None
     };
@@ -7836,24 +7954,42 @@ mod unwaited_box_tests {
     use super::*;
     use fnv_game::game::MessageBox;
 
-    fn pick(labels: &[&str], hidden: &[usize]) -> Option<Option<i32>> {
+    fn pick_in(editor_id: Option<&str>, labels: &[&str], hidden: &[usize]) -> Option<Option<i32>> {
         let boxed = MessageBox {
             message: FormId(1), buttons: labels.len(), pressed: None, owner: None, hidden: hidden.to_vec(),
         };
         let labels: Vec<String> = labels.iter().map(|label| (*label).into()).collect();
-        unwaited_box_button(&boxed, &labels)
+        unwaited_box_button(&boxed, editor_id, &labels)
+    }
+
+    fn pick(labels: &[&str], hidden: &[usize]) -> Option<Option<i32>> {
+        pick_in(None, labels, hidden)
     }
 
     #[test]
-    fn exits_both_auto_doc_menus_instead_of_buying_the_last_implant() {
-        let services = ["Do Nothing.", "Examine", "Heal", "Change appearance", "Other services", "Install Implants."];
-        let implants = ["Do Nothing.", "Install C-13", "Install M-5", "Install Y-3", "Install Y-7 (20,000 caps)"];
-        assert_eq!(pick(&services, &[]), Some(Some(0)));
+    fn a_listed_record_is_left_by_its_own_button_whatever_the_labels() {
+        // Labels of our own: the record and the index decide.
+        let revision = ["Rename", "Start over", "Go on"];
+        assert_eq!(pick_in(Some("VCG04Message"), &revision, &[]), Some(Some(2)));
+        assert_eq!(pick_in(Some("vcg04message"), &revision, &[]), Some(Some(2)), "Editor IDs match in any case");
+        // The same labels on a record not listed: the first button shown.
+        assert_eq!(pick_in(Some("SomeOtherMessage"), &revision, &[]), Some(Some(0)));
+        // The Auto-Doc menus (#5234): their first button, not the last that buys.
+        let implants = ["Step away", "Implant A", "Implant B", "Implant D (lots of caps)"];
+        assert_eq!(pick_in(Some("NVDLC03HQAutodocImplantMSG"), &implants, &[]), Some(Some(0)));
         // If the pilot encounters the insufficient-funds warning, OK reopens the
-        // implant menu. The next automatic answer exits it and then the service menu.
+        // implant menu; the next automatic answer exits it.
         assert_eq!(pick(&["OK"], &[]), Some(None));
-        assert_eq!(pick(&implants, &[]), Some(Some(0)));
-        assert_eq!(pick(&services, &[]), Some(Some(0)));
+        // A listed button hidden by its conditions is not pressed: the first shown instead.
+        assert_eq!(pick_in(Some("VCG04Message"), &revision, &[2]), Some(Some(0)));
+    }
+
+    #[test]
+    fn exit_buttons_name_each_record_once() {
+        for (i, (message, _)) in EXIT_BUTTONS.iter().enumerate() {
+            assert!(!message.is_empty(), "an Editor ID");
+            assert!(EXIT_BUTTONS[i + 1..].iter().all(|(m, _)| !m.eq_ignore_ascii_case(message)), "{message} twice");
+        }
     }
 
     #[test]
@@ -7911,7 +8047,7 @@ End"#,
 
     #[test]
     fn prefers_visible_done_and_ignores_hidden_exits() {
-        assert_eq!(pick(&["Edit Name", "Rebuild Character", "Done"], &[]), Some(Some(2)));
+        assert_eq!(pick(&["Rename", "Start over", "Done"], &[]), Some(Some(2)));
         assert_eq!(pick(&["Cancel", "Service", " Leave. "], &[0]), Some(Some(2)));
         assert_eq!(pick(&["Hidden", "Service", "Another service"], &[0]), Some(Some(1)));
         assert_eq!(pick(&["Cancel", "Done"], &[0, 1]), None);
@@ -8012,6 +8148,7 @@ fn drive(
             }
         }
         let errors = h.game(|g| runner::apply_given_entries(g, &given)).unwrap_or_default();
+        p.init_collection_stock(&mut h.sim.world);
         // A chain played in Hardcore (its top-level `hardcore`, as the headless run's
         // SimConfig takes it): turned on as a player turns it on. Left off, Boulder City's
         // Hardcore chain played a normal game (round 13 [observed]).
@@ -8305,6 +8442,7 @@ fn drive(
         p.guest_waited = true;
     }
     check_ai_due(p, &mut h, false);
+    p.reconcile_collection_stock(&h.sim.world);
     // Steps that take no time follow one another within the frame.
     for _ in 0..64 {
         if p.i >= p.actions.len() {
@@ -8665,6 +8803,10 @@ fn story_log(real: Res<Time<Real>>, script: Res<ScriptState>, coop: Option<Res<c
 }
 
 #[cfg(test)]
+#[path = "pilot/collection_loot_tests.rs"]
+mod collection_loot_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -8774,6 +8916,36 @@ mod tests {
         game.world.set_enabled(FormId(enabled), false).unwrap();
         assert!(!say_info_speaker_disabled(game, "0x821"));
         assert!(say_info_speaker_disabled(game, "0x822"));
+    }
+
+    #[test]
+    fn collection_stock_credits_each_new_unit_only_once() {
+        let tag = FormId(1);
+        let mut stock = CollectionStock::new([(tag, 2)]);
+        assert_eq!(stock.claim(tag, 2, 1), 0, "initial inventory is already accounted for");
+
+        // Five tags recovered before the first collection step.
+        for _ in 0..5 {
+            assert_eq!(stock.claim(tag, 7, 1), 1);
+        }
+        assert_eq!(stock.claim(tag, 7, 1), 0, "the sixth step needs another tag");
+        assert_eq!(stock.claim(tag, 8, 1), 1, "a newly recovered tag counts");
+        assert_eq!(stock.claim(tag, 8, 1), 0, "a subsequent step cannot reuse it");
+    }
+
+    #[test]
+    fn collection_stock_accounts_for_partial_pickups_and_handover() {
+        let tag = FormId(1);
+        let mut stock = CollectionStock::default();
+        assert_eq!(stock.claim(tag, 2, 3), 2);
+        assert_eq!(stock.claim(tag, 2, 1), 0, "one unit is still missing");
+        assert_eq!(stock.claim(tag, 3, 1), 1, "only the remaining unit is credited");
+
+        let mut inventory = fnv_sim::inventory::Inventory::default();
+        inventory.add(tag, 1);
+        stock.reconcile(Some(&inventory));
+        assert_eq!(stock.claim(tag, 1, 1), 0, "the retained unit was already used");
+        assert_eq!(stock.claim(tag, 2, 1), 1, "a replacement gained after handover is new");
     }
 
     #[test]

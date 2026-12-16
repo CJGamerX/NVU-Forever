@@ -4,7 +4,7 @@
 //! sets both names.
 
 pub(crate) mod metalfx;
-#[cfg(uikit)]
+#[cfg(any(uikit, test))]
 pub(crate) mod gamepad;
 #[cfg(uikit)]
 pub(crate) mod ios_input;

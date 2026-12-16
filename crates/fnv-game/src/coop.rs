@@ -20,6 +20,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_PLAYERS: u8 = 4;
 /// The first slot a [`CoopPlayer`] takes (slot 1 is the game's own player).
 pub const FIRST_COOP_SLOT: u8 = 2;
+/// How long (game seconds) a guest's refused force greet keeps the actor's E on "wait for
+/// the host" ([`Game::host_holds_talk`]) [design: a story's scripts ask again every few
+/// seconds while their talk waits; a minute after the last ask it is forgotten].
+pub const HOST_TALK_HOLD: f64 = 60.0;
 
 /// ShowBarterMenu and ShowCaravanMenu (`crate::functions`).
 const SHOW_BARTER_MENU: u16 = 0x1173;
@@ -66,18 +70,66 @@ fn only_takes_leave(data: &GameData, d: &InfoDef) -> bool {
 }
 
 /// [`Game::guest_lines`]: the lines that trade, deal Caravan or exchange a casino's
-/// chips, then, until nothing more is added, the lines whose choices (TCLT) offer a topic
-/// with such a line.
+/// chips, then ([`lines_leading_to`]) the lines that lead to one.
 fn guest_lines(data: &GameData) -> BTreeSet<FormId> {
-    let calls = |u: crate::data::UnitId| {
+    let names = |u: crate::data::UnitId| {
         let mut n = BTreeMap::new();
         crate::intro::calls(&data.unit(u).program, &mut n);
+        n
+    };
+    let calls = |u: crate::data::UnitId| {
+        let n = names(u);
         [SHOW_BARTER_MENU, SHOW_CARAVAN_MENU].iter().any(|o| n.contains_key(o)) || exchanges_chips(data, data.unit(u))
     };
-    let mut out: BTreeSet<FormId> = data.infos.iter().filter(|(_, d)| d.begin.into_iter().chain(d.end).any(calls)).map(|(i, _)| *i).collect();
+    let seeds: BTreeSet<FormId> = data.infos.iter().filter(|(_, d)| d.begin.into_iter().chain(d.end).any(calls)).map(|(i, _)| *i).collect();
+    let links = data.infos.iter().map(|(i, d)| GuestLink {
+        info: *i,
+        topic: d.topic,
+        choices: &d.choices,
+        adds: &d.add_topics,
+        quiet: d.begin.into_iter().chain(d.end).all(|u| says_nothing(data.unit(u))),
+    });
+    lines_leading_to(seeds, links.collect())
+}
+
+/// What [`lines_leading_to`] reads of a line.
+struct GuestLink<'a> {
+    info: FormId,
+    topic: Option<FormId>,
+    /// Its choices (TCLT).
+    choices: &'a [FormId],
+    /// The topics it adds to those the player knows (NAME, AddTopic).
+    adds: &'a [FormId],
+    /// It has no result script, or its scripts hold no statement: saying it changes no
+    /// story. A script that only sets variables is not quiet: a quest's variable can move
+    /// its story as a stage does.
+    quiet: bool,
+}
+
+/// A compiled result script with no statement in it (an empty begin or end script).
+fn says_nothing(c: &crate::data::Compiled) -> bool {
+    c.raw == 0 && c.program.top.is_empty() && c.program.blocks.is_empty()
+}
+
+/// The `seeds` (a guest's trade, game and chip lines) and, until nothing more is added,
+/// the lines that lead to a topic with one of them:
+/// - by their choices (TCLT): a vendor whose greeting offers its trade;
+/// - by the topics they add (AddTopic), when they run no script: a vendor whose
+///   trade topic is no top-level topic and is learned only by asking first. Cliff Briscoe's
+///   store opens on CliffBriscoeOpenStore, which only his top-level question about what he
+///   sells (adding CliffBriscoeHaveGuns) and CliffBriscoeHaveGuns (adding CliffBriscoeOpenStore)
+///   lead to, through their added topics, and neither has a script [observed:
+///   FalloutNV.esm INFO 0x0008D08E, 0x00090A73, 0x0008D08B (its begin script
+///   ShowBarterMenu)]. Without them a guest that had not learned that topic in its own game
+///   was never offered Cliff's store: Cliff showed only his name (#6942). A line that
+///   adds a topic and runs a script, even one that only sets variables, stays the host's
+///   [design: its script may move the story].
+fn lines_leading_to(seeds: BTreeSet<FormId>, links: Vec<GuestLink>) -> BTreeSet<FormId> {
+    let mut out = seeds;
     loop {
-        let topics: BTreeSet<FormId> = out.iter().filter_map(|i| data.infos.get(i)?.topic).collect();
-        let more: Vec<FormId> = data.infos.iter().filter(|(i, d)| !out.contains(i) && d.choices.iter().any(|t| topics.contains(t))).map(|(i, _)| *i).collect();
+        let topics: BTreeSet<FormId> = links.iter().filter(|l| out.contains(&l.info)).filter_map(|l| l.topic).collect();
+        let leads = |l: &GuestLink| l.choices.iter().any(|t| topics.contains(t)) || (l.quiet && l.adds.iter().any(|t| topics.contains(t)));
+        let more: Vec<FormId> = links.iter().filter(|l| !out.contains(&l.info) && leads(l)).map(|l| l.info).collect();
         if more.is_empty() {
             return out;
         }
@@ -97,6 +149,30 @@ fn guest_lines(data: &GameData) -> BTreeSet<FormId> {
 // The encounter still runs once, in the host's world (a guest's game runs no world
 // scripts), so each fires once per world. `player.HasPerk` and `player.GetItemCount` stay
 // the host's.
+//
+// ---- triggers that ask the player's perks -------------------------------------------
+//
+// A placed trigger whose `OnTriggerEnter player` (or `OnTrigger player`) block asks
+// `player.HasPerk` and names no story (the Wild Wasteland traits' messages at the
+// special places: SCPT GenericWildWastelandTriggerSCRIPT, WWRatCaveSoundScript,
+// WWHolyFragGrenadeSoundScript, WWOwenBeruSoundScript) is
+// set off by any player who walks into it, run on the host for that player
+// ([`Game::coop_acting`]):
+// - `player.HasPerk` is that player's character's, as its own game told the host
+//   ([`Game::coop_player_perks`]);
+// - what the script shows and plays for "the player" (`ShowMessage`, `PlaySound`) goes to
+//   that player alone ([`CoopNotice`]), as in the original it reaches only the one
+//   player there is;
+// - what it does to the world (enabling things) is the world's, seen by all.
+// Each player gets such a trigger once, as each would in its own game [design]: a guest's
+// run has variables of its own (its `doonce`), and the trigger's own `disable` or
+// `MarkForDelete` spends it for the player it ran for ([`Game::coop_trigger_spent`]) and
+// leaves it standing for the others. In a co-op game the host's own player is kept the
+// same way, also alone, so a trigger it set off before anyone joined is still there for a guest who comes
+// later; the host never sees it again, as when it was disabled. The host's spent set is in
+// the save ([`GameSnapshot::perk_triggers_spent`]); a guest's, and the guests' variables,
+// are kept for the session. A save made before this keeps its triggers already disabled
+// disabled: a guest does not get those. Single player is as it was.
 //
 // Ambient creatures count too (a perched bird that takes off when someone comes near): the
 // script of a placed creature that names no story and reacts to the player's distance in
@@ -136,6 +212,8 @@ const ADD_SCRIPT_PACKAGE: u16 = 0x1097;
 const START_COMBAT: u16 = 0x1016;
 const GET_DISTANCE: u16 = 0x1001;
 const START_QUEST: u16 = 0x1036;
+/// HasPerk (`crate::functions::player`).
+const HAS_PERK: u16 = 0x11C1;
 /// The functions that read or move a quest's story: SetStage, GetStage, GetStageDone,
 /// SetObjectiveDisplayed, SetObjectiveCompleted, CompleteQuest, GetQuestRunning and
 /// GetQuestCompleted (`crate::functions`).
@@ -156,6 +234,9 @@ struct EncounterFacts {
     controls: BTreeSet<FormId>,
     /// One of its blocks makes it a core.
     core: bool,
+    /// One of its trigger blocks for the player asks the player's perks
+    /// ([`Game::coop_perk_trigger`]).
+    perk_trigger: bool,
     /// A GameMode block asks the player's distance.
     near: bool,
 }
@@ -250,9 +331,40 @@ fn encounter_facts(g: &Game, unit: &Compiled, days: Option<FormId>) -> Encounter
         let starts_off = enabled.iter().all(|r| g.world.placed.get(*r).is_some_and(|p| p.initially_disabled()));
         let trigger = event == Some(crate::game::event::ON_TRIGGER_ENTER) && by_player && enabled.len() >= 2 && starts_off;
         f.core |= respawn || ambush || trigger;
+        let on_trigger = matches!(event, Some(crate::game::event::ON_TRIGGER_ENTER | crate::game::event::ON_TRIGGER));
+        f.perk_trigger |= on_trigger && by_player && b.calls.iter().any(|c| c.0 == HAS_PERK && c.1 == player);
         f.near |= event == Some(crate::game::event::GAME_MODE) && near;
     }
     f
+}
+
+/// The scripts on placed references with a trigger block for the player that asks the
+/// player's perks and name no story (the notes above).
+fn find_coop_perk_triggers(g: &Game) -> BTreeSet<FormId> {
+    let data = g.data;
+    let days = data.by_edid("GameDaysPassed");
+    let mut scripts: BTreeSet<FormId> = BTreeSet::new();
+    for &r in data.scripted_by_cell.values().chain(data.template_scripted_by_cell.values()).flatten() {
+        if let Some(s) = g.ref_script(r) {
+            scripts.insert(s);
+        }
+    }
+    scripts.into_iter().filter(|&s| data.script(s).is_some_and(|u| u.has_block(crate::game::event::ON_TRIGGER_ENTER) || u.has_block(crate::game::event::ON_TRIGGER))).filter(|&s| data.script(s).is_some_and(|u| {
+        let f = encounter_facts(g, u, days);
+        f.perk_trigger && !f.story
+    })).collect()
+}
+
+/// What a co-op host shows or plays for one other player alone: a script run on that
+/// player's behalf ([`Game::coop_acting`]) asked for it. The network side sends it to
+/// that player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoopNotice {
+    /// `ShowMessage` of a buttonless, non-box message without format arguments, for
+    /// player `to` (its actor).
+    Shown { to: FormId, message: FormId },
+    /// `PlaySound` (not placed), for player `to`.
+    Heard { to: FormId, sound: FormId, system: bool },
 }
 
 /// The forms the story's scripts name: every quest's script and stage results but those
@@ -514,7 +626,8 @@ fn is_default_extra(e: &RefExtra) -> bool {
 
 /// What [`PlayerState`] holds that belongs to one character and not to the shared game:
 /// who the character is and how it has grown. The fields have [`PlayerState`]'s names
-/// and meanings. Left shared (in [`PlayerState`] only): map markers and fast travel,
+/// and meanings. Left shared (in [`PlayerState`] only): map markers and fast travel (the markers a guest
+/// found are carried by the engine's guest save, `nvf-play` `save::carry_found_markers`),
 /// dialogue topics, reputation and crimes, factions the player is an enemy of,
 /// challenges, achievements, casino winnings and bans, the controls scripts disabled,
 /// hardcore, the character-generation flag, Pip-Boy display switches.
@@ -812,7 +925,8 @@ impl Game<'_> {
 
     /// The lines a co-op guest may choose ([`Game::coop_guest`]), found once: those whose
     /// result scripts open the barter menu, deal a game of Caravan or exchange a casino's
-    /// chips (a cashier, `exchanges_chips`), and those whose choices lead to one [design:
+    /// chips (a cashier, `exchanges_chips`), and those whose choices, or added topics,
+    /// lead to one (`lines_leading_to`) [design:
     /// a guest trades, plays and buys or cashes in chips, and leaves the quests to the
     /// host].
     pub fn guest_lines(&self) -> &BTreeSet<FormId> {
@@ -840,9 +954,11 @@ impl Game<'_> {
     /// see the host's quest objectives on them as done, as objectives conditioned on
     /// GetDeadCount of a base being 0 are [observed: FalloutNV.esm QUST conditions;
     /// design]. The count itself stays, for the guest's own game. A script's
-    /// ResurrectActor keeps the count [hypothesis].
+    /// ResurrectActor keeps the count [hypothesis]. Every base the death counted under is
+    /// taken back (`Game::dead_count_keys`: a leveled spawn's list and its pick, #7073),
+    /// read before the actor stands up again.
     pub fn coop_revive(&mut self, actor: FormId) {
-        if let Some(b) = crate::functions::base_of(self, actor) {
+        for b in self.dead_count_keys(actor) {
             let counted = self.player.dead_count.get(&b).copied().unwrap_or(0);
             let back = self.coop_deaths_taken_back.entry(b).or_default();
             if *back < counted {
@@ -859,11 +975,21 @@ impl Game<'_> {
         counted.saturating_sub(self.coop_deaths_taken_back.get(&base).copied().unwrap_or(0))
     }
 
-    /// Whether a guest's conversation with `actor` would offer anything but Goodbye.
+    /// Whether a guest's conversation with `actor` would offer anything but a way out
+    /// ([`Game::guest_offers`]). Without it the guest gets no Talk on that actor and no
+    /// conversation opens. This does not suppress OnActivate [design, #7757].
     pub fn guest_can_talk(&mut self, actor: FormId) -> bool {
         let Some(greeting) = self.data.greeting else { return false };
-        let goodbye = self.data.goodbye;
-        self.guest_opening(actor, greeting).iter().any(|c| Some(c.topic) != goodbye)
+        let choices = self.guest_opening(actor, greeting);
+        choices.iter().any(|c| self.guest_offers(c))
+    }
+
+    /// Whether `c` gives a guest something to do: not the game's GOODBYE and not a line of
+    /// the speaker's own that only takes leave ([`only_takes_leave`]), which
+    /// [`Game::guest_choices`] keeps as the way out.
+    pub(crate) fn guest_offers(&self, c: &crate::dialogue::Choice) -> bool {
+        let data = self.data;
+        Some(c.topic) != data.goodbye && !data.infos.get(&c.info).is_some_and(|d| only_takes_leave(data, d))
     }
 
     /// What a guest's conversation with `actor` opens on: the choices of the line of
@@ -976,8 +1102,89 @@ impl Game<'_> {
         !self.coop_actors.is_empty() && self.ref_script(r).is_some_and(|s| self.coop_encounters().contains(&s))
     }
 
+    /// The load order's triggers that ask the player's perks (the notes before
+    /// [`find_coop_encounters`]), found once.
+    pub fn coop_perk_triggers(&self) -> &BTreeSet<FormId> {
+        self.coop_perk_triggers.get_or_init(|| find_coop_perk_triggers(self))
+    }
+
+    /// `r`'s script is a trigger any player sets off that asks the player's perks
+    /// ([`Game::coop_perk_triggers`]) in a co-op game (a lobby hosted or joined, with or
+    /// without another player in it yet; single player is as it was): each
+    /// player has it once, the host's own too (its own `disable` is kept as "spent" so a
+    /// player who joins later still gets it; [`Game::spend_perk_trigger`]).
+    pub fn perk_trigger_script(&self, r: FormId) -> bool {
+        (self.coop_game || !self.coop_actors.is_empty())
+            && self.ref_script(r).is_some_and(|s| self.coop_perk_triggers().contains(&s))
+    }
+
+    /// `r`'s script is a trigger any player sets off that asks the player's perks
+    /// ([`Game::coop_perk_triggers`]), with other players in the game.
+    pub fn coop_perk_trigger(&self, r: FormId) -> bool {
+        !self.coop_actors.is_empty() && self.ref_script(r).is_some_and(|s| self.coop_perk_triggers().contains(&s))
+    }
+
+    /// A perk trigger's script (`Game::coop_trigger_run`) disables or deletes the trigger
+    /// itself: it spends the trigger for the player it runs for, and the trigger stays for
+    /// the others. Whether `r` was that trigger (and so is left as it is).
+    pub fn spend_perk_trigger(&mut self, r: FormId) -> bool {
+        match self.coop_trigger_run {
+            Some((t, player)) if t == r => {
+                self.coop_trigger_spent.insert((t, player));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether another player's character holds `perk` ([`Game::coop_player_perks`]; a player
+    /// whose game has not told the host yet holds none).
+    pub fn coop_has_perk(&self, player: FormId, perk: FormId) -> bool {
+        self.coop_player_perks.get(&player).is_some_and(|p| p.contains(&perk))
+    }
+
+    /// Take a guest's perks (the forms it names that are perks of the load order) for its
+    /// actor `player`. A forged or stale form changes nothing it should not: the host asks
+    /// only about perks of its own data. Returns how many were kept.
+    pub fn set_coop_perks(&mut self, player: FormId, perks: &[u32]) -> usize {
+        if !self.is_coop_actor(player) {
+            return 0;
+        }
+        let kept: BTreeSet<FormId> = perks.iter().map(|&p| FormId(p)).filter(|p| self.data.perks.contains_key(p)).collect();
+        let n = kept.len();
+        self.coop_player_perks.insert(player, kept);
+        n
+    }
+
+    /// The messages and sounds for one other player alone that scripts asked for since
+    /// the last call.
+    pub fn take_coop_notices(&mut self) -> Vec<CoopNotice> {
+        std::mem::take(&mut self.coop_notices)
+    }
+
+    /// A message a co-op host's script showed for this player (a guest's game): shown in
+    /// the corner as `ShowMessage` shows one without buttons. A message with buttons or
+    /// format codes is not the host's to show here (it needs the script's variables or
+    /// the player's answer) and is left out.
+    pub fn coop_notice_message(&mut self, m: FormId) -> bool {
+        let Some(def) = self.data.messages.get(&m) else { return false };
+        if !def.buttons.is_empty() || self.message_flags(m) & 1 != 0 || self.message_disabled(m) {
+            return false;
+        }
+        let Some(text) = def.text.as_deref().and_then(|t| crate::functions::misc::format_message(t, &[])) else { return false };
+        let (icon, seconds) = (def.icon, def.display_seconds);
+        let text = self.expand_codes(&text);
+        self.emit(crate::trace::EventKind::MessageShown { message: m, text: Some(text.clone()), buttons: Vec::new(), hidden: Vec::new() });
+        let icon = match icon.and_then(|i| crate::nvse::record_value(self, i, "ICON", "")) {
+            Some(fnv_script::vm::XVal::Str(p)) => p,
+            _ => String::new(),
+        };
+        self.queue_corner_message(&text, &icon, seconds.map_or(crate::nvse_hud::CORNER_SECONDS, f64::from));
+        true
+    }
+
     /// Where `r` is: its cell's space (worldspace or interior) and position.
-    pub(crate) fn space_pos(&self, r: FormId) -> Option<(FormId, [f32; 3])> {
+    pub fn space_pos(&self, r: FormId) -> Option<(FormId, [f32; 3])> {
         // A reference nothing has changed (a seated NPC on its furniture, one on its
         // package's spot) has no state of its own yet: it is where the plugin placed it.
         let (c, pos) = match self.world.peek(r) {
@@ -1021,7 +1228,8 @@ impl Game<'_> {
         if self.would_attack(actor, guest) {
             return Some(self.combat_reason(actor, guest));
         }
-        let out = self.extra.get(&actor).is_some_and(|e| e.dead || e.out_cold() || e.restrained || e.teammate);
+        let out = self.has_teammate_flag(actor)
+            || self.extra.get(&actor).is_some_and(|e| e.dead || e.out_cold() || e.restrained);
         let radius = self.aggro_radius(actor)?;
         (!out
             && f64::from(distance) <= radius * crate::aggro::AGGRO_ATTACK_SHARE
@@ -1033,6 +1241,15 @@ impl Game<'_> {
     /// The distance from `t` to the nearest player ([`Game::nearest_player`]).
     pub fn nearest_player_distance(&self, t: FormId) -> Option<f32> {
         self.nearest_player(t).map(|(_, d)| d)
+    }
+
+    /// A co-op guest without Party mode: a script of this game asked `actor` (or the actor
+    /// that speaks for it) to talk to this player in the last [`HOST_TALK_HOLD`] game
+    /// seconds and was refused, the talk being the host's ([`Game::coop_host_talks`]). E on it
+    /// says to wait for the host instead of nothing (#7518) [design].
+    pub fn host_holds_talk(&self, actor: FormId) -> bool {
+        let actor = self.talker(actor).0;
+        self.coop_guest && !self.party.remote && self.coop_host_talks.get(&actor).is_some_and(|&at| (self.time - at).abs() <= HOST_TALK_HOLD)
     }
 
     /// Whether `is_in` holds for any player, the host's own or another player's actor.
@@ -1451,6 +1668,59 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
+    /// #6942: a vendor whose trade topic is learned only by AddTopic (Cliff Briscoe's
+    /// shape: a top-level question adds a topic, which adds the trade topic) is reached by
+    /// a guest through both; a line that adds the trade topic but runs a script, or leads
+    /// nowhere, is not offered.
+    #[test]
+    fn a_guest_reaches_a_trade_learned_by_added_topics() {
+        use super::{lines_leading_to, GuestLink};
+        use fnv_sim::FormId;
+        let (ask, guns, store, other) = (FormId(0x10), FormId(0x11), FormId(0x12), FormId(0x13));
+        let (ask_line, guns_line, store_line, scripted, idle, picked) = (FormId(0x20), FormId(0x21), FormId(0x22), FormId(0x23), FormId(0x24), FormId(0x25));
+        let link = |info, topic, choices: &'static [FormId], adds: &'static [FormId], quiet| GuestLink { info, topic: Some(topic), choices, adds, quiet };
+        const STORE: &[FormId] = &[FormId(0x12)];
+        const GUNS: &[FormId] = &[FormId(0x11)];
+        let links = vec![
+            link(ask_line, ask, &[], GUNS, true),
+            link(guns_line, guns, &[], STORE, true),
+            link(store_line, store, &[], &[], false),
+            // Adds the trade topic, but its script may move the story: the host's.
+            link(scripted, other, &[], STORE, false),
+            // Leads nowhere.
+            link(idle, other, &[], &[], true),
+            // Offers the trade as a choice: a guest's, script or not (as before).
+            link(picked, other, STORE, &[], false),
+        ];
+        let out = lines_leading_to([store_line].into_iter().collect(), links);
+        assert_eq!(out, [ask_line, guns_line, store_line, picked].into_iter().collect());
+    }
+
+    /// #6942 review: only a result script with no statement counts as quiet; one that
+    /// does anything (here a lone statement, as a script that only sets a quest variable
+    /// would be) stays the host's.
+    #[test]
+    fn only_an_empty_result_script_is_quiet() {
+        use crate::data::Compiled;
+        use fnv_script::{Program, ScriptKind, ScriptUnit, Stmt, UnitOwner};
+        let compiled = |top: Vec<Stmt>| {
+            let unit = ScriptUnit {
+                plugin: "Test.esp".into(),
+                owner: UnitOwner::Info { form: 0x20, end: false },
+                kind: ScriptKind::Object,
+                header: Default::default(),
+                variables: Vec::new(),
+                refs: Vec::new(),
+                has_scda: true,
+                bytes: Vec::new(),
+                source: None,
+            };
+            Compiled::new(unit, Program { script_name: false, blocks: Vec::new(), top }, 0)
+        };
+        assert!(super::says_nothing(&compiled(Vec::new())));
+        assert!(!super::says_nothing(&compiled(vec![Stmt::Return])));
+    }
+
     #[test]
     fn the_hosts_stages_done_are_read_from_what_came() {
         use super::{HostQuestState, HOST_STAGES_DONE};

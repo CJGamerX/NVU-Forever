@@ -32,6 +32,10 @@ pub(super) fn sync_extra_games(mut coop: ResMut<Coop>, games: Option<ResMut<Extr
 pub(super) fn sync_lobby_settings(mut coop: ResMut<Coop>, lobby: Option<ResMut<LobbySettings>>) {
     let Some(mut lobby) = lobby else { return };
     let (host, guest) = (coop.is_host(), coop.is_guest());
+    // The difficulty lock counts only in a session; single player is never locked.
+    if lobby.session() != (host || guest) {
+        lobby.set_session(host || guest);
+    }
     if host {
         let rows = lobby.host_rows();
         if coop.lobby_rows != rows {

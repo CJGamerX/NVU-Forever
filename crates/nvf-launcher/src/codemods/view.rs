@@ -1,8 +1,8 @@
-use super::{
+use super::{UNREADABLE, 
     install::{self, Local, Receipt},
     *,
 };
-use crate::theme::{BAD, GOOD, WEAK};
+use crate::theme;
 use eframe::egui::{self, RichText};
 use fnv_install::EngineHome;
 use std::sync::mpsc::{self, Receiver};
@@ -93,7 +93,7 @@ impl Browser {
         if self.local.is_none() {
             let game = install::game_install(ini);
             if let Err(error) = fnv_install::guard_write(&home.root, game.as_ref()) {
-                ui.colored_label(BAD, error.to_string());
+                ui.colored_label(theme::p().bad, error.to_string());
                 return;
             }
             let recovered = if self.operation.is_none() {
@@ -102,14 +102,14 @@ impl Browser {
                 Ok(())
             };
             if let Err(error) = recovered {
-                ui.colored_label(BAD, format!("Code-mod recovery: {error}"));
+                ui.colored_label(theme::p().bad, format!("Code-mod recovery: {error}"));
             }
             match install::active_plugins(home, game.as_ref()).and_then(|active| {
                 Local::read(home, active, game.as_ref().map(|g| g.data.as_path()))
             }) {
                 Ok(local) => self.local = Some(local),
                 Err(error) => {
-                    ui.colored_label(BAD, format!("Could not read installed code mods: {error}"));
+                    ui.colored_label(theme::p().bad, format!("Could not read installed code mods: {error}"));
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_secs(2));
                 }
@@ -147,7 +147,7 @@ impl Browser {
             }
         });
         if let Some((note, error)) = &self.note {
-            ui.colored_label(if *error { BAD } else { GOOD }, note);
+            ui.colored_label(if *error { theme::p().bad } else { theme::p().good }, note);
         }
         self.source_list(ui);
         self.filters(ui);
@@ -255,7 +255,7 @@ impl Browser {
                             }
                         });
                         if let Some((_, Err(error))) = catalog {
-                            ui.colored_label(WEAK, error);
+                            ui.colored_label(theme::p().weak, error);
                         }
                     }
                 });
@@ -373,16 +373,28 @@ impl Browser {
                                 ui.horizontal_wrapped(|ui| {
                                     badge(ui, repo);
                                     if updateable(repo, entry, installed) {
-                                        ui.colored_label(GOOD, "Update available");
+                                        ui.colored_label(theme::p().good, "Update available");
                                     } else if let Some(receipt) =
                                         installed.filter(|r| r.repo.matches(repo))
                                     {
                                         ui.colored_label(
-                                            WEAK,
+                                            theme::p().weak,
                                             format!("Installed {}", receipt.version),
                                         );
                                     }
                                 });
+                                ui.separator();
+                            });
+                        }
+                        for id in catalog
+                            .unreadable
+                            .iter()
+                            .filter(|id| id.contains(&search) && self.state_filter == StatusFilter::All)
+                        {
+                            shown = true;
+                            ui.push_id((&repo.0, id, "unreadable"), |ui| {
+                                ui.add_enabled(false, egui::Label::new(id.as_str()));
+                                ui.colored_label(theme::p().weak, UNREADABLE);
                                 ui.separator();
                             });
                         }
@@ -491,7 +503,7 @@ impl Browser {
             });
         } else if installed.is_some() {
             ui.colored_label(
-                WEAK,
+                theme::p().weak,
                 "This ID is already installed from another source or outside the browser.",
             );
         }
@@ -586,7 +598,7 @@ impl Browser {
                     cancel = ui.button("Cancel").clicked();
                 });
                 if let Some((error, true)) = &self.note {
-                    ui.colored_label(BAD, error);
+                    ui.colored_label(theme::p().bad, error);
                 }
             });
             if next.is_some() || cancel {
@@ -698,8 +710,8 @@ fn tier_name(tier: Tier) -> &'static str {
 
 fn badge(ui: &mut egui::Ui, repo: &Repo) {
     let (label, color) = match repo.trust() {
-        SourceTrust::OfficialVerified => ("Official / Verified".to_string(), GOOD),
-        SourceTrust::ThirdParty => (format!("Third-Party Source ({})", repo.0), WEAK),
+        SourceTrust::OfficialVerified => ("Official / Verified".to_string(), theme::p().good),
+        SourceTrust::ThirdParty => (format!("Third-Party Source ({})", repo.0), theme::p().weak),
     };
     ui.label(RichText::new(label).color(color).small().strong());
 }
@@ -717,11 +729,8 @@ fn inspect_release(ui: &mut egui::Ui, release: &Release, local: &Local) {
         release.info.authors.join(", "),
         release.info.license
     ));
-    if !release.compatible() {
-        ui.colored_label(
-            BAD,
-            format!("Incompatible with NVForever code-mod API {API}."),
-        );
+    if let Some(reason) = release.unsupported() {
+        ui.colored_label(theme::p().bad, reason);
     }
     ui.separator();
     ui.strong("Permissions");
@@ -732,6 +741,9 @@ fn inspect_release(ui: &mut egui::Ui, release: &Release, local: &Local) {
         if release.info.permissions.contains(*permission) {
             ui.label(*words).on_hover_text(*permission);
         }
+    }
+    for permission in release.unknown_permissions() {
+        ui.colored_label(theme::p().bad, format!("Unknown permission: {permission}"));
     }
     if !release.requires.is_empty() {
         ui.strong("Required code mods");
@@ -744,7 +756,7 @@ fn inspect_release(ui: &mut egui::Ui, release: &Release, local: &Local) {
         ui.label(release.plugins.join(", "));
     }
     for warning in local.warnings(release) {
-        ui.colored_label(crate::theme::GOLD, warning);
+        ui.colored_label(crate::theme::p().gold, warning);
     }
     if !release.changelog.is_empty() {
         ui.strong("Changelog");

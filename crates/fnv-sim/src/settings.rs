@@ -60,6 +60,14 @@ pub const BUILTIN_DEFAULTS: &[(&str, Setting)] = &[
     ("fSandboxDurationMultWandering", Setting::Float(0.5)),
     ("iMinSandboxRescanSeconds", Setting::Int(3)),
     ("iMaxSandboxRescanSeconds", Setting::Int(6)),
+    // [documented: GECK Complete List of GameSettings, as cited in #5552] Sandbox energy
+    // defaults; what each means is [hypothesis] (docs/spec-notes/sandbox-game-settings.md).
+    ("fAIEnergyLevelBase", Setting::Float(0.0)),
+    ("fSandboxEnergyMult", Setting::Float(0.05)),
+    ("fSandboxEnergyMultEating", Setting::Float(-0.05)),
+    ("fSandboxEnergyMultFurniture", Setting::Float(-0.10)),
+    ("fSandboxEnergyMultIdleMarker", Setting::Float(0.05)),
+    ("fSandboxEnergyMultWandering", Setting::Float(0.20)),
     // Weapon condition jam curve slots 5..10 (slots 1..4 are in FalloutNV.esm,
     // docs/spec-notes/combat-rules.md §17; 4 fWeaponConditionJam1..4 and 0
     // fWeaponConditionJam5..10 / fWeaponConditionReloadJam1..10 GMST records
@@ -160,17 +168,95 @@ pub const BUILTIN_DEFAULTS: &[(&str, Setting)] = &[
     // [documented: https://geckwiki.com/index.php?title=Complete_List_of_GameSettings,
     // "iHackingMaxWords, 20.000000"].
     ("iHackingMaxWords", Setting::Int(20)),
+    // The XP the second level needs: FalloutNV.esm has no iXPBase GMST [observed:
+    // docs/spec-notes/experience.md §3], yet the original reads 200 and takes
+    // `SetNumericGameSetting "iXPBase" 1000` (SetLevel 6 then sets XP 6500)
+    // [observed: observer batch o37 on #6977;
+    // documented: GECK wiki Experience Settings, default 200].
+    ("iXPBase", Setting::Int(200)),
+    // The weekdays merchants restock on (0 Sunday): no master defines either
+    // [observed: 2026-12-09, no such string in the six FalloutNV masters]; Ringo's box
+    // restocked on days 0 and 3 modulo 7 [observed: docs/spec-notes/simulation.md §3]
+    // (#7070).
+    // [documented: GECK wiki Merchant Restocking, "iMerchantRespawnDay1 ... Default = 0"].
+    ("iMerchantRespawnDay1", Setting::Int(0)),
+    // [documented: GECK wiki Merchant Restocking, "iMerchantRespawnDay2 ... Default = 3"].
+    ("iMerchantRespawnDay2", Setting::Int(3)),
+    // Stealth, detection and combat-search defaults absent from FalloutNV.esm (#7030
+    // reports all 16 absent while the other fSneak* GMSTs are present). Values [observed:
+    // issue #7030 probe w7_s1_01_gmst_defaults, ORIG line, Fallout: New Vegas 1.4.0.525,
+    // reporter jojokengly, 2026-12-13] and the same as the Rust fallbacks in
+    // crates/fnv-game detection.rs / awareness.rs, which the engine reads through
+    // World::setting_f32; the probe itself is not committed, so these are not re-runnable
+    // here [hypothesis].
+    ("fSneakDistanceAttenuationExponent", Setting::Float(2.0)),
+    ("fDetectionNightEyeBonus", Setting::Float(3.0)),
+    ("fSneakPerceptionSkillMin", Setting::Float(10.0)),
+    ("fSneakPerceptionSkillMax", Setting::Float(90.0)),
+    ("fSneakCombatMod", Setting::Float(-0.4)),
+    ("iSneakLevelBonus", Setting::Int(5)),
+    ("iSneakStartBonus", Setting::Int(50)),
+    ("iSneakStartBonusLevelPenatly", Setting::Int(10)),
+    ("iMediumArmorStealthPenalty", Setting::Int(10)),
+    ("iHeavyArmorStealthPenalty", Setting::Int(20)),
+    ("fSneakNoticedMin", Setting::Float(-20.0)),
+    ("fCombatDetectionLostTime", Setting::Float(15.0)),
+    ("fCombatTargetLostRemoveTime", Setting::Float(30.0)),
+    ("fCombatSearchTargetHiddenRemoveTime", Setting::Float(10.0)),
+    ("fCombatSearchTargetHiddenMaxTime", Setting::Float(20.0)),
+    ("fDetectionEventExpireTime", Setting::Float(10.0)),
 ];
 
 /// Look up a built-in engine-default GMST by Editor ID (ASCII case-insensitive).
 pub fn builtin_default(edid: &str) -> Option<&'static Setting> {
-    // English Pip-Boy level label. The English masters omit its GMST
-    // [observed: docs/spec-notes/pipboy.md].
-    static LEVEL_ABBREV: std::sync::LazyLock<Setting> =
-        std::sync::LazyLock::new(|| Setting::Str("Level".into()));
+    static BUILTIN_STRING_DEFAULTS: std::sync::LazyLock<Vec<(&'static str, Setting)>> = std::sync::LazyLock::new(|| {
+        vec![
+            // English Pip-Boy level label. The English masters omit its GMST
+            // [observed: docs/spec-notes/pipboy.md].
+            ("sLevelAbbrev", Setting::Str("Level".into())),
+            // Pause menu button label [observed: on-screen text in running FalloutNV.exe
+            // 1.4.0.525, 2026-12-08, GSDocMitchellHouse, pure-vanilla FalloutNV.esm + BSAs,
+            // 1280x720 windowed, isolated staging copy, zero GetStringSetting/memory reads];
+            // EditorID mapping [hypothesis].
+            ("sHelp", Setting::Str("Help".into())),
+            // Crosshair prompt action word on NPC [observed: on-screen text in running
+            // FalloutNV.exe 1.4.0.525, 2026-12-08, GSDocMitchellHouse, pure-vanilla
+            // FalloutNV.esm + BSAs, 1280x720 windowed, isolated staging copy, zero
+            // GetStringSetting/memory reads]; EditorID mapping [hypothesis].
+            ("sTargetTypeTalk", Setting::Str("Talk".into())),
+            // Crosshair prompt action word on door [observed: on-screen text in running
+            // FalloutNV.exe 1.4.0.525, 2026-12-08, GSDocMitchellHouse, pure-vanilla
+            // FalloutNV.esm + BSAs, 1280x720 windowed, isolated staging copy, zero
+            // GetStringSetting/memory reads]; EditorID mapping [hypothesis].
+            ("sTargetTypeOpen", Setting::Str("Open".into())),
+            // Crosshair prompt action word on world object [observed: on-screen text in
+            // running FalloutNV.exe 1.4.0.525, 2026-12-08, GSDocMitchellHouse, pure-vanilla
+            // FalloutNV.esm + BSAs, 1280x720 windowed, isolated staging copy, zero
+            // GetStringSetting/memory reads]; EditorID mapping [hypothesis].
+            ("sTargetTypeActivate", Setting::Str("Activate".into())),
+            // Crouch HUD indicator when hidden [observed: on-screen text in running
+            // FalloutNV.exe 1.4.0.525, 2026-12-08, GSDocMitchellHouse, pure-vanilla
+            // FalloutNV.esm + BSAs, 1280x720 windowed, isolated staging copy, zero
+            // GetStringSetting/memory reads]; EditorID mapping [hypothesis].
+            ("sSneakHidden", Setting::Str("[HIDDEN]".into())),
+            // Crouch HUD indicator when seen [observed: on-screen text in running
+            // FalloutNV.exe 1.4.0.525, 2026-12-08, GSDocMitchellHouse, pure-vanilla
+            // FalloutNV.esm + BSAs, 1280x720 windowed, isolated staging copy, zero
+            // GetStringSetting/memory reads]; EditorID mapping [hypothesis].
+            ("sSneakDetected", Setting::Str("[DETECTED]".into())),
+        ]
+    });
 
-    BUILTIN_DEFAULTS.iter().find(|(name, _)| name.eq_ignore_ascii_case(edid)).map(|(_, value)| value)
-        .or_else(|| edid.eq_ignore_ascii_case("sLevelAbbrev").then(|| &*LEVEL_ABBREV))
+    BUILTIN_DEFAULTS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(edid))
+        .map(|(_, value)| value)
+        .or_else(|| {
+            BUILTIN_STRING_DEFAULTS
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(edid))
+                .map(|(_, value)| value)
+        })
 }
 
 impl Setting {
@@ -278,6 +364,24 @@ mod tests {
         assert_eq!(builtin_default("ihackingmaxwords"), Some(&Setting::Int(20)));
         assert_eq!(builtin_default("IHACKINGMAXWORDS"), Some(&Setting::Int(20)));
         assert_eq!(builtin_default("sLevelAbbrev"), Some(&Setting::Str("Level".into())));
+        // #7030: the 16 built-in stealth / detection / combat-search defaults the running
+        // game reports and FalloutNV.esm omits as GMST records.
+        assert_eq!(builtin_default("fSneakDistanceAttenuationExponent"), Some(&Setting::Float(2.0)));
+        assert_eq!(builtin_default("fDetectionNightEyeBonus"), Some(&Setting::Float(3.0)));
+        assert_eq!(builtin_default("fSneakPerceptionSkillMin"), Some(&Setting::Float(10.0)));
+        assert_eq!(builtin_default("fSneakPerceptionSkillMax"), Some(&Setting::Float(90.0)));
+        assert_eq!(builtin_default("fSneakCombatMod"), Some(&Setting::Float(-0.4)));
+        assert_eq!(builtin_default("iSneakLevelBonus"), Some(&Setting::Int(5)));
+        assert_eq!(builtin_default("iSneakStartBonus"), Some(&Setting::Int(50)));
+        assert_eq!(builtin_default("iSneakStartBonusLevelPenatly"), Some(&Setting::Int(10)));
+        assert_eq!(builtin_default("iMediumArmorStealthPenalty"), Some(&Setting::Int(10)));
+        assert_eq!(builtin_default("iHeavyArmorStealthPenalty"), Some(&Setting::Int(20)));
+        assert_eq!(builtin_default("fSneakNoticedMin"), Some(&Setting::Float(-20.0)));
+        assert_eq!(builtin_default("fCombatDetectionLostTime"), Some(&Setting::Float(15.0)));
+        assert_eq!(builtin_default("fCombatTargetLostRemoveTime"), Some(&Setting::Float(30.0)));
+        assert_eq!(builtin_default("fCombatSearchTargetHiddenRemoveTime"), Some(&Setting::Float(10.0)));
+        assert_eq!(builtin_default("fCombatSearchTargetHiddenMaxTime"), Some(&Setting::Float(20.0)));
+        assert_eq!(builtin_default("fDetectionEventExpireTime"), Some(&Setting::Float(10.0)));
         assert_eq!(builtin_default("uSyntheticUnknownSetting"), None);
         assert_eq!(builtin_default("fOwnedUnknownSetting"), None);
     }
@@ -405,5 +509,41 @@ mod tests {
         let world = crate::World::new(&forms, &refs, crate::SimConfig::default());
         assert_eq!(world.setting_value("sLevelAbbrev"), Some(&Setting::Str("LVL".into())));
         assert_eq!(world.setting_value("iAntiCheatDuration"), Some(&Setting::Int(60)));
+    }
+
+    #[test]
+    fn onscreen_string_gmst_defaults_resolve_and_yield_to_plugin_and_session_overrides() {
+        let expected = [
+            ("sHelp", "Help"),
+            ("sTargetTypeTalk", "Talk"),
+            ("sTargetTypeOpen", "Open"),
+            ("sTargetTypeActivate", "Activate"),
+            ("sSneakHidden", "[HIDDEN]"),
+            ("sSneakDetected", "[DETECTED]"),
+        ];
+        let mut forms = crate::FormStore::default();
+        let refs = crate::RefTable::default();
+        let mut world = crate::World::new(&forms, &refs, crate::SimConfig::default());
+        for (name, val) in expected {
+            assert_eq!(world.setting_value(name), Some(&Setting::Str(val.into())));
+            assert_eq!(world.setting_value(&name.to_ascii_lowercase()), Some(&Setting::Str(val.into())));
+            assert_eq!(world.setting_value(&name.to_ascii_uppercase()), Some(&Setting::Str(val.into())));
+        }
+        // Un-screenshotted sibling string GMSTs remain unseeded.
+        for absent in ["sTargetTypeTake", "sTargetTypeDrink", "sTargetTypeCrown", "sSneakCaution", "sSneakDanger"] {
+            assert_eq!(world.setting_value(absent), None, "{absent} must stay unseeded");
+        }
+        // Runtime session override (`change_setting`) wins over built-in default.
+        world.change_setting("sHelp", Setting::Str("Guide".into())).unwrap();
+        assert_eq!(world.setting_value("sHelp"), Some(&Setting::Str("Guide".into())));
+        // Wrong-kind override is rejected.
+        assert!(!forms.apply_setting_override("sTargetTypeOpen", Setting::Int(1)));
+        // Plugin-authored GMST record wins over built-in default (including empty string).
+        forms.settings.insert("stargettypetalk".into(), Setting::Str("Converse".into()));
+        forms.settings.insert("ssneakhidden".into(), Setting::Str(String::new()));
+        let overridden = crate::World::new(&forms, &refs, crate::SimConfig::default());
+        assert_eq!(overridden.setting_value("sTargetTypeTalk"), Some(&Setting::Str("Converse".into())));
+        assert_eq!(overridden.setting_value("sSneakHidden"), Some(&Setting::Str(String::new())));
+        assert_eq!(overridden.setting_value("sSneakDetected"), Some(&Setting::Str("[DETECTED]".into())));
     }
 }

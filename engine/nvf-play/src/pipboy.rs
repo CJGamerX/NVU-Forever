@@ -642,6 +642,7 @@ pub(crate) fn clear_keys_taken(mut taken: ResMut<KeysTaken>) {
 
 impl Plugin for PipBoyPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::PipBoy.configure(app);
         gesture::install(app);
         app.add_plugins(touch_scroll::TouchPointerPlugin);
         touch_presentation::install(app);
@@ -678,9 +679,9 @@ impl Plugin for PipBoyPlugin {
             // Before the menus open this frame's requests (`crate::menu::open_menus`).
             // The scripts' requests in the frame they were made, before the menus act on
             // them: unordered, it could run before the scripts and act a frame late (#6113).
-            .add_systems(Update, script_toggle::scripts_toggle.after(crate::script::run_scripts).before(crate::menu::MenuSystems))
-            .add_systems(Update, sync_pipboy_lowering_before_scripts.before(crate::script::run_scripts).in_set(PlaySet::Scripts))
-            .add_systems(Update, hotkey_panel::controller.before(crate::tiles::inventory_menu::feed).before(PlaySet::Activation))
+            .add_systems(Update, script_toggle::scripts_toggle.after(crate::script::run_scripts).after(PlaySet::Scripts).before(crate::menu::MenuSystems))
+            .add_systems(Update, sync_pipboy_lowering_before_scripts.in_set(crate::ScriptStep::PipBoy).before(crate::script::run_scripts))
+            .add_systems(Update, hotkey_panel::controller.after(PlaySet::Physics).before(crate::tiles::inventory_menu::feed).before(PlaySet::Activation))
             .add_systems(
                 Update,
                 (
@@ -716,7 +717,7 @@ impl Plugin for PipBoyPlugin {
             // The glance (`glance`): it gives way before the full Pip-Boy follows the
             // menus; what it holds back is known before the frame's input is read.
             .add_systems(Update, glance::hold_controls.before(PlaySet::Input))
-            .add_systems(Update, ((glance::update, glance::lower_on_events, glance::refresh_inventory).chain().after(crate::menu::MenuSystems).before(follow_menu), glance::tab_keys.run_if(takes_keys).before(apply_input), glance::mirror.after(advance)).in_set(PlaySet::Ui));
+            .add_systems(Update, ((glance::update, glance::lower_on_events, glance::refresh_inventory).chain().after(crate::menu::MenuSystems).before(follow_menu), glance::tab_keys.run_if(takes_keys).before(apply_input), glance::page_buttons.run_if(takes_keys).before(apply_input), glance::mirror.after(advance)).in_set(PlaySet::Ui));
         glance::setup(app);
         test_aid::setup(app);
         crate::save::add_save_hook(app, data::CUSTOM_MARKER_SAVE_HOOK);
@@ -760,7 +761,7 @@ pub(crate) fn takes_keys(script: Option<Res<crate::script::ScriptState>>, tiles:
 /// The rule of [`takes_keys`], by the scripts' open menu and the tiles' state: a box over the
 /// Pip-Boy holds its keys. Also read by the STATS page's own keys (`stats::prepare`).
 pub(crate) fn box_holds_keys(game: Option<&fnv_game::Game<'_>>, tiles: Option<&crate::tiles::stats_menu::StatsTiles>) -> bool {
-    game.is_some_and(|g| g.menu == Some(menus::TUTORIAL) || g.pipboy_under_message().is_some())
+    game.is_some_and(|g| matches!(g.menu, Some(menus::TUTORIAL | menus::BOOK)) || g.pipboy_under_message().is_some())
         || tiles.is_some_and(|t| t.modal)
 }
 
@@ -781,15 +782,29 @@ pub fn menu_code(page: Page, repairing: bool, modding: bool) -> u16 {
 /// While the Pip-Boy is up, the scripts' open menu is its page's code ([`menu_code`];
 /// it opens as the inventory, 1002, `crate::script::engine_menu_opened`). Logged:
 /// `pipboy: menu code <code>`.
-fn report_menu(pip: Res<PipBoy>, repair: Res<repair::PipRepair>, modding: Res<item_mod::PipItemMod>, script: Option<ResMut<crate::script::ScriptState>>) {
+fn report_menu(
+    pip: Res<PipBoy>,
+    repair: Res<repair::PipRepair>,
+    modding: Res<item_mod::PipItemMod>,
+    mut sim: Option<ResMut<crate::sim::SimState>>,
+    script: Option<ResMut<crate::script::ScriptState>>,
+) {
     if !pip.opening() || pip.live {
         return;
     }
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
+    crate::menu::publish_pipboy_sub_menu_picks(&mut rt.game, Some(&repair), Some(&modding), false);
     let code = menu_code(pip.page, repair.is_open(), modding.is_open());
-    if rt.game.menu != Some(code) && rt.game.set_pipboy_menu(code) {
-        info!("pipboy: menu code {code}");
+    if rt.game.menu != Some(code) {
+        let changed = match sim.as_deref_mut() {
+            Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.set_pipboy_menu(code)),
+            None => rt.game.set_pipboy_menu(code),
+        };
+        if changed {
+            info!("pipboy: menu code {code}");
+        }
     }
+    crate::menu::publish_pipboy_sub_menu_picks(&mut rt.game, Some(&repair), Some(&modding), true);
 }
 
 /// The `GetPipBoyMode` transition override for the current Pip-Boy animation phase:
@@ -1222,10 +1237,13 @@ struct FlatCrop {
     small: bool,
 }
 impl FlatCrop {
-    fn desired(scale: f32, zoom: f32, safe: crate::touch_safe_area::SafeInsets, window: Option<&Window>, ui_scale: f32, dismissal: touch_presentation::DismissalSpace, small: bool) -> Self {
+    /// `small`: the live Pip-Boy's image, `Some` of its size chosen (`glance::GlanceSize::third_person`, #6621).
+    #[allow(clippy::too_many_arguments)]
+    fn desired(scale: f32, zoom: f32, safe: crate::touch_safe_area::SafeInsets, window: Option<&Window>, ui_scale: f32, dismissal: touch_presentation::DismissalSpace, small: Option<f32>) -> Self {
         let logical = window.map(|w| w.resolution.size());
         let safe = dismissal.padding(safe,logical);
-        let dimensions = touch_presentation::flat_dimensions(zoom, logical, safe) * if small { GLANCE_FLAT_SCALE } else { 1.0 };
+        let dimensions = touch_presentation::flat_dimensions(zoom, logical, safe) * small.map_or(1.0, |size| glance::third_person_scale(GLANCE_FLAT_SCALE, size));
+        let small = small.is_some();
         Self { scale, dimensions, safe, window: logical,
             physical: window.map(|w| (UVec2::new(w.physical_width(), w.physical_height()), w.scale_factor())),
             ui_scale, menu_scale: crate::interface::unit_scale(), small }
@@ -1290,6 +1308,12 @@ pub fn glance_flat(pip: &PipBoy) -> bool {
     pip.live
 }
 
+/// The live Pip-Boy's flat image's size chosen (Gameplay: Pip-Boy glance size, third person, #6621), `None`
+/// for the screen menu's ([`glance_flat`]).
+fn glance_flat_size(pip: &PipBoy, size: Option<&glance::GlanceSize>) -> Option<f32> {
+    glance_flat(pip).then(|| size.map_or(1.0, |s| s.third_person))
+}
+
 /// Where nothing shows the model's screen, and always in the screen menu, the image is
 /// drawn flat in the middle of the window over the world blacked out, under the header's
 /// strip (docs/design/screen-menu.md §3); [`flat_pointer`] finds the pointer on it.
@@ -1305,6 +1329,7 @@ pub fn flat_screen(
     ui_scale: Option<Res<UiScale>>,
     screen: Option<Res<PipBoyScreen>>,
     flat: FlatPresentation<'_, '_>,
+    glance_size: Option<Res<glance::GlanceSize>>,
 ) {
     let Some(screen) = screen else { return };
     // Only once the arm is all the way up: the body takes the screen a frame or more after
@@ -1315,7 +1340,7 @@ pub fn flat_screen(
     // A change of the image's scale needs the image node's crop made again.
     let zoom = sizing.as_deref().map_or(1.0, touch_presentation::PipBoySize::ratio);
     let safe = safe.as_deref().copied().unwrap_or_default();
-    let wanted = FlatCrop::desired(screen.scale, zoom, safe, windows.single().ok(), ui_scale.as_deref().map_or(1.0, |s| s.0), flat.dismissal.as_deref().copied().unwrap_or_default(), glance_flat(&pip));
+    let wanted = FlatCrop::desired(screen.scale, zoom, safe, windows.single().ok(), ui_scale.as_deref().map_or(1.0, |s| s.0), flat.dismissal.as_deref().copied().unwrap_or_default(), glance_flat_size(&pip, glance_size.as_deref()));
     let window = wanted.window;
     let dimensions = wanted.dimensions;
     let safe = wanted.safe;
@@ -1348,7 +1373,12 @@ pub fn flat_screen(
                 (shade, Color::BLACK.with_alpha(SHADE))
             };
             commands.spawn((ScreenShade, shade, BackgroundColor(backdrop), GlobalZIndex(90), Pickable::IGNORE, Name::new("Pip-Boy screen menu"))).with_children(|s| {
-                s.spawn((FlatScreen, wanted, Node { width: Val::Vh(dimensions.x), height: Val::Vh(dimensions.y), flex_shrink: 0.0, ..default() }, ImageNode { rect: Some(crop), ..ImageNode::new(screen.image.clone()) }));
+                let mut image = s.spawn((FlatScreen, wanted, Node { width: Val::Vh(dimensions.x), height: Val::Vh(dimensions.y), flex_shrink: 0.0, ..default() }, ImageNode { rect: Some(crop), ..ImageNode::new(screen.image.clone()) }));
+                // The live Pip-Boy's small screen has no device beside it whose page buttons the mouse could
+                // click: a row of them stands over it (#6622).
+                if wanted.small {
+                    image.with_children(|i| glance::spawn_page_buttons(i, dimensions.y));
+                }
             });
         }
         (false, Some(_)) => {
@@ -1377,7 +1407,7 @@ fn flat_point(aid: &PipBoyAid, windows: &Query<&Window, With<PrimaryWindow>>, sl
     crop_point(cursor, at.translation, computed.size())
 }
 
-type FlatPointerSizing<'w> = (Option<Res<'w, touch_presentation::PipBoySize>>, Option<Res<'w, crate::touch_safe_area::SafeInsets>>, Option<Res<'w, UiScale>>);
+type FlatPointerSizing<'w> = (Option<Res<'w, touch_presentation::PipBoySize>>, Option<Res<'w, crate::touch_safe_area::SafeInsets>>, Option<Res<'w, UiScale>>, Option<Res<'w, glance::GlanceSize>>);
 type FlatPointerInput<'w,'s> = (
     Option<Res<'w,crate::pad::pointer::PadPointer>>,Option<ResMut<'w,touch_items::TouchItems>>,
     Option<ResMut<'w,data::touch_map::TouchMap>>,Query<'w,'s,Entity,With<PrimaryWindow>>,
@@ -1396,7 +1426,7 @@ pub fn flat_pointer(
     windows: Query<&Window, With<PrimaryWindow>>,
     aid: Res<PipBoyAid>,
     (pad_pointer, mut touch, mut map, window_ids, flat_ids, overlay): FlatPointerInput<'_,'_>,
-    (sizing, safe, ui_scale): FlatPointerSizing<'_>,
+    (sizing, safe, ui_scale, glance_size): FlatPointerSizing<'_>,
 ) {
     let Some(mut screen) = screen else {if let Some(map)=map.as_deref_mut(){map.publish(None);}return};
     if pointer_source(pip.frame, screen.on_model) != PointerSource::Flat {
@@ -1411,7 +1441,7 @@ pub fn flat_pointer(
     let zoom=sizing.as_deref().map_or(1.0,touch_presentation::PipBoySize::ratio);
     let safe=safe.as_deref().copied().unwrap_or_default();
     let ui=ui_scale.as_deref().map_or(1.0,|s|s.0);
-    let wanted=FlatCrop::desired(screen.scale,zoom,safe,window,ui,flat.dismissal.as_deref().copied().unwrap_or_default(),glance_flat(&pip));
+    let wanted=FlatCrop::desired(screen.scale,zoom,safe,window,ui,flat.dismissal.as_deref().copied().unwrap_or_default(),glance_flat_size(&pip,glance_size.as_deref()));
     let valid=wanted.valid() && crop==Some(&wanted) && computed.size().is_finite()
         && computed.size().min_element()>0.0 && at.translation.is_finite();
     if let Some(touch) = touch.as_deref_mut() {
@@ -1674,6 +1704,201 @@ mod tests {
             world.resource_mut::<PipBoy>().warming.as_mut().unwrap().covered = true;
             world.run_system_once(report_menu).unwrap();
             assert_eq!(world.resource::<crate::script::ScriptState>().rt.as_ref().unwrap().game.menu, None);
+        }
+    }
+
+    #[test]
+    fn item_mod_menu_open_handler_sees_target_weapon_ref_and_live_world() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+        use fnv_sim::inventory::Extra;
+        use fnv_sim::FormId;
+
+        const TEST_WEAPON: FormId = FormId(0x0000_434F);
+        let mut script = crate::script::ScriptState::over_no_plugins();
+        {
+            let rt = script.rt.as_mut().unwrap();
+            let files = fnv_ui::MemSource::default().with(
+                "menus/hud.xml",
+                r#"<menu name="HUDMainMenu"><class>&HUDMainMenu;</class><_OpenRef>0</_OpenRef><_OpenStr>-1</_OpenStr><_OpenMods>-1</_OpenMods><_CloseRef>0</_CloseRef></menu>"#,
+            );
+            fnv_game::ui_loading::load(&mut rt.game, Box::new(files), ["menus/hud.xml".to_owned()]);
+            rt.game.run_query(
+                &format!(
+                    r#"Begin Function {{}}
+                        SetWeaponRequiredStrength 3 {id:#x}
+                        SetOnMenuOpenEventHandler (Begin Function {{int menu}}
+                            ref rWeap
+                            rWeap = GetMenuTargetRef 1061
+                            SetUIFloat "HUDMainMenu/_OpenRef" (IsFormValid rWeap)
+                            SetUIFloat "HUDMainMenu/_OpenStr" (rWeap.GetWeaponRequiredStrength)
+                            SetUIFloat "HUDMainMenu/_OpenMods" (rWeap.GetWeaponRefModFlags)
+                        End) 1 1061
+                        SetOnMenuCloseEventHandler (Begin Function {{int menu}}
+                            ref rWeap
+                            rWeap = GetMenuTargetRef 1061
+                            SetUIFloat "HUDMainMenu/_CloseRef" (IsFormValid rWeap)
+                        End) 1 1061
+                    End"#,
+                    id = TEST_WEAPON.0
+                ),
+                RunCtx::default(),
+            ).unwrap();
+            rt.game.open_menu(menus::INVENTORY);
+        }
+
+        let mut weapon = crate::sim::test_world::item_base(TEST_WEAPON.0);
+        if let fnv_sim::forms::BaseData::Item(item) = &mut weapon.data {
+            item.kind = fnv_sim::forms::ItemKind::Weapon;
+        }
+        let mut sim = crate::sim::test_world::sim(vec![weapon], vec![]);
+        sim.world.add_item(FormId::PLAYER_REF, TEST_WEAPON, 1).unwrap();
+        assert!(sim.world.inventory_mut(FormId::PLAYER_REF).unwrap().set_mods_one(TEST_WEAPON, Extra::default(), 5));
+
+        let mut world = World::new();
+        world.insert_resource(sim);
+        world.insert_resource(script);
+        world.insert_resource(repair::PipRepair::default());
+        world.insert_resource(item_mod::PipItemMod(Some(item_mod::Session {
+            offer: item_mod::Offer {
+                item: TEST_WEAPON,
+                extra: Extra { mods: 5, ..Extra::default() },
+                name: "Test Sidearm +".into(),
+                icon: None,
+                choices: Vec::new(),
+            },
+            first: 0,
+            selected: 0,
+        })));
+        world.insert_resource(PipBoy { page: Page::Items, phase: Phase::Up, ..default() });
+
+        // Opening ItemModMenu (1061) must publish the target weapon ref and swap the live world
+        // BEFORE OnMenuOpen(1061) fires, even when publish_menu_picks has not run yet.
+        world.run_system_once(report_menu).unwrap();
+        {
+            let rt = world.resource::<crate::script::ScriptState>().rt.as_ref().unwrap();
+            assert_eq!(rt.game.menu, Some(menus::ITEM_MOD));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenRef"), Some(1.0));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenStr"), Some(3.0));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenMods"), Some(5.0));
+        }
+        // Verify with_world restored SimState::world cleanly after the handler ran.
+        assert_eq!(world.resource_mut::<crate::sim::SimState>().world.item_count(FormId::PLAYER_REF, TEST_WEAPON), Ok(1));
+
+        // Closing ItemModMenu must let OnMenuClose(1061) still read GetMenuTargetRef 1061,
+        // then clear the closed menu's picks afterwards.
+        world.resource_mut::<item_mod::PipItemMod>().0 = None;
+        world.run_system_once(report_menu).unwrap();
+        {
+            let mut state = world.resource_mut::<crate::script::ScriptState>();
+            let rt = state.rt.as_mut().unwrap();
+            assert_eq!(rt.game.menu, Some(menus::INVENTORY));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_CloseRef"), Some(1.0));
+            assert_eq!(
+                rt.game.run_query("Begin Function {}\nSetFunctionValue (GetMenuTargetRef 1061)\nEnd", RunCtx::default()).unwrap(),
+                XVal::Ref(0)
+            );
+        }
+    }
+
+    #[test]
+    fn repair_menu_open_and_close_handlers_see_target_and_selected_part_refs() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+        use fnv_sim::inventory::Extra;
+        use fnv_sim::FormId;
+
+        const TARGET_ITEM: FormId = FormId(0x0000_5101);
+        const PART_ITEM: FormId = FormId(0x0000_5102);
+        let mut script = crate::script::ScriptState::over_no_plugins();
+        {
+            let rt = script.rt.as_mut().unwrap();
+            let files = fnv_ui::MemSource::default().with(
+                "menus/hud.xml",
+                r#"<menu name="HUDMainMenu"><class>&HUDMainMenu;</class><_OpenTarget>0</_OpenTarget><_OpenSelected>0</_OpenSelected><_CloseTarget>0</_CloseTarget></menu>"#,
+            );
+            fnv_game::ui_loading::load(&mut rt.game, Box::new(files), ["menus/hud.xml".to_owned()]);
+            rt.game.run_query(
+                r#"Begin Function {}
+                    SetOnMenuOpenEventHandler (Begin Function {int menu}
+                        ref rTarget
+                        ref rSelected
+                        rTarget = GetMenuTargetRef 1035
+                        rSelected = GetSelectedItemRef
+                        SetUIFloat "HUDMainMenu/_OpenTarget" (IsFormValid rTarget)
+                        SetUIFloat "HUDMainMenu/_OpenSelected" (IsFormValid rSelected)
+                    End) 1 1035
+                    SetOnMenuCloseEventHandler (Begin Function {int menu}
+                        ref rTarget
+                        rTarget = GetMenuTargetRef 1035
+                        SetUIFloat "HUDMainMenu/_CloseTarget" (IsFormValid rTarget)
+                    End) 1 1035
+                End"#,
+                RunCtx::default(),
+            ).unwrap();
+            rt.game.open_menu(menus::INVENTORY);
+        }
+
+        let target_base = crate::sim::test_world::item_base(TARGET_ITEM.0);
+        let part_base = crate::sim::test_world::item_base(PART_ITEM.0);
+        let mut sim = crate::sim::test_world::sim(vec![target_base, part_base], vec![]);
+        sim.world.add_item(FormId::PLAYER_REF, TARGET_ITEM, 1).unwrap();
+        sim.world.add_item(FormId::PLAYER_REF, PART_ITEM, 1).unwrap();
+
+        let mut world = World::new();
+        world.insert_resource(sim);
+        world.insert_resource(script);
+        world.insert_resource(item_mod::PipItemMod::default());
+        world.insert_resource(repair::PipRepair(Some(repair::Session {
+            offer: repair::Offer {
+                item: TARGET_ITEM,
+                extra: Extra::default(),
+                name: "Test Gear".into(),
+                gear: fnv_game::repair::Gear::Weapon,
+                condition: 0.5,
+                icon: None,
+                parts: vec![repair::Part {
+                    item: PART_ITEM,
+                    extra: Extra::default(),
+                    name: "Test Spare".into(),
+                    condition: 0.6,
+                    kit: false,
+                }],
+            },
+            skill: 50.0,
+            settings: fnv_game::repair::MergeSettings::default(),
+            first: 0,
+            selected: 1,
+            preview: false,
+        })));
+        world.insert_resource(PipBoy { page: Page::Items, phase: Phase::Up, ..default() });
+
+        world.run_system_once(report_menu).unwrap();
+        {
+            let rt = world.resource::<crate::script::ScriptState>().rt.as_ref().unwrap();
+            assert_eq!(rt.game.menu, Some(menus::REPAIR));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenTarget"), Some(1.0));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_OpenSelected"), Some(1.0));
+        }
+        {
+            let mut sim = world.resource_mut::<crate::sim::SimState>();
+            assert_eq!(sim.world.item_count(FormId::PLAYER_REF, TARGET_ITEM), Ok(1));
+            assert_eq!(sim.world.item_count(FormId::PLAYER_REF, PART_ITEM), Ok(1));
+        }
+
+        world.resource_mut::<repair::PipRepair>().0 = None;
+        world.run_system_once(report_menu).unwrap();
+        {
+            let mut state = world.resource_mut::<crate::script::ScriptState>();
+            let rt = state.rt.as_mut().unwrap();
+            assert_eq!(rt.game.menu, Some(menus::INVENTORY));
+            assert_eq!(rt.game.ui_tree.get_float("HUDMainMenu/_CloseTarget"), Some(1.0));
+            assert_eq!(
+                rt.game.run_query("Begin Function {}\nSetFunctionValue (GetMenuTargetRef 1035)\nEnd", RunCtx::default()).unwrap(),
+                XVal::Ref(0)
+            );
         }
     }
 

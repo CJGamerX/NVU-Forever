@@ -129,6 +129,19 @@ pub const CLIP_WINDOW_ON: &str = "_NVFClipWindow";
 /// below it, which the other menus' lists rely on, so a menu marks the exception.
 pub const OUTSIDE_CLIP: &str = "_NVFOutsideClip";
 
+/// The private trait that turns a tile's `clipwindow` on with the window rule: it crops
+/// only tiles under it with a true `clips`, not the unclipped tiles beside them [design: an
+/// engine-written mark, in no game file; Modern Minimap's HUD window has `clipwindow` 1 for
+/// its turned `clips` map pictures and padded unclipped background, `tiles::modern_minimap`].
+pub const CLIP_WINDOW_BY_CLIPS: &str = "_NVFClipWindowByClips";
+
+/// Whether `tile` is a `clipwindow` marked [`CLIP_WINDOW_BY_CLIPS`], so it crops only `clips`
+/// tiles under it (`window_clip`).
+pub fn clips_window_by_clips(tile: &Tile) -> bool {
+    let on = |name: &str| tile.get(name).is_some_and(Value::truthy);
+    on("clipwindow") && on(CLIP_WINDOW_BY_CLIPS)
+}
+
 /// The crop a tile takes from an active ancestor `<clipwindow>` (`window`, that
 /// window's box within the crops above it), joined to the crop it inherits (`clip`):
 /// only a tile with a true `clips` takes it.
@@ -363,8 +376,9 @@ fn hit_candidates_in(ui: &Ui, menu: TileId, measure: &Measure<'_>, by_locus: boo
         // Under `by_locus` (StartMenu / Mods pages), mirror `nvf_play::tiles::layout`:
         // any `<clipwindow> 1` activates `below.window` so descendant `<clips> 1` tiles
         // opt into the ancestor clipwindow instead of self-clipping their own children
-        // to a collapsed self-rect. Standard non-locus menus keep `clips_children`.
-        if by_locus && tile.get("clipwindow").is_some_and(Value::truthy) {
+        // to a collapsed self-rect. Standard non-locus menus keep `clips_children`, unless
+        // marked `CLIP_WINDOW_BY_CLIPS` (`clips_window_by_clips`).
+        if (by_locus && tile.get("clipwindow").is_some_and(Value::truthy)) || clips_window_by_clips(tile) {
             below.window = Some(here.clip.map_or(here.area, |c| c.intersect(here.area)));
         }
         let clip_window_on = tile.get("clipwindow").is_some_and(Value::truthy) && tile.get(CLIP_WINDOW_ON).is_some_and(Value::truthy);
@@ -664,7 +678,7 @@ impl Pointer {
         }
         let more = if by == By::Pointer { self.click_steps.saturating_sub(1) } else { 0 };
         match self.pulsed.iter_mut().find(|p| p.0 == t) {
-            Some(p) => p.1 = more,
+            Some(p) => p.1 = p.1.max(more),
             None => self.pulsed.push((t, more)),
         }
         Click { tile: t, id: ui.tile(t).get("id").map(Value::num), by, stamp: self.stamp }
@@ -953,6 +967,34 @@ mod tests {
         assert_eq!(under(&ui, (150.0, 150.0)), Some(long));
         assert_eq!(under(&ui, (150.0, 300.0)), None, "below the window");
         assert_eq!(under(&ui, (150.0, 75.0)), None, "above the window");
+    }
+
+    #[test]
+    fn a_window_by_clips_crops_only_its_clips_tiles_under_the_pointer() {
+        let xml = r#"<menu name="M">
+  <hotrect name="Window"><x>100</x><y>100</y><width>200</width><height>100</height><clipwindow>1</clipwindow>
+    <hotrect name="Map"><target>&true;</target><x>-100</x><y>-100</y><width>400</width><height>300</height><clips>1</clips></hotrect>
+    <hotrect name="Pad"><target>&true;</target><x>-20</x><y>-20</y><width>240</width><height>140</height><depth>-1</depth></hotrect>
+  </hotrect></menu>"#;
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&MemSource::default().with("m.xml", xml), "m.xml").unwrap();
+        ui.update();
+        let window = id(&ui, "M/Window");
+        let (map, pad) = (id(&ui, "M/Window/Map"), id(&ui, "M/Window/Pad"));
+        let under = |ui: &Ui, at| hit(ui, &[menu], at, &no_measure).map(|h| h.tile);
+        // Unmarked: as before, the map takes the pointer past the window.
+        assert_eq!(under(&ui, (50.0, 50.0)), Some(map));
+        ui.set_trait(window, CLIP_WINDOW_BY_CLIPS, Value::Num(1.0));
+        ui.update();
+        assert!(clips_window_by_clips(ui.tile(window)) && !clips_children(ui.tile(window)));
+        // The map (clips) stops at the window; the padding (no clips) stands past it.
+        assert_eq!(under(&ui, (150.0, 150.0)), Some(map));
+        assert_eq!(under(&ui, (50.0, 50.0)), None, "the map is cropped outside the window");
+        assert_eq!(under(&ui, (90.0, 150.0)), Some(pad), "the padding is not");
+        // A file turning the window off turns the crop off with it.
+        ui.set_trait(window, "clipwindow", Value::Num(0.0));
+        ui.update();
+        assert_eq!(under(&ui, (50.0, 50.0)), Some(map));
     }
 
     #[test]
@@ -1521,5 +1563,65 @@ mod tests {
         assert!(p.focus_tile(&mut ui, cancel, true));
         let r = p.step(&mut ui, &[menu], &Input { press: true, ..over_ok }, &no_measure);
         assert_eq!(r.clicks, [Click { tile: ok, id: Some(1.0), by: By::Pointer, stamp: 0 }]);
+    }
+
+    #[test]
+    fn pointer_and_pc_key_same_tile_preserves_two_step_pulse() {
+        let clicked = |ui: &Ui, path: &str| ui.get_float(path);
+
+        // Same-tile pointer press + _PCButton shortcut preserves the 2-step pointer hold (1, 1, 0)
+        // while keeping both separate click reports.
+        let (mut ui, menu) = tree();
+        let ok = id(&ui, "TestMenu/Main/OkButton");
+        let cancel = id(&ui, "TestMenu/Main/CancelButton");
+        let mut p = Pointer { click_steps: 2, ..Pointer::default() };
+        p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure);
+        let r = p.step(&mut ui, &[menu], &Input { press: true, keys: vec!["s".into()], ..at(120.0, 115.0) }, &no_measure);
+        assert_eq!(
+            r.clicks,
+            [
+                Click { tile: ok, id: Some(1.0), by: By::Pointer, stamp: 0 },
+                Click { tile: ok, id: Some(1.0), by: By::Key("s".into()), stamp: 0 },
+            ]
+        );
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(1.0));
+        assert!(p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure).clicks.is_empty());
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(1.0));
+        p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure);
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(0.0));
+
+        // Pointer-only still holds 1, 1, 0.
+        p.step(&mut ui, &[menu], &Input { press: true, ..at(120.0, 115.0) }, &no_measure);
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(1.0));
+        p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure);
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(1.0));
+        p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure);
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(0.0));
+
+        // Key-only stays 1, 0, 0.
+        let r = p.step(&mut ui, &[menu], &Input { keys: vec!["s".into()], ..at(10.0, 10.0) }, &no_measure);
+        assert_eq!(r.clicks, [Click { tile: ok, id: Some(1.0), by: By::Key("s".into()), stamp: 0 }]);
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(1.0));
+        p.step(&mut ui, &[menu], &at(10.0, 10.0), &no_measure);
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(0.0));
+
+        // Different tiles: pointer press on OkButton holds 1, 1, 0; _PCButton_E on CancelButton holds 1, 0, 0.
+        p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure);
+        let r = p.step(&mut ui, &[menu], &Input { press: true, keys: vec!["e".into()], ..at(120.0, 115.0) }, &no_measure);
+        assert_eq!(
+            r.clicks,
+            [
+                Click { tile: ok, id: Some(1.0), by: By::Pointer, stamp: 0 },
+                Click { tile: cancel, id: Some(2.0), by: By::Key("e".into()), stamp: 0 },
+            ]
+        );
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(1.0));
+        assert_eq!(clicked(&ui, "TestMenu/Main/CancelButton/clicked"), Some(1.0));
+        p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure);
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(1.0));
+        assert_eq!(clicked(&ui, "TestMenu/Main/CancelButton/clicked"), Some(0.0));
+        p.step(&mut ui, &[menu], &at(120.0, 115.0), &no_measure);
+        assert_eq!(clicked(&ui, "TestMenu/Main/OkButton/clicked"), Some(0.0));
+        assert_eq!(clicked(&ui, "TestMenu/Main/CancelButton/clicked"), Some(0.0));
     }
 }

@@ -229,6 +229,31 @@ actor meshes`]:
   The third-person body drawn in first person (`--first-person-body`, off by default)
   still hides only the shapes the arms rig draws by name, so with such an outfit it keeps
   its own arm partitions while its arms are hidden [open].
+  A model with `Arms…` shapes can still keep a sleeve in a shape named for something
+  else. Leather Armor, Reinforced (`leatherarmor\m\mark2leather.nif`) [observed:
+  `fnvtool nif decode`, each partition's heaviest bones and extent]: `Arms01:0` holds a
+  collar (0: Spine2, clavicles, Neck1; x −9.5…9.5, z 101…111) and a wrist cuff (5: R
+  ForeTwist; x 39…45); `body:0` the left sleeve (3000, 3; #5442); `Armor:0` the right sleeve
+  (5: R UpperArm to R ForeTwist, 484 vertices; x 18…47), both shoulder pads (5000: x 11…22,
+  3000: x −24…−12) and 7 torso vertices (0). Plain Leather Armor's `outfitm.nif` names the
+  same right sleeve `Arms` (5000, 5) and keeps its pads in `Upperbody`. Drawn by name the
+  reinforced armour had a cuff and no right sleeve in first person, and with the body in
+  first person on the body kept all of `Armor:0`, sleeve and pads, before the eye (#5839).
+  Rule since #5839 (`fnv_actor::first_person::limb_in_other_shape`): of a worn shape not
+  named `Arms…` or for a forearm sleeve, that has an arm partition itself (3–6) beside
+  others, the arms rig draws those arm partitions alone, for each arm no shape drawn by
+  name sleeves (some vertex of its partition hangs most on the upper arm or forearm, not
+  all on the twist bone or hand: `Arms01:0`'s 5 is a cuff), and the body keeps the rest;
+  the pads (the arms' torso sections 3000–6000) stay on the body as plain Leather Armor's
+  do [hypothesis: the original shows the sleeve and no pads; observer check
+  5839-reinforced-leather-first-person-sleeve]. Over the upper-body models of the base game
+  and its DLC, 18 shapes have such a partition (`fnvtool actor meshes`,
+  `upper_body_limb_in_other_shapes`); in 11 it doubles an arm already sleeved by name (the
+  radiation suit, the Enclave scientist, the Vault suit, Boone's, the Powder Gangers' and
+  others), so the arms take only the right sleeve of this armour and of the centurion
+  armour (`centbattlearmor.nif` `upperbody:1`), and both sleeves of the four NCR civilian
+  shirts (`NCR_Shirt:0`, whose `Arms01:0` is only a collar) and of Dead Money's hologram
+  outfit [observed 2026-12-10].
 - Hair-shader shapes (BSShaderFlags bit 18) carry a mask in their vertex colours, not a
   colour: red 0.04–0.39 with green and blue at 1 in `hairbase.nif` and
   `beardmustachecurly.nif` [observed]; multiplied in, hair turns cyan. They are not
@@ -315,14 +340,14 @@ actor.
 
 | Flag | What NVForever takes from the source | Where | Verdict |
 |---|---|---|---|
-| Traits | race, sex, class, karma, death item (`INAM`), combat style (`ZNAM`), voice type | `Game::traits_def` (appearance, GetIsSex, GetIsClass, GetIsVoiceType, death items, combat style, dialogue), crime alignment, `fnv_actor::resolve` | right in `fnv-game`. Voice files: `fnv_voice::VoiceIndex::voice_of` follows `TPLT` only to an actor and the engine passes the placed base, so a list-templated actor speaks with the record's own `VTCK` (#1051, fixed separately) |
-| Stats | level, attributes, skills, health, speed mult, creature type, combat skill, base scale | `Game::stats_def`, `creature_pace`, `fnv_actor::resolve` | right |
+| Traits | race, sex, class, karma, disposition base, death item (`INAM`), combat style (`ZNAM`), voice type, creature type (CREA DATA `type`: on the Traits tab [documented: GECK wiki Traits Tab - Creatures]; read from the Stats, Base Data and Model/Animation sources and the placed base until #7380) | `Game::traits_def` (appearance, GetIsSex, GetIsClass, GetIsVoiceType, GetDisposition and the speech challenge's disposition (read through Base Data until #7059), death items, combat style, dialogue), crime alignment, `fnv_actor::resolve` | right in `fnv-game`. Voice files: `fnv_voice::VoiceIndex::voice_of` follows `TPLT` only to an actor and the engine passes the placed base, so a list-templated actor speaks with the record's own `VTCK` (#1051, fixed separately) |
+| Stats | level, attributes, skills, health, speed mult, combat skill, base scale | `Game::stats_def`, `creature_pace`, `fnv_actor::resolve` | right |
 | Factions | `SNAM` list | `GameData::base_factions_at` | right; NVSE GetBaseNumFactions / GetBaseNthFaction / GetBaseNthRank / GetBaseFactions follow an NPC template chain whenever the flag is set (`GameData::base_template_source`, #1057) |
 | Actor Effect List | `SPLO` abilities | `abilities.rs`, `combat.rs` | right; NVSE GetBaseSpellListSpells follows an NPC template chain whenever the flag is set (#1057) |
 | AI Data | aggression, confidence, …, services, aggro radius | `def_following(template_ai)` | right; the combat style was read from here until #2138, but the GECK wiki puts it on the Traits tab (Traits Tab - NPC, Traits Tab - Creatures; AI Data Tab has none) [documented] |
 | AI Packages | `PKID` list | `GameData::base_package_list_at` | right; NVSE GetPackageCount / GetNthPackage / GetBasePackages follow an NPC template chain whenever the flag is set (`GameData::base_template_source`, #1057) |
-| Model/Animation | skeleton, head parts, FaceGen, creature models and animations, No Blood flags, movement flags, impact material, creature impact data set, creature sounds | `fnv_actor::resolve`, `GameData::no_blood`, `movement_def`, `GameData::model_base_at` | was wrong: impact material and impact data set read from the placed base (#1053), creature sounds took the picked creature's own list first (#1054); fixed |
-| Base Data | name, Essential, Respawn, No Low Level Processing, Invulnerable, Is Ghost, Not Pushable, head and limb flags, Can't Open Doors, Allow PC Dialogue | `base_data_def`, `display_base`, `minor_flags` | right; No VATS Melee is read from the record's own flags, as documented |
+| Model/Animation | skeleton, head parts, FaceGen, creature models and animations, No Blood flags, movement flags, Not Pushable, No Rotating To Head-track, No Head and No Left/Right Arm (Base Data until #7380, actor-fields.md §1), impact material, creature impact data set, creature sounds | `fnv_actor::resolve`, `GameData::no_blood`, `movement_def`, `GameData::model_base_at` | was wrong: impact material and impact data set read from the placed base (#1053), creature sounds took the picked creature's own list first (#1054); fixed |
+| Base Data | name, Essential, Respawn, No Low Level Processing, Invulnerable, Is Ghost, Can't Open Doors, Allow PC Dialogue | `base_data_source`, `display_base` | right; No VATS Melee is read from the record's own flags, as documented |
 | Inventory | `CNTO` | `inventory_sources_at`, `fnv_actor::resolve` | right (the engine's start-up and restore used level 1, #1055; fixed) |
 | Script | `SCRI` | `Game::ref_script` | right (the `script` an `Activation` of a corpse reports is the placed base's; informational only) |
 
@@ -1019,7 +1044,10 @@ and VNovacDoctorMerc2 to distinguish those alternatives [design, #2714].
   `on only`, `off only`), `armor_light_effect` (models with the Pip-Boy light's glow).
   Over the worn models of the ARMO covering Upper Body: `upper_body_first_person` (how
   the arms rig draws them, §1.2: `Arms shapes`, `arm partitions`, `neither`) and
-  `upper_body_by_partition` (the models drawn by their arm partitions).
+  `upper_body_by_partition` (the models drawn by their arm partitions) and
+  `upper_body_limb_in_other_shapes` (of models with `Arms…` shapes, each shape not named
+  for the arms that has an arm partition beside others: `model`, `shape`, `body_parts`;
+  §1.2, #5839).
 
 ## 6. Captures wanted
 
@@ -1300,6 +1328,16 @@ All rules here are engine choices unless tagged otherwise. Layer 6 replaces the 
   N counts 30 fps frames; every text key time in these files is a multiple of 1/30 s;
   `mtidle.kf` has no such key]. A change requested during a fade waits for the fade to
   end, so weights never jump.
+- **A set without an idle** (#2980): when the unarmed stance finds no `mtidle.kf`, or one
+  that does not load, the set takes as its idle the first that loads of the fists'
+  `h2hidle.kf`, the crouched `sneakmtidle.kf`, then the swimming `swimmtidle.kf` and
+  `swimidle.kf`, each looked for where §8.3's lookup looks
+  (`fnv_actor::locomotion::idle_fallbacks`, `locomotion::ClipSet::fill_missing_idle`)
+  [design: a standing pose before a floating one]. Before, such a set was dropped and the
+  creature got no clips at all: its bind pose, a T-pose, until an attack or aim clip covered
+  it. The log line `actor locomotion: <folder> … Idle stood in for by <path>` names it.
+  Whether this is the lakelurk's T-pose is not known [hypothesis; observer check
+  2980-lakelurk-idle-on-the-shore].
 - **Pose blend**: per skeleton node, translation and scale are lerped and rotations
   nlerped along the shorter arc by weight; a node that only one clip drives blends
   towards its bind pose by the missing weight.
@@ -1846,7 +1884,9 @@ stopped and started, as Victor's walk had before #258). Code:
     looked at again every second so that changes of armour count (`person pace:` log
     lines, the count in the `creature pace summary`). The
     two-handed run penalty was built before (`npc_combat::pace`, item 61) for every
-    two-handed weapon drawn in combat; whether rifles count as "big" is not measured
+    two-handed weapon drawn in combat; outside combat a person's package run pays it too
+    (`fnv_ai::carry::drawn_run_share`, #7377) [documented: GECK wiki Movement Settings,
+    "apply to all actors unless otherwise noted"]; whether rifles count as "big" is not measured
     (the paladins walked holstered with Gauss rifles at about the heavy armour's pace).
   - **The walk with a pistol drawn** (issue #2124; `fnv_ai::carry::drawn_walk_share`)
     [design, the fit chosen: docs/owner-review.md]: a person, not a creature, in light
@@ -2465,16 +2505,62 @@ Per prefix (length of equip / unequip in seconds; where the weapon hangs, §9.2)
   [observed: a player's report and log, R-8R8B33CL]. Rule
   (`first_person::model_is_own_addon`, `wears_weapon_addons_of`): when a weapon's
   first-person model is the biped model of one of its own addons, the first-person arms
-  wear its addons and the weapon model is not drawn there (nvforever `player_body`); the
-  third-person body is unchanged.
+  wear its addons and the weapon model is not drawn there (nvforever `player_body`).
+  **In third person and on NPCs** (#6595) the same model was still hung from the
+  `Weapon` node under `Bip01 R ForeTwist` while the body wore both gloves: a player saw
+  a third glove about a metre from the hands, and the rest check put the model's `Bip01
+  L Hand` part 105.7 units from its place [observed: a player's report, log and
+  screenshot, R-ZRDBEC83]. The model is a biped model, not a held one: one
+  `NiTriShape` with a `BSDismemberSkinInstance` skinned to `Bip01 L ForeTwist`, `Bip01 L
+  Hand` and `Bip01 L Thumb1` [documented: asset inspection, `fnvtool nif decode`]. The
+  WEAP has nothing else that sets it apart from the power fist or the brass knuckles:
+  ETYP Unarmed Weapon, DNAM flags1 0 and flags2 only Override - Action Points, as
+  theirs; MOD4 `boxingglove_GO.NIF` is its ground object [documented: record decode,
+  `fnvtool esm decode`]. Rule
+  (`first_person::is_own_addon_model`): a weapon whose model for the view is the biped
+  model of one of its own addons is not drawn in the hand in any view, the player's
+  third-person rig (`player_body`) and NPCs (`actors::arm_weapon`, which keeps the
+  weapon's stance with nothing under `Weapon`) alike; the addons on the body are the
+  gloves [hypothesis: the original draws only the two worn gloves, as the player's
+  report says of it; not seen in the original here]. Of the 496 WEAP of the ten
+  plugins, 51 have a BIPL and six a MODL that is one of their addons' models: the boxing
+  gloves, the golden gloves (`WeapNVBoxingGoldenGloves`, `ARMABoxingGoldGloves`), the
+  boxing tape (`WeapNVBoxingTape` and Dead Money's `NVDLC01WeapStarletFists`,
+  `ARMABoxingTape`) and the dog-tag fists (`WeapNVDogTagFist` and its unique variant,
+  `ARMANVDogTagF`) [documented: record decode of the ten plugins' WEAP, FLST and ARMA
+  records, 2026-12-09]; the rule covers all six [hypothesis: the other five showed the
+  same third copy; only the boxing gloves were seen].
 - That NPCs show holstered weapons at the pelvis or on the back is [hypothesis, from the
   holster clips]; an in-game screenshot of an NPC with a holstered pistol and one with a
   rifle would settle it.
+- **The held model's own root** (#4721). A shape of the held model hangs at bone ∘
+  `Weapon` (the clip's place) ∘ the model root's own transform ∘ the shape's place below
+  the root, the rule observed for a creature's rigid parts (§ on creature head parts:
+  "bone ∘ root ∘ shape") [hypothesis: held weapons are attached the same way]. NPCs
+  (`weapons::spawn_model`) always did; the player's third-person rig hung the model at
+  the identity under `Weapon` and dropped the root until #4721
+  (`player_body::held_model_root`); its first-person rig (`WNAM` files) still does
+  [design: not checked]. The 9mm pistol's root is the identity (above), so this alone
+  does not move it. The gap a player saw between a holstered pistol or dynamite and the
+  right thigh is the holster clips' own place: `1hpholster.kf` holds `Weapon` at (1.7,
+  −2.2, −15.6) under `Bip01 Pelvis`, `1gtholster.kf` at (2.4, 0.2, −14.6), about 8 units
+  off the right thigh bone's line posed with `mtidle.kf` (pistol 8.8, dynamite 7.5)
+  [observed: #4721, `hand_probe`]. Whether the original shows the same gap: observer
+  check 4721-holstered-weapon-gap.
 
 ### 9.3 Which weapon, which stance
 
 No NPC's own choice takes a weapon flagged Player Only or Not Used In Normal Combat
 (2026-10-21, [weapon-data-fields](weapon-data-fields.md) §1).
+Nor does it take one that can hurt nothing: base damage 0 and no projectile
+(`fnv_sim::forms::weapon_can_hurt`, issue #7803). The binoculars are one
+[observed: fnvtool esm decode, FalloutNV.esm WEAP 0x000E6346 `WeapNVBinoculars`: equip type Melee Weapons,
+base damage 0, no projectile, animation type Pistol - Ballistic (1 Hand)]; Arcade held
+them and struck for 0 [observed: player report R-EVKFDCCR, 0.9.2 run log]. An actor
+carrying only such weapons draws none and fights unarmed [hypothesis: the original never
+has an NPC fight with them]. A weapon of base damage 0 that fires a projectile is kept:
+the projectile (and the explosion it may set off) is the other way the record gives a
+weapon damage [hypothesis].
 
 - **The model held in third person** (owner's playtest list 7 item 28, 2026-10-23,
   `fnv_actor::records::held_world_model`): `MODL`, unless `MOD4` "World Model" differs
@@ -2536,6 +2622,11 @@ No NPC's own choice takes a weapon flagged Player Only or Not Used In Normal Com
   cleaver and 15 the war club instead of a tomahawk or poisoned throwing spear; Legion
   soldiers the machete (26), a gun (27) or another hand weapon instead of a throwing
   spear; one Old World Blues actor the Proton Inversal Axe instead of its thrown form.
+- **A broken weapon is never chosen** (issue #7054, `fnv_sim::World::equipment`): the
+  simulation's outfitting and AddItem review skip a weapon whose unit in use is at 0%
+  condition, as they skip broken armour (#4347), and take the best sound one [design: the
+  owner's rule of 2026-10-11 that NPCs never equip a broken weapon; what the original does
+  on review is not captured]. A weapon with no condition data counts as whole.
 - Type → prefix (`AnimType::prefix`). The ESM gives only the type (DNAM); no field names
   the clips, so the link is read from two kinds of evidence in the data [observed,
   2026-10-09]:
@@ -3178,6 +3269,23 @@ turn is made against (§12.3): yaw to either side of straight ahead, pitch up an
   down; never narrower than upright, never past 75° up or 60° down against the bone
   (`fnv_actor::head_look::leaning_limits`) [design: owner report 2026-10-16, Doc
   Mitchell in the opening looked at the floor while speaking to the player].
+  The yaw limit narrows with the same lean, forward or back: whole up to 30° from
+  upright, then evenly to none at 70° (`leaning_yaw_limit`; log once per actor: `leans
+  N° from upright: its head turns at most M° to the side`). The yaw turns the head about
+  that bone's up axis, which a deep lean tips forward, so a full turn rolls the face to
+  the side rather than turning it [design, #7148: a barkeeper leaning on the bar of the
+  Atomic Wrangler had his head twisted sideways towards the player; observed in a player
+  report, 0.9.2]. `SpecialIdle_barkeeper03` leans that bone 30° to 55° over its loop, so
+  a barkeeper's turn narrows to about 22° at the deepest [observed in NVForever: smoke
+  `barkeepers-out-of-step`, the lean lines]. Whether the original lets a leaning actor head-track: [observer
+  check](../handoff/observer-checks/7148-barkeeper-idles.md).
+- **Lying down**: an actor whose bone above the chain leans more than 60° from upright
+  (in bed, on a bedroll, on the ground) tracks nothing, not even a forced look (a
+  conversation's, a script's `Look`); a turned head eases back to the animation, and
+  tracking resumes once the actor sits or stands up. Read from the pose each frame
+  (`head_look::lies_down`, the test of `dialogue_look::posture`) [design, #7071: as the
+  conversation turn since #6134, where a head turned in the actor's upright space
+  twisted a sleeping Chet's neck off his collar, observed in player screenshots].
 - **On top of the animation**: each frame, after `locomotion::drive` has posed the
   skeleton and before transforms are propagated, the animated direction of the head is
   read, the wanted direction (the target's, limited) gives the turn wanted on top of it,

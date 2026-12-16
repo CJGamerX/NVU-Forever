@@ -54,6 +54,10 @@ pub const ACTIVATE_REACH: f32 = 300.0;
 pub const REVIVE_REACH: f32 = 400.0;
 /// How far a guest may pick up a player's dropped item from (units) [design].
 pub const TAKE_REACH: f32 = 300.0;
+/// The most mines a guest may have lying armed in the host's world at once; another thrown
+/// is refused until one is disarmed or goes off [design: a handful of mines is a play
+/// style, a field of hundreds is a flood].
+pub const MINES_KEPT: usize = 32;
 /// The most items a guest's drops may keep lying in the host's world; the oldest goes
 /// when another comes [design].
 pub const DROPS_KEPT: usize = 256;
@@ -88,6 +92,11 @@ pub mod why {
     pub const DROP_CELL: &str = "drop in another space";
     pub const TAKE_TARGET: &str = "take of no player's dropped item";
     pub const TAKE_REACH: &str = "take out of reach";
+    pub const DISARM_REACH: &str = "disarm out of reach";
+    pub const LAY_SPACE: &str = "mine thrown in another space";
+    pub const LAY_FORM: &str = "mine that is no mine projectile";
+    pub const LAY_MANY: &str = "more mines thrown than a guest may have lying";
+    pub const LAY_STAND_IN: &str = "mine thrown by a guest with no actor here";
     pub const CARRY_TARGET: &str = "carry of nothing loaded";
     pub const CARRY_KIND: &str = "carry of a thing that cannot be carried";
     pub const CARRY_STEP: &str = "carry moved too far at once";
@@ -106,6 +115,8 @@ pub enum ThingKind {
     Activator,
     /// Something a player can carry (`HostForms::item`'s records).
     Item,
+    /// A placed or thrown mine (a projectile record that is a reference): a guest may shoot it.
+    Mine,
     /// A static, a light, a sound, a marker: nothing a player acts on.
     Other,
 }
@@ -134,8 +145,12 @@ pub struct Weapon {
     pub melee: bool,
     /// Melee: its reach multiplier (×[`MELEE_REACH`]).
     pub reach: f32,
-    /// A gun's maximum range (units); 0 for none given.
+    /// A gun's Max Range (units), the distance the AI fights from; 0 for none given. It
+    /// does not bound a shot.
     pub range: f32,
+    /// How far its projectile flies (units), which is what bounds a shot; 0 for none
+    /// given.
+    pub projectile_range: f32,
     /// Its base damage per shot or swing.
     pub damage: f32,
     /// Projectiles per shot (at least 1).
@@ -194,10 +209,15 @@ pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView) -> Verdict {
     let weapon = (h.weapon != 0).then(|| w.weapon(h.weapon)).flatten();
     let reach = match weapon {
         Some(wp) if wp.melee => MELEE_REACH * wp.reach.max(1.0) + MELEE_LUNGE,
-        Some(wp) if wp.range > 0.0 => wp.range.min(HIT_RANGE_MAX),
+        // A gun fires out to its projectile's range, not its Max Range (the engine's own
+        // NPC gun code does the same); with neither in the data, the area-wide cap [design].
+        Some(wp) => {
+            let flies = wp.projectile_range.max(wp.range);
+            if flies > 0.0 { flies.min(HIT_RANGE_MAX) } else { HIT_RANGE_MAX }
+        }
         // No weapon, or one the load order has but this world cannot resolve: the
         // unarmed reach [design].
-        _ => MELEE_REACH + MELEE_LUNGE,
+        None => MELEE_REACH + MELEE_LUNGE,
     };
     if dist(g.feet, t.pos) > reach + SLACK {
         return Err(why::HIT_RANGE);
@@ -293,6 +313,38 @@ pub fn took(w: &dyn HostWorld, g: &Guest, reference: u32) -> Verdict {
         return Err(why::TAKE_REACH);
     }
     Ok(())
+}
+
+/// A guest's disarm of a mine of the host's world (`Trap::Disarm` on a live mine,
+/// `super::replication`): the mine loaded in the guest's space, within
+/// [`ACTIVATE_REACH`] (a disarm is an activation). The caller knows it is a mine.
+pub fn disarmed(w: &dyn HostWorld, g: &Guest, reference: u32) -> Verdict {
+    let t = w.thing(reference).ok_or(why::TAKE_TARGET)?;
+    if !near(g, &t, ACTIVATE_REACH) {
+        return Err(why::DISARM_REACH);
+    }
+    Ok(())
+}
+
+/// A guest's thrown mine (`Trap::Lay`): in the space its last state put it in
+/// (`guest_space`, as [`dropped`] takes it), thrown as a mine projectile (`is_mine`: the
+/// host's combat data says so; `None` when the host has none), by a guest that has an
+/// actor in the host's world (`has_stand_in`), with fewer than [`MINES_KEPT`] of its
+/// mines already `lying` about.
+pub fn lay(guest_space: Option<u32>, space: u32, is_mine: Option<bool>, has_stand_in: bool, lying: usize) -> Verdict {
+    if !has_stand_in {
+        return Err(why::LAY_STAND_IN);
+    }
+    if is_mine == Some(false) {
+        return Err(why::LAY_FORM);
+    }
+    if lying >= MINES_KEPT {
+        return Err(why::LAY_MANY);
+    }
+    match guest_space {
+        Some(c) if c != space => Err(why::LAY_SPACE),
+        _ => Ok(()),
+    }
 }
 
 /// A guest's carry (`Carry`): a loaded loose object (never an actor, door, furniture or
@@ -422,6 +474,7 @@ impl SimWorld<'_> {
             b"DOOR" => ThingKind::Door,
             b"CONT" => ThingKind::Container,
             b"TERM" => ThingKind::Terminal,
+            b"PROJ" => ThingKind::Mine,
             b"FURN" => ThingKind::Furniture,
             b"ACTI" | b"TACT" => ThingKind::Activator,
             s if super::ITEM_SIGS.contains(s) => ThingKind::Item,
@@ -468,7 +521,8 @@ impl HostWorld for SimWorld<'_> {
         let wp = c.forms.weapons.get(&fnv_sim::FormId(form))?;
         let melee = matches!(wp.anim_type.as_deref().and_then(fnv_actor::weapon::AnimType::from_name), Some(fnv_actor::weapon::AnimType::HandToHand | fnv_actor::weapon::AnimType::Melee1 | fnv_actor::weapon::AnimType::Melee2));
         let reach = if melee { wp.reach * c.rules.combat_distance.max(MELEE_REACH) / MELEE_REACH } else { wp.reach };
-        Some(Weapon { melee, reach, range: wp.max_range, damage: wp.base_damage as f32, projectiles: wp.projectile_count.max(1) as f32, crit_mult: wp.crit_mult.max(1.0), limb_mult: wp.limb_dmg_mult })
+        let projectile_range = if melee { 0.0 } else { crate::npc_combat::gun_reach_of(c, fnv_sim::FormId(form), wp, 1.0).projectile.unwrap_or(0.0) };
+        Some(Weapon { melee, reach, range: wp.max_range, projectile_range, damage: wp.base_damage as f32, projectiles: wp.projectile_count.max(1) as f32, crit_mult: wp.crit_mult.max(1.0), limb_mult: wp.limb_dmg_mult })
     }
 }
 
@@ -518,8 +572,8 @@ mod tests {
         w.things.insert(DROP, Thing { player_drop: true, ..thing(ThingKind::Item, [100.0, 0.0, 0.0]) });
         w.things.insert(BED, thing(ThingKind::Furniture, [100.0, 0.0, 0.0]));
         w.things.insert(CAN, thing(ThingKind::Item, [100.0, 0.0, 0.0]));
-        w.weapons.insert(PISTOL, Weapon { melee: false, reach: 1.0, range: 4000.0, damage: 20.0, projectiles: 1.0, crit_mult: 2.0, limb_mult: 2.0 });
-        w.weapons.insert(KNIFE, Weapon { melee: true, reach: 1.0, range: 0.0, damage: 10.0, projectiles: 1.0, crit_mult: 1.0, limb_mult: 1.0 });
+        w.weapons.insert(PISTOL, Weapon { melee: false, reach: 1.0, range: 700.0, projectile_range: 5000.0, damage: 20.0, projectiles: 1.0, crit_mult: 2.0, limb_mult: 2.0 });
+        w.weapons.insert(KNIFE, Weapon { melee: true, reach: 1.0, range: 0.0, projectile_range: 0.0, damage: 10.0, projectiles: 1.0, crit_mult: 1.0, limb_mult: 1.0 });
         w
     }
 
@@ -528,7 +582,18 @@ mod tests {
     }
 
     fn shot(target: u32, weapon: u32, dealt: f32) -> HitView {
-        HitView { target, dealt, weapon, location: 0, critical: false, limb: None }
+        HitView { target, dealt, weapon, location: 0, critical: false, power: false, limb: None }
+    }
+
+    #[test]
+    fn a_thrown_mine_must_be_a_mine_in_the_guests_space_by_a_guest_with_an_actor_and_room() {
+        assert_eq!(lay(Some(SPACE), SPACE, Some(true), true, 0), Ok(()));
+        assert_eq!(lay(None, SPACE, None, true, 0), Ok(()), "nothing known of the guest or the forms: the guard's reach stands");
+        assert_eq!(lay(Some(0x1234), SPACE, Some(true), true, 0), Err(why::LAY_SPACE));
+        assert_eq!(lay(Some(SPACE), SPACE, Some(false), true, 0), Err(why::LAY_FORM));
+        assert_eq!(lay(Some(SPACE), SPACE, Some(true), false, 0), Err(why::LAY_STAND_IN));
+        assert_eq!(lay(Some(SPACE), SPACE, Some(true), true, MINES_KEPT - 1), Ok(()), "the last one it may have");
+        assert_eq!(lay(Some(SPACE), SPACE, Some(true), true, MINES_KEPT), Err(why::LAY_MANY));
     }
 
     #[test]
@@ -576,7 +641,7 @@ mod tests {
             flags: 0, in_persistent_group: false, pos: [10.0, 20.0, 30.0], rot: [0.0; 3], scale: None, count: None, ammo: None,
             health: None, owner: None, lock: None, teleport: None, enable_parent: None, linked: None,
             patrol_idle: None, patrol_topic: None, merchant_container: None, marker_reputation: None,
-            open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false,
+            open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false, ignored_by_sandbox: false,
             prompt: None, radiation: None, radius: None, encounter_zone: None, level_modifier: None, map_marker: None, radio: None,
         };
         table.refs.insert(p.id, p.clone());
@@ -608,9 +673,24 @@ mod tests {
         assert_eq!(hit(&w, &guest(), &shot(NPC, KNIFE, 10.0)), Err(why::HIT_RANGE));
         // Unarmed, from far off.
         assert_eq!(hit(&w, &guest(), &shot(NPC, 0, 10.0)), Err(why::HIT_RANGE));
-        // The pistol's range is 4000.
-        let g = Guest { feet: [-5000.0, 0.0, 0.0], ..guest() };
+        // The pistol's projectile flies 5000.
+        let g = Guest { feet: [-6000.0, 0.0, 0.0], ..guest() };
         assert_eq!(hit(&w, &g, &shot(NPC, PISTOL, 10.0)), Err(why::HIT_RANGE));
+    }
+
+    #[test]
+    fn a_gun_hits_out_to_its_projectiles_range_not_its_max_range() {
+        let mut w = world();
+        // The pistol's Max Range is 700, its projectile flies 5000: a target 3000 away is
+        // an honest hit.
+        w.things.insert(NPC, thing(ThingKind::Actor, [3000.0, 0.0, 0.0]));
+        assert_eq!(hit(&w, &guest(), &shot(NPC, PISTOL, 10.0)), Ok(()));
+        // A gun with no range in its data: the area-wide cap, not the unarmed reach.
+        const BARE: u32 = 0x202;
+        w.weapons.insert(BARE, Weapon { melee: false, reach: 1.0, range: 0.0, projectile_range: 0.0, damage: 20.0, projectiles: 1.0, crit_mult: 2.0, limb_mult: 2.0 });
+        assert_eq!(hit(&w, &guest(), &shot(NPC, BARE, 10.0)), Ok(()));
+        w.things.insert(NPC, thing(ThingKind::Actor, [HIT_RANGE_MAX + 2.0 * SLACK, 0.0, 0.0]));
+        assert_eq!(hit(&w, &guest(), &shot(NPC, BARE, 10.0)), Err(why::HIT_RANGE));
     }
 
     #[test]

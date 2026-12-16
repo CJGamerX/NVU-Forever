@@ -45,6 +45,12 @@ pub fn has_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if a.num_or(1, 0.0) != 0.0 {
         return yes(g.player.teammate_perks.contains(&perk));
     }
+    // A co-op host's perk-trigger script run on another player's behalf: that player's
+    // character's perks (`crate::coop`, the trigger notes). Random encounters stay the
+    // host's.
+    if let Some(p) = g.coop_acting.filter(|p| g.is_coop_actor(*p)) {
+        return yes(g.coop_has_perk(p, perk));
+    }
     yes(g.player.perks.contains_key(&perk))
 }
 
@@ -100,7 +106,6 @@ pub fn remove_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if crate::revision::keeps_perk(g, ctx, FormId::PLAYER_REF, perk) {
         return none();
     }
-    crate::revision::take_back_trait_mods(g, ctx, perk);
     if a.num_or(1, 0.0) != 0.0 {
         g.player.teammate_perks.remove(&perk);
     } else if let Some(before) = g.player.perks.remove(&perk) {
@@ -523,9 +528,9 @@ pub fn set_pc_can_use_power_armor(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<
 }
 
 /// The message the player gets on trying to wear power armour without the training: the
-/// masters' `PowerArmorMessage` ("You lack the specialized training needed to move in
-/// Power Armor.", a message box) [observed: MESG 00058FEF, the one message of the
-/// masters with that text; hypothesis: that the engine shows it on the refusal, as the
+/// masters' `PowerArmorMessage` (a message box saying the player lacks the training to
+/// move in power armour) [observed: MESG 00058FEF, the one message of the masters that
+/// says so; hypothesis: that the engine shows it on the refusal, as the
 /// box flag says it is a box]. It waits for the open menu (the Pip-Boy) to close, as any
 /// message box shown under a menu (`Game::show_box`). Returns the message, `None` when
 /// the load order has none.
