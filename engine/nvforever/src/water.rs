@@ -136,6 +136,11 @@ pub struct WaterParams {
     pub seen_plane: Vec4,
     /// Direction toward the outdoor sun (Bevy axes) and daylight strength.
     pub water_sun: Vec4,
+    /// Where the reflection texture holds a point: the clip-from-world matrix the mirror
+    /// camera was placed by (the main camera's, without temporal jitter), used for the
+    /// lookup in place of the drawing camera's own while `reflection_plane.w` is 1
+    /// (`crate::reflection::reflection_lookup`, #5071). Identity while unused.
+    pub reflection_clip_from_world: Mat4,
     shot_rings: [ShotRingUniform; MAX_SHOT_RINGS],
 }
 
@@ -443,12 +448,14 @@ impl WaterCache {
         self.materials.len()
     }
 
-    /// Tell every water material which plane the reflection texture shows.
-    pub fn set_reflection_plane(&self, materials: &mut Assets<WaterMaterial>, plane: Vec4) {
+    /// Tell every water material which plane the reflection texture shows, and the
+    /// matrix its lookup takes ([`WaterParams::reflection_clip_from_world`]).
+    pub fn set_reflection_plane(&self, materials: &mut Assets<WaterMaterial>, plane: Vec4, clip_from_world: Mat4) {
         for h in self.materials.values() {
-            if materials.get(h).is_some_and(|m| m.params.reflection_plane != plane) {
+            if materials.get(h).is_some_and(|m| m.params.reflection_plane != plane || m.params.reflection_clip_from_world != clip_from_world) {
                 if let Some(mut m) = materials.get_mut(h) {
                     m.params.reflection_plane = plane;
+                    m.params.reflection_clip_from_world = clip_from_world;
                 }
             }
         }
@@ -1099,6 +1106,7 @@ pub fn water_params(w: &Water) -> WaterParams {
         edge: w.edge_falloff().map_or(Vec4::ZERO, |(a, b)| Vec4::new(a, b, 1.0, 0.0)),
         seen_plane: Vec4::ZERO,
         water_sun: Vec4::ZERO,
+        reflection_clip_from_world: Mat4::IDENTITY,
         shot_rings: [ShotRingUniform::default(); MAX_SHOT_RINGS],
     }
 }

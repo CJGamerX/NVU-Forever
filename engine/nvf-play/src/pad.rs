@@ -1238,6 +1238,11 @@ pub fn menu_buttons(at: MenuAt) -> &'static [(GamepadButton, KeyCode)] {
         // topic list's end). While the actor speaks Tab does nothing, so B does nothing
         // there too, matching the original [observed: play, issue #1657].
         menus::DIALOGUE => &[(East, Tab)],
+        // A terminal (1057): B goes back a page as Backspace does (from an entry or a
+        // sub-menu to the page before; from the top page Back closes the terminal), not out
+        // of the whole terminal as the shared Esc [hypothesis: a player's report of the
+        // original, #8304]. Its hacking game (1055) keeps B as Esc, which leaves it.
+        crate::terminal::MENU_TERMINAL => &[(East, Backspace)],
         // Caravan (its menu files are not read yet: NVForever's choice, by the other
         // card games' pattern of A the main action, Y the second, X the third, B leave)
         // [design, #1662]. The page is the screen's stage (`crate::caravan::Session::
@@ -1576,9 +1581,10 @@ pub fn hint_name(keys: &[KeyCode], at: MenuAt) -> String {
     hint_name_as(keys, at, labels())
 }
 
-/// The hint after a button's words: the name in brackets ("[R]", with a controller
-/// "[Y]"), the shape of the built-in `sPCMenuHint*` labels [design, #4495: in place of
-/// the key and ")" read from the original's screen].
+/// The hint after a button's words, as the original writes it: the name and ")" ("R)",
+/// with a controller "Y)") [observed: screen-strings-observed.md, "Take All A)" and "Exit
+/// E)" in the container menu (`o40d_menus.007.container`), "Reset R)" in the level-up
+/// menu, "Stimpak S)" on the Pip-Boy's Status page].
 pub fn hint(keys: &[KeyCode], at: MenuAt) -> String {
     hint_as(keys, at, labels())
 }
@@ -1586,25 +1592,26 @@ pub fn hint(keys: &[KeyCode], at: MenuAt) -> String {
 /// [`hint`] with the labels `l` (a view that keeps the labels it was made with, so a
 /// change of device draws it again).
 pub fn hint_as(keys: &[KeyCode], at: MenuAt, l: Labels) -> String {
-    format!("[{}]", hint_name_as(keys, at, l))
+    format!("{})", hint_name_as(keys, at, l))
 }
 
-/// [`hint`]: the help box's and the tiled menus' `_PCButtonText` shape ("[E]", with a
-/// controller "[B]"), now every hint's.
+/// [`hint`] in brackets: the dialogue's "[Tab] Goodbye" shape with a controller ("[B]")
+/// [design].
 pub fn hint_bracketed(keys: &[KeyCode], at: MenuAt) -> String {
-    hint(keys, at)
+    format!("[{}]", hint_name(keys, at))
 }
 
 /// A help box over any menu: no own buttons, so B (Esc) closes it.
 pub const HELP_AT: MenuAt = MenuAt { code: None, tab: HELP_PAGE };
 
-/// A hint the game's strings give for the keyboard (`sPCMenuHintE`, "[E]"; a
+/// A hint the game's strings give for the keyboard (`sPCMenuHintE`, "E)"; a
 /// `_PCButtonText`): as it is on a keyboard, and with a controller the button's name in
-/// the hints' shape ("[B]") [design, #1662: the gamepad strings are the original's button
-/// pictures, which are not drawn].
+/// the same shape ("B)", or "[B]") [design, #1662: the gamepad strings are the original's
+/// button pictures, which are not drawn].
 pub fn game_hint(game: &str, keys: &[KeyCode], at: MenuAt) -> String {
     match labels() {
         Labels::Keys => game.to_string(),
+        _ if game.trim_start().starts_with('[') => hint_bracketed(keys, at),
         _ => hint(keys, at),
     }
 }
@@ -1938,8 +1945,8 @@ mod tests {
             assert_eq!(menu_key_at(LeftTrigger, at), Some(KeyCode::PageUp));
             assert_eq!(menu_key_at(DPadUp, at), Some(KeyCode::ArrowUp));
             // The hints under the lists name the triggers.
-            assert_eq!(hint_as(&[KeyCode::ArrowLeft], at, Labels::Xbox), "[LT]");
-            assert_eq!(hint_as(&[KeyCode::ArrowRight], at, Labels::PlayStation), "[R2]");
+            assert_eq!(hint_as(&[KeyCode::ArrowLeft], at, Labels::Xbox), "LT)");
+            assert_eq!(hint_as(&[KeyCode::ArrowRight], at, Labels::PlayStation), "R2)");
         }
         // "How many?" over them: the shared buttons, the D-pad stepping the amount.
         assert_eq!(menu_key_at(DPadLeft, HELP_AT), Some(KeyCode::ArrowLeft));
@@ -1994,6 +2001,7 @@ mod tests {
             (at_menu(menus::LOCKPICK), &[KeyF], "F", "X"),
             (at_menu(menus::LOCKPICK), &[KeyE, Escape], "E", "B"),
             (at_menu(menus::DIALOGUE), &[Tab], "Tab", "B"),
+            (at_menu(crate::terminal::MENU_TERMINAL), &[Backspace], "Backspace", "B"),
             (at_menu(crate::script::MENU_SLEEP_WAIT), &[KeyE, Enter], "E", "A"),
             (at_menu(crate::script::MENU_SLEEP_WAIT), &[KeyX, Escape], "X", "B"),
             (at_menu(fnv_game::blackjack::MENU_CODE), &[KeyF], "F", "A"),
@@ -2019,17 +2027,27 @@ mod tests {
         assert_eq!(hint_name_as(&[KeyZ], at_menu(menus::BARTER), Labels::Xbox), "Z");
     }
 
+    /// #8304: B in a terminal goes back a page (Backspace, which from the top page closes
+    /// the terminal); in its hacking game, and in the other menus, B stays the shared Esc.
+    #[test]
+    fn b_goes_back_a_page_in_a_terminal() {
+        use GamepadButton::East;
+        assert_eq!(menu_key_at(East, at_menu(crate::terminal::MENU_TERMINAL)), Some(KeyCode::Backspace));
+        assert_eq!(menu_key_at(East, at_menu(crate::terminal::MENU_HACKING)), Some(KeyCode::Escape));
+        assert_eq!(menu_key_at(East, at_menu(fnv_game::game::menus::BARTER)), Some(KeyCode::Escape));
+    }
+
     #[test]
     fn hints_follow_the_labels_in_use() {
         let at = at_menu(fnv_game::game::menus::MAP);
         assert_eq!(labels(), Labels::Keys);
-        assert_eq!(hint(&[KeyCode::KeyR], at), "[R]");
+        assert_eq!(hint(&[KeyCode::KeyR], at), "R)");
         assert_eq!(hint_bracketed(&[KeyCode::KeyE, KeyCode::Escape], HELP_AT), "[E]");
         assert_eq!(game_hint("[E]", &[KeyCode::KeyE, KeyCode::Escape], HELP_AT), "[E]");
         set_labels(Labels::Xbox);
-        assert_eq!(hint(&[KeyCode::KeyR], at), "[Y]");
+        assert_eq!(hint(&[KeyCode::KeyR], at), "Y)");
         assert_eq!(game_hint("[E]", &[KeyCode::KeyE, KeyCode::Escape], HELP_AT), "[B]");
-        assert_eq!(game_hint("[E]", &[KeyCode::KeyE, KeyCode::Escape], HELP_AT), "[B]");
+        assert_eq!(game_hint("E)", &[KeyCode::KeyE, KeyCode::Escape], HELP_AT), "B)");
         assert_eq!(crate::dialogue_menu::goodbye_hint(), "[B] Goodbye");
         set_labels(Labels::Keys);
         assert_eq!(crate::dialogue_menu::goodbye_hint(), crate::dialogue_menu::GOODBYE_HINT);
@@ -2065,11 +2083,11 @@ mod tests {
         }
         // Hints with each style.
         let at = MenuAt { code: Some(fnv_game::game::menus::MAP), tab: 3 };
-        assert_eq!(hint_as(&[KeyCode::KeyR], at, Labels::Keys), "[R]");
-        assert_eq!(hint_as(&[KeyCode::KeyR], at, Labels::Xbox), "[Y]");
-        assert_eq!(hint_as(&[KeyCode::KeyR], at, Labels::PlayStation), "[Triangle]");
+        assert_eq!(hint_as(&[KeyCode::KeyR], at, Labels::Keys), "R)");
+        assert_eq!(hint_as(&[KeyCode::KeyR], at, Labels::Xbox), "Y)");
+        assert_eq!(hint_as(&[KeyCode::KeyR], at, Labels::PlayStation), "Triangle)");
         let bet = MenuAt { code: Some(crate::caravan::MENU_CARAVAN), tab: CARAVAN_BET };
-        assert_eq!(hint_as(&[KeyCode::KeyA], bet, Labels::PlayStation), "[R2]");
+        assert_eq!(hint_as(&[KeyCode::KeyA], bet, Labels::PlayStation), "R2)");
         assert_eq!(hint_name_as(&[KeyCode::KeyE, KeyCode::Escape], HELP_AT, Labels::PlayStation), "Circle");
         set_labels(Labels::PlayStation);
         assert_eq!(crate::dialogue_menu::goodbye_hint(), "[Circle] Goodbye");

@@ -470,9 +470,8 @@ fn alloc_failed(size: usize) {
 }
 
 /// A line in the run log at once, written straight to the file and flushed, from any
-/// thread, and to the console: for a run that is about to be ended (run_end.rs). The log's lock is waited on
+/// thread, and to the console: for a run that is about to be ended (run_end.rs, lost_exit.rs). The log's lock is waited on
 /// for at most 200 ms (Windows gives a closing console about 5 s).
-#[cfg_attr(not(windows), allow(dead_code))] // run_end.rs's listeners are Windows only
 pub(crate) fn write_now(level: &str, target: &str, text: &str) {
     let line = format!("{}  {level} {target}: {text}", stamp(now_secs()));
     if let Some(log) = RUN_LOG.get() {
@@ -860,7 +859,7 @@ pub fn early_exit(why: &str) {
 /// (a test aid drives them; they would wait on it) or in a handoff's new run, whose old
 /// run shows the reason it reads from this run's log (handoff.rs).
 pub fn tell_player_at_start(text: &str, handoff: bool) {
-    if handoff || std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(nvf_play::drives_run)) {
+    if !shows_player(handoff) {
         return;
     }
     // rfd is a Windows-only dependency; elsewhere the error line carries the reason.
@@ -868,6 +867,11 @@ pub fn tell_player_at_start(text: &str, handoff: bool) {
     rfd::MessageDialog::new().set_title("NVForever").set_level(rfd::MessageLevel::Error).set_description(text).show();
     #[cfg(not(windows))]
     let _ = text;
+}
+
+/// Whether [`tell_player_at_start`] shows a message box (which waits for the player).
+fn shows_player(handoff: bool) -> bool {
+    cfg!(windows) && !handoff && !std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(nvf_play::drives_run))
 }
 
 /// The run log's path, when there is one.
@@ -974,8 +978,10 @@ fn set_hook() {
         if lost.is_some() && !LOST_ENDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
             #[cfg(target_os = "android")]
             stop_android_gpu(DEVICE_LOST_TEXT);
+            // The report is written above; the watchdog ends the process should the message
+            // box go unanswered or the exit below not return (#4926, lost_exit.rs).
             #[cfg(not(target_os = "android"))]
-            tell_player_at_start(DEVICE_LOST_TEXT, false);
+            crate::lost_exit::end_run(|| {}, crate::lost_exit::arm, shows_player(false), || tell_player_at_start(DEVICE_LOST_TEXT, false), || {}, || crate::lost_exit::end_process(crate::lost_exit::NO_WATCHDOG));
             // On Linux the process ends without the C runtime's exit path (#5282): `exit` runs
             // the libraries' destructors with every other thread still going, and NVIDIA's
             // driver tore its state down under the `gpu poll` thread's poll [observed: smoke
@@ -1123,8 +1129,19 @@ fn render_error(error: &bevy::render::error_handler::RenderError, main: &mut Wor
         // The player must see why the game closes (#2754); none in unattended runs.
         tell_player_at_start(GPU_MEMORY_TEXT, false);
     } else if matches!(error.ty, ErrorType::DeviceLost) && !LOST_ENDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        report_device_loss(&error.description);
-        tell_player_at_start(DEVICE_LOST_TEXT, false);
+        // No panic came first (#2934): the loss gets its crash report here, and the
+        // player is told. Bevy asks again every frame until the game has stopped; once.
+        // Then the run ends within a few seconds whatever the shutdown below waits for
+        // (#4926): the watchdog is armed once the report is on disk and before the message
+        // box, which holds the end only while the player reads it (lost_exit.rs).
+        crate::lost_exit::end_run(
+            || report_device_loss(&error.description),
+            crate::lost_exit::arm,
+            shows_player(false),
+            || tell_player_at_start(DEVICE_LOST_TEXT, false),
+            || {},
+            || crate::lost_exit::end_process(crate::lost_exit::NO_WATCHDOG),
+        );
     }
     main.write_message(AppExit::error());
     RenderErrorPolicy::StopRendering

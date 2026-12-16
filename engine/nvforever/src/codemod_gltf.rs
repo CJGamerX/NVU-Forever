@@ -4689,6 +4689,38 @@ mod tests {
     }
 
     #[test]
+    fn dev_reload_evicts_only_the_reloaded_packages_assets() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::codemod_devtools::evict_reloaded_assets;
+        use nvf_play::codemod_p3g::Phase3gBridge;
+
+        let bridge = Phase3gBridge::default();
+        let mut cache = CodemodAssetCache::default();
+        cache_asset(&mut cache, "a", "shared.glb", 10).unwrap();
+        cache_asset(&mut cache, "a", "second.glb", 20).unwrap();
+        cache_asset(&mut cache, "ab", "shared.glb", 40).unwrap();
+        let mut world = bevy::prelude::World::new();
+        world.insert_resource(bridge.clone());
+        world.insert_resource(cache);
+        bridge.note_reload("ab");
+        world.run_system_once(evict_reloaded_assets).unwrap();
+        assert_eq!(world.resource::<CodemodAssetCache>().entries.len(), 3);
+
+        bridge.set_dev_mode(true);
+        bridge.note_reload("a");
+        bridge.note_reload("a");
+        world.run_system_once(evict_reloaded_assets).unwrap();
+        let cache = world.resource::<CodemodAssetCache>();
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.entries.keys().next().unwrap().mod_id, "ab");
+        assert_eq!(cache.evictions, 2);
+        assert_eq!(cache.total_resident_bytes, 40);
+        assert_eq!(cache.mod_resident_bytes.get("ab"), Some(&40));
+        assert!(!cache.mod_resident_bytes.contains_key("a"));
+        assert!(bridge.take_reloaded().is_empty());
+    }
+
+    #[test]
     fn codemod_asset_cache_reuses_handles_and_evicts_lru() {
         let mut cache = CodemodAssetCache::default();
         cache.limits.max_global_gpu_resident_bytes = 100;

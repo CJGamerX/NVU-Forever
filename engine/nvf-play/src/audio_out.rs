@@ -720,6 +720,13 @@ impl AudioOut {
         (AudioOut { mixer, categories, watcher: tx, stats: Arc::new(Stats::default()), bus, muted: false }, rx)
     }
 
+    #[cfg(test)]
+    pub(crate) fn drain_samples(&self, samples: usize) -> Vec<f32> {
+        let mut output = Vec::with_capacity(samples);
+        pull(&self.bus, &self.stats, samples, |sample| output.push(sample));
+        output
+    }
+
     /// Takes `samples` (even) from the bus at once, as the drain does without a device:
     /// the tests' stand-in for the audio thread.
     #[cfg(test)]
@@ -1444,6 +1451,14 @@ impl AddAudioSource for App {
     }
 }
 
+/// [design] rodio 0.22.2 (source/repeat.rs) buffers the first pass for replay.
+/// A looping PcmDecoder wraps internally, so that pass would grow forever.
+/// A duration still cuts a finite clip out of the stream for rodio to repeat.
+fn needs_buffered_repeat(source: &dyn std::any::Any, settings: &PlaybackSettings) -> bool {
+    matches!(settings.mode, PlaybackMode::Loop)
+        && (settings.duration.is_some() || !source.downcast_ref::<crate::sfx::PcmSound>().is_some_and(crate::sfx::PcmSound::loops_in_decoder))
+}
+
 /// Starts every `AudioPlayer<T>` without a sink whose asset has loaded (as Bevy's
 /// `play_queued_audio_system`, plain sinks only).
 #[allow(clippy::type_complexity)]
@@ -1478,7 +1493,7 @@ fn play_queued<T: Decodable + Asset>(
         let control = StopControl::new(speed);
         // The whole sound, its repeat included, goes through the declick (a stop inside
         // the repeat would let the repeat start it again).
-        let looped = matches!(settings.mode, PlaybackMode::Loop);
+        let looped = needs_buffered_repeat(source, settings);
         match (settings.start_position, settings.duration, looped) {
             (Some(s), Some(d), true) => append_declicked(&sink, decoder.skip_duration(s).take_duration(d).repeat_infinite(), &control),
             (Some(s), None, true) => append_declicked(&sink, decoder.skip_duration(s).repeat_infinite(), &control),
@@ -1944,6 +1959,27 @@ fn report(mut exit: MessageReader<AppExit>, out: Res<AudioOut>, volumes: Res<Sou
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn self_looping_pcm_never_builds_a_replay_buffer() {
+        use super::{needs_buffered_repeat, Decodable, PlaybackSettings};
+        let finite = crate::sfx::PcmSound::from_samples(vec![0.25, -0.25], 1, 22050);
+        let looping = finite.with_controls(None, None, true);
+        let mut settings = PlaybackSettings::LOOP;
+        assert!(needs_buffered_repeat(&finite, &settings));
+        assert!(!needs_buffered_repeat(&looping, &settings));
+        let mut decoder = looping.decoder();
+        for _ in 0..100_000 {
+            assert_eq!(decoder.next(), Some(0.25));
+            assert_eq!(decoder.next(), Some(-0.25));
+        }
+        settings.start_position = Some(std::time::Duration::from_secs(1));
+        assert!(!needs_buffered_repeat(&looping, &settings));
+        settings.duration = Some(std::time::Duration::from_secs(2));
+        assert!(needs_buffered_repeat(&looping, &settings));
+        assert!(!needs_buffered_repeat(&finite, &PlaybackSettings::ONCE));
+    }
+
+
     #[test]
     fn a_timestamp_out_of_order_is_warned_not_reopened() {
         use super::{stream_error_action, StreamErrorAction};

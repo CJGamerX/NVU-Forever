@@ -323,8 +323,8 @@ const SURFACE_BAKE_SHADER: Handle<Shader> = uuid_handle!("6da97f8c-732c-4697-b34
 /// do (nvf_assets nif_material.rs "Bindless"), so quadrants still draw in one batch.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 #[data(50, TerrainLayersUniform, binding_array(101))]
-#[cfg_attr(any(target_os = "macos", target_os = "ios"), bindless(index_table(range(50..71), binding(100))))]
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), bindless(limit(512), index_table(range(50..71), binding(100))))]
+#[cfg_attr(apple_metal, bindless(index_table(range(50..71), binding(100))))]
+#[cfg_attr(not(apple_metal), bindless(limit(512), index_table(range(50..71), binding(100))))]
 #[bind_group_data(TerrainLayersKey)]
 pub struct TerrainLayers {
     /// [design] Dedicated unlit surface capture of a folded base, terrain_surface.rs
@@ -867,7 +867,94 @@ impl Plugin for TerrainPlugin {
         bevy::asset::load_internal_asset!(app, WEIGHTS_SHADER, "terrain_weights.wesl", |s, _| bevy::shader::Shader::from_wesl(s, "embedded://nvforever/terrain_weights.wesl"));
         app.add_plugins(MaterialPlugin::<TerrainMaterial>::default()).add_systems(Startup, log_height_blend_params);
         add_switch_systems(app);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if nvf_assets::texture::terrain_bc1_prototype() {
+            use bevy::render::{Render, RenderApp, RenderSystems};
+            let upload = MeshNormalUploads::default();
+            if let Some(render) = app.get_sub_app_mut(RenderApp) {
+                render.insert_resource(upload.clone()).add_systems(Render, check_mesh_normal_uploads.after(RenderSystems::PrepareAssets));
+                app.insert_resource(upload).add_systems(PostUpdate, rebind_terrain_normals
+                    .before(bevy::asset::AssetEventSystems).run_if(resource_exists::<TerrainCache>));
+            }
+        }
     }
+}
+
+/// CPU preparation may beat the frame's upload budget. Keep the old material binding
+/// until its replacement is in the render world's GPU image store.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[derive(Resource, Clone, Default)]
+struct MeshNormalUploads(std::sync::Arc<std::sync::Mutex<HashMap<AssetId<Image>, bool>>>);
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn check_mesh_normal_uploads(
+    upload: Res<MeshNormalUploads>,
+    images: Res<bevy::render::render_asset::RenderAssets<bevy::render::texture::GpuImage>>,
+) {
+    for (&id, ready) in &mut *upload.0.lock().expect("terrain normal uploads") {
+        *ready = images.get(id).is_some();
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn rebind_terrain_normals(
+    upload: Res<MeshNormalUploads>,
+    cache: Res<TerrainCache>,
+    mut textures: ResMut<nvf_assets::TextureCache>,
+    images: Res<Assets<Image>>,
+    mut separate: ResMut<Assets<NifMaterial>>,
+    mut folded: ResMut<Assets<TerrainMaterial>>,
+    mut pending: Local<HashMap<AssetId<Image>, Handle<Image>>>,
+) {
+    pending.extend(textures.terrain_normal_replacements(&images));
+    if pending.is_empty() {
+        return;
+    }
+    let mut ready = HashMap::new();
+    {
+        let mut requests = upload.0.lock().expect("terrain normal uploads");
+        pending.retain(|&old, replacement| {
+            if *requests.entry(replacement.id()).or_default() {
+                ready.insert(old, replacement.clone());
+                false
+            } else {
+                true
+            }
+        });
+        requests.retain(|_, done| !*done);
+    }
+    if ready.is_empty() {
+        return;
+    }
+    let replace = |slot: &mut Option<Handle<Image>>| {
+        let Some(normal) = slot.as_ref().and_then(|h| ready.get(&h.id())) else { return false };
+        *slot = Some(normal.clone());
+        true
+    };
+    let mut changed = 0;
+    for h in cache.base.values().chain(cache.layer.values()) {
+        let Some(mut m) = separate.get_mut(h) else { continue };
+        if replace(&mut m.bypass_change_detection().base.normal_map_texture) {
+            let _ = m.into_inner(); // Publish one Modified event for the rebound material.
+            changed += 1;
+        }
+    }
+    for h in cache.folded.values() {
+        let Some(mut asset) = folded.get_mut(h) else { continue };
+        let m = asset.bypass_change_detection();
+        let mut rebound = replace(&mut m.base.normal_map_texture);
+        let e = &mut m.extension;
+        for normal in [&mut e.normal0, &mut e.normal1, &mut e.normal2, &mut e.normal3, &mut e.normal4, &mut e.normal5] {
+            rebound |= replace(normal);
+        }
+        if rebound {
+            let _ = asset.into_inner();
+            changed += 1;
+        }
+    }
+    // Let Bevy release the old GPU assets after all of their readers drop their handles.
+    textures.retire_terrain_normals(&ready);
+    debug!("terrain BC1 prototype: retired {} variants from the cache, rebound {changed} materials", ready.len());
 }
 
 /// The terrain switches' systems: each flips the folded materials in place, all before the
@@ -1462,6 +1549,10 @@ impl TerrainCtx<'_, '_, '_> {
 
     fn normal(&mut self, path: &str) -> Option<Handle<Image>> {
         let a = &mut *self.assets;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if nvf_assets::texture::terrain_bc1_prototype() {
+            return a.textures.terrain_normal_bc1(path, &a.data, &mut a.images, a.formats.as_deref());
+        }
         a.textures.normal(path, &a.data, &mut a.images, a.formats.as_deref()).map(|(image, _)| image)
     }
 
@@ -1551,15 +1642,22 @@ impl TerrainCtx<'_, '_, '_> {
             let diffuse = self.image(l, true)?;
             let normal = self.tm.cache.normals.get(l).and_then(|path| {
                 let a = &mut *self.assets;
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                if nvf_assets::texture::terrain_bc1_prototype() {
+                    let image = a.textures.terrain_normal_bc1(path, &a.data, &mut a.images, a.formats.as_deref())?;
+                    let format = a.images.get(&image)?.texture_descriptor.format;
+                    return Some((image, format));
+                }
                 a.textures.normal_with_format(path, &a.data, &mut a.images, a.formats.as_deref())
+                    .map(|(image, format, _)| (image, format))
             });
-            if let Some((_, format, _)) = &normal {
+            if let Some((_, format)) = &normal {
                 use bevy::render::render_resource::TextureFormat;
                 if k < FOLDED_LAYERS && matches!(format, TextureFormat::Bc5RgUnorm | TextureFormat::Rg8Unorm) {
                     two_comp_normals |= 1u32 << k;
                 }
             }
-            textures.push((diffuse, normal.map(|(image, _, _)| image)));
+            textures.push((diffuse, normal.map(|(image, _)| image)));
         }
         let mut textures = textures.into_iter();
         let mut next = || textures.next().map_or((None, None), |(d, n)| (Some(d), n));
