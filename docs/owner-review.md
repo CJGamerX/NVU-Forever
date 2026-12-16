@@ -195,12 +195,30 @@ the bullet and note the ruling in the spec it links to.
 
 ## Tier 2: movement and controls feel
 
+- **Sprint while over-encumbered with Run While Overencumbered on (#8286).** [design,
+  #3000] Sprint never starts over the carry limit, even when the Run While Overencumbered
+  tweak lets you run (paying AP). A player 2.7 lb over could run normally but found Sprint
+  dead with no clue why. A press now says so in a corner message. Ruled otherwise, the tweak
+  could let Sprint run too, both AP costs paid. Until you rule, Sprint stays off over the
+  limit ([sprint.rs](../engine/nvf-play/src/sprint.rs), "What stops it").
+
 - **The closer aiming camera and how fast the camera moves between spots (#6799).**
   [design, #6799] Gameplay › Camera's `aim-shoulder-camera` (the third-person camera
   coming in over the shoulder while you aim) is a choice to make: ship it on or off?
   And the camera's move between its spots (behind you, over the shoulder, the aiming
   spot) now takes about 2 frames, close to a cut; about 0.4 s would glide instead, but
   lag behind a quick aim. Which do you want?
+
+- **A stair's taller riser (#5797).** [design, #5797] The neoclassical stairs (Tenpenny
+  Tower, the Museum of Technology, Hoover Dam's observation deck stairs, The Pitt) end in a
+  32-unit riser, over the 24-unit step height. Now, while you are walking up a stair (a
+  step up of at least 12 within the last 64 units walked), a riser up to 34 is climbed
+  onto a top deep enough to stand on; ledges met from level ground, thin walls and
+  railings stay as they were. NPCs and followers get the same rule. The alternative is a
+  step height of 34 everywhere, which also walks you onto knee-high counters and walls of
+  25-34 (the thin-wall limit of #2511 would change). Observer check
+  `5797-step-height-ledges` can say which the original does.
+  ([physics §6.9.6](spec-notes/physics.md))
 
 - **Harmless authored drops without Allow Falls (#2532).** [design, #2532]
   Use `fJumpFallHeightMin` (`SAFE_DROP_HEIGHT` fallback 600) as the per-link safety
@@ -346,6 +364,17 @@ the bullet and note the ruling in the spec it links to.
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
 
+- **Who follows you through a load door mid-fight, and how fast (#5580).** [observed: one
+  Fiend came in 1.7 s after the player; the rest is design] A fighter that has you
+  detected, in Combat, within `fCombatSearchCheckDoorDistance` (1,536) of the door runs to
+  it and comes through 1.7 s after you once there, at the latest 1.7 s plus its distance
+  at 300 units/s; not again for 3 s; put on the marker, or 64 units beside it when taken.
+  A Guard that continues during combat, a creature that cannot open doors, a fleeing or
+  Alert/Lost actor stays behind. Rule otherwise and the delay, the reach or who is
+  eligible changes; e.g. only melee fighters, or no follower past a short reach. Across a
+  seamless door (the NVF row) fighters still stay behind, as smoke `seamless-door-chase`
+  holds: should they follow there too?
+  ([combat-door-pursuit.md](spec-notes/combat-door-pursuit.md) §2).
 - **A save made inside a trigger does not enter the trigger again on load (#7353).**
   [design] Ours keeps who is inside each trigger with the save
   ([script_trigger.rs](../engine/nvf-play/src/script_trigger.rs) `SAVE_HOOK`). The
@@ -1012,6 +1041,8 @@ the bullet and note the ruling in the spec it links to.
   Each name alone and the empty list are unchanged. If you rule that the name should win,
   or the last of the two, only `TileMenus::for_run` changes
   ([ui-tile-tree.md](design/ui-tile-tree.md) §6).
+
+- **Co-op hosts whose skills already climbed from a guest's Skilled are not repaired (#8166).** The fix stops a Party-mode guest's traits being cast on the host's player, but a host save that already took the extra +5s keeps them; the save records them per ability (`ability_mods` under NVDLC03TraitSkilledAE, a trait the host does not hold). Chosen: no repair, since the original keeps Skilled's +5 after a plain RemovePerk and the record cannot tell the two apart. Ruled otherwise: on load, take back a held-by-no-perk ability's recorded mods for co-op hosts ([coop-quest-sync.md](design/coop-quest-sync.md), `crate::revision::take_back_trait_mods`).
 
 ## Not a gameplay decision: what the extender work needs from you (2026-10-25)
 

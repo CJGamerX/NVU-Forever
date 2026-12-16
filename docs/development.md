@@ -89,7 +89,10 @@ python tools/smoke run --exe engine/target/release/nvforever.exe --data "$D" --f
 # (up to 3 games at once on the machine, the smoke slots; --slots 1 runs one alone;
 # --size 3840x2160 runs every game in that window size, --extra-args "--graphics enhanced"
 # adds arguments to every nvforever launch (not fnvtool); plan shows both, the summary and
-# summary.json record them)
+# summary.json record them; the exe must be a build of your checkout as it is now: the
+# commit it records, which its first log line also prints, is HEAD and no uncommitted
+# source is newer than it, or the run stops before any launch; --allow-stale runs it
+# anyway; the summary line names the commit it was built from, #7894)
 # Every scenario against main's head, compared with the last such run (below: "The run on main").
 python tools/smoke/main_run.py --worktree ../nvf-main-run --state ../nvf-main-run-state --data "$D"
 # Stress tests: long trips, every cell, big fights; crashes, hangs, memory, slow frames
@@ -99,6 +102,13 @@ python tools/stress --help
 cp parity-lab/lab.local.example.json parity-lab/lab.local.json   # then set your paths
 cd parity-lab && python -m fnvlab run                             # summary in runs/latest.md
 ```
+
+A smoke game starts as a player's fresh install does (#7903): a launch whose scenario names
+no home runs in `target/smoke/<launch>.home`, emptied before the launch, holding the
+`NVForever.ini` the launcher writes on a first start (`tools/smoke/fixtures/fresh-install.ini`,
+kept equal to `fnv_install::Config::to_ini` by a test). The game reads and writes it as a
+player's. Every way a smoke launch still differs from a player's start, and why, is listed in
+`DIFFERENCES` in `tools/smoke/smoke/player.py`.
 
 The checks every change runs before it is pushed are in [CLAUDE.md](../CLAUDE.md).
 Dependencies and the reasons for each: [design/dependencies.md](design/dependencies.md)

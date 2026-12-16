@@ -33,8 +33,95 @@ pub mod kind {
     pub const BLAST: u8 = 0x13;
     /// Both ways: mines and traps ([`super::Trap`]).
     pub const TRAP: u8 = 0x14;
+    /// Guest to host: the perks and traits the guest's character holds ([`super::pack_perks`]),
+    /// for the scripts the host runs on its behalf (a trigger it walked into that asks
+    /// `player.HasPerk`).
+    pub const PERKS: u8 = 0x15;
     /// Host to guest: a shot whose flight the guest draws, for show only ([`super::Shot`]).
     pub const SHOT: u8 = 0x16;
+    /// Both ways: an impact (a bullet's spark, decal, blood and sound) that took place in the
+    /// sender's world ([`super::Impact`]).
+    pub const IMPACT: u8 = 0x18;
+}
+
+/// What an inventory entry carries beyond its base form, as the game's inventory keeps it
+/// and a drop or a pickup moves it unchanged: the condition (a fraction of full health),
+/// the attached weapon mods (flag bits 1, 2, 4: slots 1 to 3), the loaded-magazine round
+/// count a weapon was put away with, and the owner (a form). The default is a plain item
+/// (nothing set), which is one flag byte on the wire.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ItemData {
+    pub condition: Option<f32>,
+    pub mods: u8,
+    pub magazine: Option<u16>,
+    pub owner: Option<u32>,
+}
+
+impl ItemData {
+    const HAS_CONDITION: u8 = 1;
+    const HAS_MODS: u8 = 2;
+    const HAS_MAGAZINE: u8 = 4;
+    const HAS_OWNER: u8 = 8;
+    /// The weapon mod slots there are (flag bits of [`ItemData::mods`]).
+    pub const MODS_MASK: u8 = 7;
+    /// The most rounds a saved magazine may hold [design: well above any clip, a drum
+    /// with its mods].
+    pub const MAGAZINE_MAX: u16 = 4096;
+
+    /// Nothing set: a plain item.
+    pub fn is_plain(&self) -> bool {
+        *self == ItemData::default()
+    }
+
+    /// Whether every value is one a player's game keeps: the condition within 0 and 1,
+    /// only the three mod slots, a magazine within [`ItemData::MAGAZINE_MAX`]. (Whether
+    /// the mods fit the weapon is the game side's.)
+    pub fn in_bounds(&self) -> bool {
+        self.condition.is_none_or(|c| (0.0..=1.0).contains(&c)) && self.mods & !Self::MODS_MASK == 0 && self.magazine.is_none_or(|m| m <= Self::MAGAZINE_MAX)
+    }
+
+    /// The nearest values that are in bounds (a condition clamped to 0 to 1, unknown mod
+    /// bits dropped, a magazine cut to its most).
+    pub fn clamped(self) -> ItemData {
+        ItemData {
+            condition: self.condition.filter(|c| c.is_finite()).map(|c| c.clamp(0.0, 1.0)),
+            mods: self.mods & Self::MODS_MASK,
+            magazine: self.magazine.map(|m| m.min(Self::MAGAZINE_MAX)),
+            owner: self.owner,
+        }
+    }
+
+    pub fn write(&self, b: &mut Vec<u8>) {
+        let flags = u8::from(self.condition.is_some()) | u8::from(self.mods != 0) << 1 | u8::from(self.magazine.is_some()) << 2 | u8::from(self.owner.is_some()) << 3;
+        b.push(flags);
+        if let Some(c) = self.condition {
+            b.extend_from_slice(&c.to_le_bytes());
+        }
+        if self.mods != 0 {
+            b.push(self.mods);
+        }
+        if let Some(m) = self.magazine {
+            b.extend_from_slice(&m.to_le_bytes());
+        }
+        if let Some(o) = self.owner {
+            b.extend_from_slice(&o.to_le_bytes());
+        }
+    }
+
+    /// Read one (None: it does not parse, a flag is unknown or the condition is not
+    /// finite). Values out of bounds parse: the check is [`ItemData::in_bounds`].
+    pub fn read(r: &mut Reader) -> Option<ItemData> {
+        let flags = r.u8()?;
+        if flags & !(Self::HAS_CONDITION | Self::HAS_MODS | Self::HAS_MAGAZINE | Self::HAS_OWNER) != 0 {
+            return None;
+        }
+        Some(ItemData {
+            condition: if flags & Self::HAS_CONDITION != 0 { Some(r.finite()?) } else { None },
+            mods: if flags & Self::HAS_MODS != 0 { r.u8()? } else { 0 },
+            magazine: if flags & Self::HAS_MAGAZINE != 0 { Some(r.u16()?) } else { None },
+            owner: if flags & Self::HAS_OWNER != 0 { Some(r.u32()?) } else { None },
+        })
+    }
 }
 
 /// The components of a reference.
@@ -49,7 +136,9 @@ pub mod comp {
     pub const ANIM: u8 = 7;
     pub const ITEM: u8 = 8;
     pub const POSE: u8 = 9;
-    pub const COUNT: usize = 10;
+    /// Destroyed (`SetDestroyed`: a door or activator that can no longer be activated).
+    pub const DESTROYED: u8 = 10;
+    pub const COUNT: usize = 11;
 }
 
 /// A component's value.
@@ -77,8 +166,9 @@ pub enum Value {
     /// (`crate::net::NpcState::space`; 0: not told).
     Anim { furniture: u32, weapon: u32, hostile: bool, space: u32 },
     /// An item a player dropped, lying in the host's world: its base, how many, and
-    /// where it was made. Every player sees it and any one can take it.
-    Item { base: u32, count: i32, cell: u32, pos: [f32; 3], rot: [f32; 3] },
+    /// where it was made, and what it carries (`data`: condition, mods), so a pickup gets
+    /// the item as it was dropped. Every player sees it and any one can take it.
+    Item { base: u32, count: i32, cell: u32, pos: [f32; 3], rot: [f32; 3], data: ItemData },
     /// A dead actor's body as it lies at rest in the host's world: per ragdoll body (in
     /// the ragdoll's body order), its bone's place and turn (None: a body without a
     /// pose). A guest lays its copy down in it, at rest, instead of dropping it from a
@@ -86,6 +176,11 @@ pub enum Value {
     /// bodies knelt upright, or fell from the sky one by one, on a guest that came by
     /// after the deaths].
     Pose { bones: Vec<Option<PoseBone>> },
+    /// Destroyed in the host's world: a door or activator the host's scripts (or a
+    /// destruction stage) destroyed can no longer be activated, here either. Only the
+    /// host's world decides it (`Game::set_destroyed`'s co-op rule: a guest's quest scripts
+    /// do not destroy references).
+    Destroyed(bool),
 }
 
 /// One ragdoll body of a [`Value::Pose`]: its bone's place (game units, game space) and
@@ -132,6 +227,7 @@ impl Value {
             Value::Anim { .. } => comp::ANIM,
             Value::Item { .. } => comp::ITEM,
             Value::Pose { .. } => comp::POSE,
+            Value::Destroyed(_) => comp::DESTROYED,
         }
     }
 
@@ -150,6 +246,7 @@ impl Value {
                 b.push(*level);
             }
             Value::Life { dead } => b.push(u8::from(*dead)),
+            Value::Destroyed(d) => b.push(u8::from(*d)),
             Value::Look { base, level, all_levels, rolls, worn } => {
                 b.extend_from_slice(&base.to_le_bytes());
                 b.extend_from_slice(&level.to_le_bytes());
@@ -174,13 +271,14 @@ impl Value {
                 b.push(u8::from(*hostile));
                 b.extend_from_slice(&space.to_le_bytes());
             }
-            Value::Item { base, count, cell, pos, rot } => {
+            Value::Item { base, count, cell, pos, rot, data } => {
                 b.extend_from_slice(&base.to_le_bytes());
                 b.extend_from_slice(&count.to_le_bytes());
                 b.extend_from_slice(&cell.to_le_bytes());
                 for v in pos.iter().chain(rot.iter()) {
                     b.extend_from_slice(&v.to_le_bytes());
                 }
+                data.write(b);
             }
             Value::Pose { bones } => {
                 let n = bones.len().min(MAX_POSE_BONES);
@@ -222,6 +320,7 @@ impl Value {
                 Value::Lock { has: f & 1 != 0, locked: f & 2 != 0, level: r.u8()? }
             }
             comp::LIFE => Value::Life { dead: r.u8()? != 0 },
+            comp::DESTROYED => Value::Destroyed(r.u8()? != 0),
             comp::LOOK => {
                 let base = r.u32()?;
                 let level = r.u16()?;
@@ -246,7 +345,8 @@ impl Value {
                 let count = r.i32()?;
                 let cell = r.u32()?;
                 let pos = r.finite3()?;
-                Value::Item { base, count, cell, pos, rot: r.finite3()? }
+                let rot = r.finite3()?;
+                Value::Item { base, count, cell, pos, rot, data: ItemData::read(r)? }
             }
             comp::POSE => {
                 let n = r.u8()? as usize;
@@ -412,16 +512,21 @@ pub fn unpack_carry(item: &[u8]) -> Option<Carry> {
 /// everyone and a pickup takes it away for everyone.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Loose {
-    /// Guest to host: the guest dropped `count` of `base`; its own reference `local` has
-    /// come to rest there. The host makes it in its world.
-    Dropped { local: u32, base: u32, count: i32, cell: u32, pos: [f32; 3], rot: [f32; 3] },
+    /// Guest to host: the guest dropped `count` of `base` with `data` (the units of one
+    /// entry of its inventory: one condition, one set of mods); its own reference `local`
+    /// has come to rest there. The host makes it in its world.
+    Dropped { local: u32, base: u32, count: i32, cell: u32, pos: [f32; 3], rot: [f32; 3], data: ItemData },
     /// Host to the dropping guest: its `local` reference is `host` in the host's world.
     Made { local: u32, host: u32 },
     /// Guest to host: the guest took the host's `reference`.
     Took { reference: u32 },
     /// Host to guest: someone took `reference` first: the guest gives back the `count` of
-    /// `base` its own game put in its inventory.
-    Refused { reference: u32, base: u32, count: i32 },
+    /// `base` (the units with `data`) its own game put in its inventory.
+    Refused { reference: u32, base: u32, count: i32, data: ItemData },
+    /// Host to guest: the guest's `Took` of `reference` was first and in reach: the pickup
+    /// is the guest's, and only now does the item go into its inventory (the guest holds
+    /// the units its game picked up until this or a [`Loose::Refused`] comes).
+    Granted { reference: u32 },
 }
 
 pub fn pack_loose(l: &Loose) -> Vec<u8> {
@@ -429,7 +534,7 @@ pub fn pack_loose(l: &Loose) -> Vec<u8> {
     // A tag, then whole words.
     let mut u = |v: u32| b.extend_from_slice(&v.to_le_bytes());
     match *l {
-        Loose::Dropped { local, base, count, cell, pos, rot } => {
+        Loose::Dropped { local, base, count, cell, pos, rot, data } => {
             u(0);
             u(local);
             u(base);
@@ -438,6 +543,7 @@ pub fn pack_loose(l: &Loose) -> Vec<u8> {
             for v in pos.iter().chain(rot.iter()) {
                 u(v.to_bits());
             }
+            data.write(&mut b);
         }
         Loose::Made { local, host } => {
             u(1);
@@ -448,11 +554,16 @@ pub fn pack_loose(l: &Loose) -> Vec<u8> {
             u(2);
             u(reference);
         }
-        Loose::Refused { reference, base, count } => {
+        Loose::Refused { reference, base, count, data } => {
             u(3);
             u(reference);
             u(base);
             u(count as u32);
+            data.write(&mut b);
+        }
+        Loose::Granted { reference } => {
+            u(4);
+            u(reference);
         }
     }
     b
@@ -469,11 +580,13 @@ pub fn unpack_loose(item: &[u8]) -> Option<Loose> {
         0 => {
             let (local, base, count, cell) = (r.u32()?, r.u32()?, r.i32()?, r.u32()?);
             let pos = r.finite3()?;
-            Loose::Dropped { local, base, count, cell, pos, rot: r.finite3()? }
+            let rot = r.finite3()?;
+            Loose::Dropped { local, base, count, cell, pos, rot, data: ItemData::read(&mut r)? }
         }
         1 => Loose::Made { local: r.u32()?, host: r.u32()? },
         2 => Loose::Took { reference: r.u32()? },
-        3 => Loose::Refused { reference: r.u32()?, base: r.u32()?, count: r.i32()? },
+        3 => Loose::Refused { reference: r.u32()?, base: r.u32()?, count: r.i32()?, data: ItemData::read(&mut r)? },
+        4 => Loose::Granted { reference: r.u32()? },
         _ => return None,
     };
     r.0.is_empty().then_some(l)
@@ -521,6 +634,92 @@ pub fn unpack_blast(item: &[u8]) -> Option<Blast> {
     let mut r = Reader(rest);
     let b = Blast { explosion: r.u32()?, pos: r.finite3()?, look: r.u8().filter(|l| *l <= Blast::SURFACE)? };
     r.0.is_empty().then_some(b)
+}
+
+/// An impact that took place in the sender's game: a shot's spark or dust, its decal, its
+/// blood and its sound, where the shot met a surface or an actor. The other players see
+/// and hear it there. As with [`Blast`], each game decides its own shots (a hit's damage
+/// reaches the host's world as hits), so this carries the look and the sound only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Impact {
+    /// The IPCT's form id.
+    pub ipct: u32,
+    pub pos: [f32; 3],
+    /// The surface's normal (a unit vector, within a tenth).
+    pub normal: [f32; 3],
+    /// The reference of the actor it struck (0: a surface), for the decal on its body.
+    pub actor: u32,
+    /// [`Impact::NO_SPRAY`], [`Impact::NO_DECAL`].
+    pub flags: u8,
+}
+
+impl Impact {
+    /// The impact shows no model (an actor flagged No Blood Spray).
+    pub const NO_SPRAY: u8 = 1;
+    /// The impact leaves no decal.
+    pub const NO_DECAL: u8 = 2;
+    /// Every bit a game may set.
+    pub const KNOWN: u8 = 3;
+}
+
+pub fn pack_impact(i: &Impact) -> Vec<u8> {
+    let mut out = vec![kind::IMPACT];
+    out.extend_from_slice(&i.ipct.to_le_bytes());
+    for v in i.pos.into_iter().chain(i.normal) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&i.actor.to_le_bytes());
+    out.push(i.flags);
+    out
+}
+
+/// A [`kind::IMPACT`] item (None: it does not parse, a float is not finite, the normal is
+/// not a unit vector or a flag is unknown).
+pub fn unpack_impact(item: &[u8]) -> Option<Impact> {
+    let (&k, rest) = item.split_first()?;
+    if k != kind::IMPACT {
+        return None;
+    }
+    let mut r = Reader(rest);
+    let i = Impact { ipct: r.u32()?, pos: r.finite3()?, normal: r.finite3()?, actor: r.u32()?, flags: r.u8().filter(|f| f & !Impact::KNOWN == 0)? };
+    let len = i.normal.iter().map(|v| v * v).sum::<f32>().sqrt();
+    ((0.9..=1.1).contains(&len) && r.0.is_empty()).then_some(i)
+}
+
+/// The most perks and traits a [`pack_perks`] item carries [design: a character holds a
+/// few dozen at most; far above that is a broken or hostile sender].
+pub const MAX_PERKS: usize = 256;
+
+/// The perks and traits (PERK FormIDs) a guest's character holds, for the host to answer
+/// `player.HasPerk` of the scripts it runs on that guest's behalf ([`kind::PERKS`]). Sent
+/// when they change and when the stream starts; the newest list replaces the last.
+pub fn pack_perks(perks: &[u32]) -> Vec<u8> {
+    let n = perks.len().min(MAX_PERKS);
+    let mut out = vec![kind::PERKS];
+    out.extend_from_slice(&(n as u16).to_le_bytes());
+    for p in &perks[..n] {
+        out.extend_from_slice(&p.to_le_bytes());
+    }
+    out
+}
+
+/// A [`kind::PERKS`] item (None: it does not parse, names more than [`MAX_PERKS`], names
+/// the form 0, or has bytes left over).
+pub fn unpack_perks(item: &[u8]) -> Option<Vec<u32>> {
+    let (&k, rest) = item.split_first()?;
+    if k != kind::PERKS {
+        return None;
+    }
+    let mut r = Reader(rest);
+    let n = usize::from(r.u16()?);
+    if n > MAX_PERKS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(r.u32().filter(|p| *p != 0)?);
+    }
+    r.0.is_empty().then_some(out)
 }
 
 /// Mines and traps. The host's world holds the one set of them and runs them (who sets
@@ -759,7 +958,23 @@ pub enum Effect {
     /// kept text (a switch's 1 or 0, a choice's name): sent when one changes and when a
     /// guest's stream starts, shown to a guest read-only. A new row needs no new message.
     Lobby { rows: Vec<(String, String)> },
+    /// Shared faction standing (the host's `shared-faction-standing` lobby row,
+    /// `fnv_game::coop_standing`): `shared` on, the host's real reputations (REPU FormID,
+    /// infamy, fame), at most [`STANDING_MAX`], for a guest's Pip-Boy to show; `shared`
+    /// off, the guest shows its own again. Sent when the row or a value changes and when a
+    /// guest's stream starts.
+    Standing { shared: bool, reps: Vec<(u32, [f32; 2])> },
+    /// A message (MESG) a host script showed for one player alone (`ShowMessage` run on
+    /// that player's behalf, a trigger it walked into): sent to that guest only, shown as
+    /// the script's own message is, in the corner.
+    Shown { message: u32 },
+    /// A sound (SOUN) a host script played for one player alone (`PlaySound`, not placed,
+    /// run on that player's behalf): sent to that guest only; `system`: PlaySound's flag.
+    Heard { sound: u32, system: bool },
 }
+
+/// Reputations an [`Effect::Standing`] carries at most (FalloutNV.esm has 13 REPU records; the add-ons and mods add more).
+pub const STANDING_MAX: usize = 32;
 
 pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
@@ -809,6 +1024,15 @@ pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
                 rec.extend_from_slice(&except.to_le_bytes());
                 rec.push(u8::from(*back));
             }
+            Effect::Shown { message } => {
+                rec.push(16);
+                rec.extend_from_slice(&message.to_le_bytes());
+            }
+            Effect::Heard { sound, system } => {
+                rec.push(17);
+                rec.extend_from_slice(&sound.to_le_bytes());
+                rec.push(u8::from(*system));
+            }
             Effect::Dismember { actor, data, part, location, exploded, point, dir } => {
                 rec.push(7);
                 rec.extend_from_slice(&actor.to_le_bytes());
@@ -828,6 +1052,17 @@ pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
             Effect::Games { extra } => {
                 rec.push(12);
                 rec.push(u8::from(*extra));
+            }
+            Effect::Standing { shared, reps } => {
+                rec.push(18);
+                rec.push(u8::from(*shared));
+                let reps: Vec<&(u32, [f32; 2])> = reps.iter().filter(|(_, v)| v.iter().all(|x| x.is_finite())).take(STANDING_MAX).collect();
+                rec.push(reps.len() as u8);
+                for (rep, [infamy, fame]) in reps {
+                    rec.extend_from_slice(&rep.to_le_bytes());
+                    rec.extend_from_slice(&infamy.to_le_bytes());
+                    rec.extend_from_slice(&fame.to_le_bytes());
+                }
             }
             Effect::Lobby { rows } => {
                 rec.push(11);
@@ -855,7 +1090,8 @@ pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
 
 /// The effects of a [`kind::EFFECTS`] item (None: it does not parse, or a float is not
 /// finite). Codes 9 and 10 are kept for the grass fire's effects, which this build does
-/// not read. Code 11 is the lobby settings and code 12 the extra-games choice.
+/// not read. Code 11 is the lobby settings, code 12 the extra-games choice and code 18 the
+/// shared faction standing.
 pub fn unpack_effects(item: &[u8]) -> Option<Vec<Effect>> {
     let (&k, rest) = item.split_first()?;
     if k != kind::EFFECTS {
@@ -875,6 +1111,18 @@ pub fn unpack_effects(item: &[u8]) -> Option<Vec<Effect>> {
             7 => Effect::Dismember { actor: r.u32()?, data: r.u32()?, part: r.u16()?, location: r.i32()?, exploded: r.u8()? != 0, point: r.finite3()?, dir: r.finite3()? },
             8 => Effect::Sync { serial: r.u32()?, done: r.u8()? != 0 },
             12 => Effect::Games { extra: r.u8()? != 0 },
+            18 => {
+                let shared = r.u8()? != 0;
+                let n = r.u8()? as usize;
+                if n > STANDING_MAX {
+                    return None;
+                }
+                let mut reps = Vec::with_capacity(n);
+                for _ in 0..n {
+                    reps.push((r.u32()?, [r.finite()?, r.finite()?]));
+                }
+                Effect::Standing { shared, reps }
+            }
             11 => {
                 let n = r.u8()?;
                 let mut rows = Vec::with_capacity(n as usize);
@@ -885,6 +1133,8 @@ pub fn unpack_effects(item: &[u8]) -> Option<Vec<Effect>> {
                 }
                 Effect::Lobby { rows }
             }
+            16 => Effect::Shown { message: r.u32()? },
+            17 => Effect::Heard { sound: r.u32()?, system: r.u8()? != 0 },
             _ => return None,
         });
     }
@@ -922,6 +1172,11 @@ impl Shadow {
         self.held.iter().filter(move |((r, _), _)| *r == reference).map(|(_, v)| v)
     }
 
+    /// The references the guest holds a value of component `comp` for, as sent.
+    pub fn holding(&self, comp: u8) -> impl Iterator<Item = (u32, &Value)> {
+        self.held.iter().filter(move |((_, c), _)| *c == comp).map(|((r, _), v)| (*r, v))
+    }
+
     pub fn clear(&mut self) {
         self.held.clear();
     }
@@ -937,7 +1192,7 @@ impl Shadow {
 
 // ---- the compact actor stream ---------------------------------------------------------
 
-/// One moving actor's pose, [`ACTOR_BYTES`] on the wire (against 45 for
+/// One moving actor's pose, [`ACTOR_BYTES`] on the wire (against 46 for
 /// `crate::net::NpcState`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActorPose {
@@ -952,9 +1207,11 @@ pub struct ActorPose {
     pub flags: u8,
     /// Attacks begun (wrapping).
     pub attacks: u8,
+    /// `crate::net::NpcState::blocks`: blocking, and the blows its block took.
+    pub blocks: u8,
 }
 
-pub const ACTOR_BYTES: usize = 18;
+pub const ACTOR_BYTES: usize = 19;
 /// Actor poses per packet (fits the 1200-byte budget with the header).
 pub const ACTORS_PER_PACKET: usize = 60;
 const QUARTER: f32 = 4.0;
@@ -984,6 +1241,7 @@ impl ActorPose {
         b.push(((self.pitch / std::f32::consts::FRAC_PI_2).clamp(-1.0, 1.0) * 127.0).round() as i8 as u8);
         b.push(self.flags);
         b.push(self.attacks);
+        b.push(self.blocks);
     }
 
     /// A pose as [`ActorPose::write`] wrote it; every value read is finite.
@@ -993,7 +1251,7 @@ impl ActorPose {
         let heading = f32::from(r.u16()?) / 65536.0 * std::f32::consts::TAU;
         // -128 is past straight down; `write` never sends it (#4948).
         let pitch = f32::from((r.u8()? as i8).max(-127)) / 127.0 * std::f32::consts::FRAC_PI_2;
-        Some(ActorPose { reference, feet, heading, pitch, flags: r.u8()?, attacks: r.u8()? })
+        Some(ActorPose { reference, feet, heading, pitch, flags: r.u8()?, attacks: r.u8()?, blocks: r.u8()? })
     }
 
     /// The same pose as the guest will draw it (quantised), to compare with the last sent.
@@ -1097,7 +1355,7 @@ mod tests {
     fn item_kinds_are_unique() {
         // Each reliable item kind byte names one item: two pieces of co-op sharing a byte
         // (the shot and the mines once did) would read each other's items.
-        let kinds = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::SHOT, kind::TRAP];
+        let kinds = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT, kind::IMPACT];
         for (i, a) in kinds.iter().enumerate() {
             assert!(!kinds[i + 1..].contains(a), "item kind {a:#x} is used twice");
         }
@@ -1109,7 +1367,7 @@ mod tests {
     /// guard lets through, and none shares a number.
     #[test]
     fn the_kinds_are_ones_the_guard_lets_through() {
-        let all = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::SHOT];
+        let all = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT, kind::IMPACT];
         for k in all {
             assert!(k <= crate::guard::ITEM_KIND_MAX);
         }
@@ -1204,6 +1462,20 @@ mod tests {
         assert_eq!(unpack_blast(&pack_blast(&Blast { look: 3, ..b })), None, "a look there is not");
     }
 
+    #[test]
+    fn an_impact_round_trips_and_refuses_what_is_not_one() {
+        let i = Impact { ipct: 0x0001_540D, pos: [-12000.5, 300.0, 64.25], normal: [0.0, 0.0, 1.0], actor: 0x0010_2030, flags: Impact::NO_DECAL };
+        assert_eq!(unpack_impact(&pack_impact(&i)), Some(i));
+        let mut bad = pack_impact(&i);
+        bad.push(0);
+        assert_eq!(unpack_impact(&bad), None, "trailing bytes");
+        assert_eq!(unpack_impact(&pack_impact(&i)[..8]), None, "short");
+        assert_eq!(unpack_impact(&pack_impact(&Impact { pos: [f32::NAN, 0.0, 0.0], ..i })), None, "not finite");
+        assert_eq!(unpack_impact(&pack_impact(&Impact { normal: [0.0, 0.0, 3.0], ..i })), None, "a normal that is not a unit one");
+        assert_eq!(unpack_impact(&pack_impact(&Impact { flags: 0x80, ..i })), None, "a flag there is not");
+        assert_eq!(unpack_impact(&pack_blast(&Blast { explosion: 1, pos: [0.0; 3], look: 0 })), None, "another kind");
+    }
+
     fn every_kind() -> Vec<Change> {
         vec![
             Change { reference: 0x00AB_C001, value: Value::Enabled { enabled: true, deleted: false } },
@@ -1211,10 +1483,11 @@ mod tests {
             Change { reference: 0x6, value: Value::Open(true) },
             Change { reference: 0x7, value: Value::Lock { has: true, locked: false, level: 50 } },
             Change { reference: 0x8, value: Value::Life { dead: true } },
+            Change { reference: 0x0013_3881, value: Value::Destroyed(true) },
             Change { reference: 0x9, value: Value::Look { base: 0x1F, level: 12, all_levels: true, rolls: 2, worn: vec![0x10, 0x11, 0x12] } },
             Change { reference: 0xFF00_0001, value: Value::Exists { base: 0x22, cell: 0x33, pos: [1.0; 3], rot: [0.5; 3] } },
             Change { reference: 0xA, value: Value::Anim { furniture: 0x44, weapon: 0x55, hostile: true, space: 0x0010_4C00 } },
-            Change { reference: 0xFF00_0002, value: Value::Item { base: 0x15169, count: 3, cell: 0x33, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 1.5] } },
+            Change { reference: 0xFF00_0002, value: Value::Item { base: 0x15169, count: 3, cell: 0x33, pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 1.5], data: ItemData::default() } },
             Change { reference: 0xFF00_0003, value: Value::Pose { bones: vec![Some(PoseBone::new([10.0, -20.5, 300.0], [0.0, 0.0, 0.70710677, 0.70710677])), None, Some(PoseBone { at: [1.0, 2.0, 3.0], turn: [-32767, 0, 0, 1] })] } },
         ]
     }
@@ -1281,7 +1554,7 @@ mod tests {
         item.push(0);
         assert!(unpack_changes(&item).is_none());
         for bad in [f32::NAN, f32::INFINITY] {
-            let item = pack_changes(&[Change { reference: 1, value: Value::Item { base: 1, count: 1, cell: 2, pos: [0.0, bad, 0.0], rot: [0.0; 3] } }], 1100).remove(0);
+            let item = pack_changes(&[Change { reference: 1, value: Value::Item { base: 1, count: 1, cell: 2, pos: [0.0, bad, 0.0], rot: [0.0; 3], data: ItemData::default() } }], 1100).remove(0);
             assert!(unpack_changes(&item).is_none());
             let item = pack_changes(&[Change { reference: 1, value: Value::Pose { bones: vec![Some(PoseBone { at: [bad, 0.0, 0.0], turn: [0; 4] })] } }], 1100).remove(0);
             assert!(unpack_changes(&item).is_none());
@@ -1297,14 +1570,91 @@ mod tests {
         assert!(back.iter().zip(&unit).all(|(a, b)| (a - b).abs() < 1e-4), "{back:?}");
     }
 
+    /// A weapon at 41 %, with its first and third mod, put away with 7 rounds, owned.
+    const DAMAGED: ItemData = ItemData { condition: Some(0.41), mods: 5, magazine: Some(7), owner: Some(0x0001_3BA3) };
+
+    #[test]
+    fn what_an_item_carries_comes_back_whole_and_a_plain_one_costs_a_byte() {
+        for data in [ItemData::default(), DAMAGED, ItemData { condition: Some(0.0), ..Default::default() }, ItemData { mods: 2, ..Default::default() }, ItemData { condition: Some(1.0), magazine: Some(0), ..Default::default() }] {
+            let mut b = Vec::new();
+            data.write(&mut b);
+            let mut r = Reader(&b);
+            assert_eq!(ItemData::read(&mut r), Some(data));
+            assert!(r.0.is_empty(), "{data:?} read in full");
+            for cut in 0..b.len() {
+                assert_eq!(ItemData::read(&mut Reader(&b[..cut])), None, "{data:?} cut at {cut}");
+            }
+        }
+        let mut b = Vec::new();
+        ItemData::default().write(&mut b);
+        assert_eq!(b, [0], "a plain item: one flag byte");
+        let mut b = Vec::new();
+        ItemData { condition: Some(0.5), ..Default::default() }.write(&mut b);
+        assert_eq!(b.len(), 5, "a condition alone: the flag and the float");
+        // An unknown flag, and a condition that is not a number, do not parse.
+        assert_eq!(ItemData::read(&mut Reader(&[0x10])), None);
+        let mut nan = vec![1u8];
+        nan.extend_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(ItemData::read(&mut Reader(&nan)), None);
+    }
+
+    #[test]
+    fn what_an_item_carries_has_bounds() {
+        assert!(ItemData::default().in_bounds() && DAMAGED.in_bounds());
+        assert!(ItemData { condition: Some(1.0), ..Default::default() }.in_bounds());
+        for bad in [ItemData { condition: Some(1.5), ..Default::default() }, ItemData { condition: Some(-0.1), ..Default::default() }, ItemData { mods: 8, ..Default::default() }, ItemData { magazine: Some(ItemData::MAGAZINE_MAX + 1), ..Default::default() }] {
+            assert!(!bad.in_bounds(), "{bad:?}");
+            assert!(bad.clamped().in_bounds(), "{bad:?} clamped");
+        }
+        assert_eq!(ItemData { condition: Some(1.5), ..DAMAGED }.clamped().condition, Some(1.0));
+        assert_eq!(ItemData { condition: Some(-3.0), ..DAMAGED }.clamped().condition, Some(0.0));
+        assert_eq!(DAMAGED.clamped(), DAMAGED, "in bounds: unchanged");
+    }
+
+    #[test]
+    fn a_players_dropped_item_carries_its_data_to_every_player() {
+        let c = Change { reference: 0xFF00_0002, value: Value::Item { base: 0x15169, count: 1, cell: 0x33, pos: [1.0, 2.0, 3.0], rot: [0.0; 3], data: DAMAGED } };
+        let plain = Change { value: Value::Item { base: 0x15169, count: 1, cell: 0x33, pos: [1.0, 2.0, 3.0], rot: [0.0; 3], data: ItemData::default() }, ..c.clone() };
+        for ch in [&c, &plain] {
+            let item = pack_changes(std::slice::from_ref(ch), 1100).remove(0);
+            assert_eq!(unpack_changes(&item), Some(vec![ch.clone()]));
+        }
+        // The data is part of the value a digest compares: a copy at full health differs.
+        assert_ne!(c.value.hash(), plain.value.hash());
+        let (a, b) = (pack_changes(&[c], 1100).remove(0), pack_changes(&[plain], 1100).remove(0));
+        assert_eq!(a.len(), b.len() + 4 + 1 + 2 + 4, "condition, mods, magazine and owner: 11 bytes over a plain one");
+    }
+
+    #[test]
+    fn an_empty_magazine_is_not_no_magazine() {
+        let none = ItemData { condition: Some(0.5), ..Default::default() };
+        let empty = ItemData { magazine: Some(0), ..none };
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        none.write(&mut a);
+        empty.write(&mut b);
+        assert_ne!(a, b);
+        assert_eq!(b.len(), a.len() + 2);
+        assert_eq!(ItemData::read(&mut Reader(&a)), Some(none));
+        assert_eq!(ItemData::read(&mut Reader(&b)), Some(empty));
+        assert!(!empty.is_plain() && empty.in_bounds());
+        assert!(!ItemData { magazine: Some(0), ..Default::default() }.is_plain(), "a plain item has no data; an empty magazine is data");
+        let (x, y) = (Value::Item { base: 1, count: 1, cell: 0, pos: [0.0; 3], rot: [0.0; 3], data: none }, Value::Item { base: 1, count: 1, cell: 0, pos: [0.0; 3], rot: [0.0; 3], data: empty });
+        assert_ne!(x.hash(), y.hash(), "a copy with a refilled magazine is not the host's");
+    }
+
     #[test]
     fn every_loose_message_round_trips() {
         let all = [
-            Loose::Dropped { local: 0xFF80_0001, base: 0x15169, count: 3, cell: 0x33, pos: [1.5, -2.0, 300.0], rot: [0.0, 0.1, 3.0] },
-            Loose::Dropped { local: 1, base: 2, count: -5, cell: 0, pos: [0.0; 3], rot: [0.0; 3] },
+            Loose::Dropped { local: 0xFF80_0001, base: 0x15169, count: 3, cell: 0x33, pos: [1.5, -2.0, 300.0], rot: [0.0, 0.1, 3.0], data: ItemData::default() },
+            Loose::Dropped { local: 1, base: 2, count: -5, cell: 0, pos: [0.0; 3], rot: [0.0; 3], data: ItemData::default() },
             Loose::Made { local: 0xFF80_0001, host: 0xFF00_0042 },
             Loose::Took { reference: 0xFF00_0042 },
-            Loose::Refused { reference: 0xFF00_0042, base: 0x15169, count: 3 },
+            Loose::Refused { reference: 0xFF00_0042, base: 0x15169, count: 3, data: ItemData::default() },
+            Loose::Dropped { local: 3, base: 0x15169, count: 1, cell: 0x33, pos: [1.0; 3], rot: [0.0; 3], data: DAMAGED },
+            Loose::Refused { reference: 0xFF00_0042, base: 0x15169, count: 1, data: DAMAGED },
+            Loose::Granted { reference: 0xFF00_0042 },
+            // An empty magazine is a magazine of 0, not no magazine.
+            Loose::Dropped { local: 4, base: 0x15169, count: 1, cell: 0, pos: [1.0; 3], rot: [0.0; 3], data: ItemData { magazine: Some(0), ..DAMAGED } },
         ];
         for l in all {
             let b = pack_loose(&l);
@@ -1316,9 +1666,9 @@ mod tests {
             assert!(unpack_carry(&b).is_none() && unpack_changes(&b).is_none());
         }
         for bad in [f32::NAN, f32::NEG_INFINITY] {
-            let l = Loose::Dropped { local: 1, base: 2, count: 1, cell: 0, pos: [0.0, 0.0, bad], rot: [0.0; 3] };
+            let l = Loose::Dropped { local: 1, base: 2, count: 1, cell: 0, pos: [0.0, 0.0, bad], rot: [0.0; 3], data: ItemData::default() };
             assert_eq!(unpack_loose(&pack_loose(&l)), None);
-            let l = Loose::Dropped { local: 1, base: 2, count: 1, cell: 0, pos: [0.0; 3], rot: [bad, 0.0, 0.0] };
+            let l = Loose::Dropped { local: 1, base: 2, count: 1, cell: 0, pos: [0.0; 3], rot: [bad, 0.0, 0.0], data: ItemData::default() };
             assert_eq!(unpack_loose(&pack_loose(&l)), None);
         }
     }
@@ -1336,6 +1686,27 @@ mod tests {
             assert_eq!(unpack_carry(&pack_carry(&Carry { pos: [bad, 0.0, 0.0], ..c })), None);
             assert_eq!(unpack_carry(&pack_carry(&Carry { rot: [0.0, 0.0, bad], ..c })), None);
         }
+    }
+
+    #[test]
+    fn a_guests_perks_round_trip_and_refuse_what_is_not_a_list() {
+        let perks = vec![0x000E_D568, 0x0001_5A2C, 0x0100_0801];
+        assert_eq!(unpack_perks(&pack_perks(&perks)), Some(perks.clone()));
+        assert_eq!(unpack_perks(&pack_perks(&[])), Some(Vec::new()), "a character with none");
+        let mut long = pack_perks(&perks);
+        long.push(0);
+        assert_eq!(unpack_perks(&long), None, "trailing bytes");
+        assert_eq!(unpack_perks(&pack_perks(&perks)[..6]), None, "short");
+        assert_eq!(unpack_perks(&pack_perks(&[0x10, 0])), None, "the form 0");
+        assert_eq!(unpack_perks(&[kind::BLAST, 0, 0]), None, "another kind");
+        // A count past the bound does not parse, whatever follows it.
+        let mut many = vec![kind::PERKS];
+        many.extend_from_slice(&((MAX_PERKS + 1) as u16).to_le_bytes());
+        many.extend(std::iter::repeat_n(1u8, 4 * (MAX_PERKS + 1)));
+        assert_eq!(unpack_perks(&many), None);
+        // Packing keeps to the bound.
+        let all: Vec<u32> = (1..=(MAX_PERKS as u32 + 10)).collect();
+        assert_eq!(unpack_perks(&pack_perks(&all)).map(|p| p.len()), Some(MAX_PERKS));
     }
 
     #[test]
@@ -1359,6 +1730,11 @@ mod tests {
             Effect::Sync { serial: 7, done: true },
             Effect::Games { extra: true },
             Effect::Games { extra: false },
+            Effect::Standing { shared: true, reps: vec![(0x0011_E662, [80.0, 2.5]), (0x0012_9A7A, [0.0, 0.0])] },
+            Effect::Standing { shared: false, reps: Vec::new() },
+            Effect::Shown { message: 0x0017_4AC6 },
+            Effect::Heard { sound: 0x0016_1FC6, system: false },
+            Effect::Heard { sound: 0x0016_1FC6, system: true },
         ];
         let items = pack_effects(&e, 1100);
         assert_eq!(unpack_effects(&items[0]).unwrap(), e);
@@ -1372,8 +1748,8 @@ mod tests {
     }
 
     #[test]
-    fn a_pose_is_18_bytes_and_close_enough() {
-        let p = ActorPose { reference: 0x0010_2030, feet: [-123_456.3, 98_765.6, -1_234.9], heading: 5.0, pitch: -0.4, flags: 0x15, attacks: 200 };
+    fn a_pose_is_19_bytes_and_close_enough() {
+        let p = ActorPose { reference: 0x0010_2030, feet: [-123_456.3, 98_765.6, -1_234.9], heading: 5.0, pitch: -0.4, flags: 0x15, attacks: 200, blocks: 0x83 };
         let mut b = Vec::new();
         p.write(&mut b);
         assert_eq!(b.len(), ACTOR_BYTES);
@@ -1384,7 +1760,7 @@ mod tests {
         }
         assert!((q.heading - p.heading).abs() < 1e-3);
         assert!((q.pitch - p.pitch).abs() < 0.013);
-        assert_eq!((q.flags, q.attacks), (p.flags, p.attacks));
+        assert_eq!((q.flags, q.attacks, q.blocks), (p.flags, p.attacks, p.blocks));
         // Quantising twice changes nothing (what is compared with the last sent).
         assert_eq!(q.quantised(), q);
         // Not finite on the way in: finite on the way out.

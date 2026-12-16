@@ -191,6 +191,9 @@ pub enum Control {
     /// own, bound to B by default: V, the natural key, is the original's VATS key and a binding
     /// never shares its key, and B is free in the original's key layout [design].
     VoicePushToTalk,
+    /// Co-op: open the chat line (`crate::coop_chat`), NVForever's own; Y until the player
+    /// rebinds it [design: free in the game's own default keys].
+    Chat,
     /// Toggle the active visual preset on/off (A/B comparison against Default;
     /// `nvforever::tone_presets`), unbound until the player binds it [design].
     ToggleVisualPreset,
@@ -224,8 +227,9 @@ pub enum Control {
 /// maintainer's decision on #3002]; Photo Mode unbound, no key and no controller button,
 /// until the player binds it under Controls, Actions (the pause menu's Photo Mode entry
 /// opens it meanwhile) [design, #3634: the maintainer's decision]; Vanity Camera on Z, Grab's
-/// key, with no controller button (module notes) [design, #6536: the owner's choice of key].
-pub const GAME_CONTROLS: [(Control, &str, u32); 73] = [
+/// key, with no controller button (module notes) [design, #6536: the owner's choice of key];
+/// co-op Chat on Y, free in the original's key layout, rebindable [design, #8124].
+pub const GAME_CONTROLS: [(Control, &str, u32); 74] = [
 
     (Control::Forward, "Forward", 0x0011FF13),
     (Control::Back, "Back", 0x001FFF14),
@@ -297,6 +301,7 @@ pub const GAME_CONTROLS: [(Control, &str, u32); 73] = [
     (Control::Ping, "Ping", 0xFFFFFFFF),
     (Control::Emote, "Emote", 0xFFFFFFFF),
     (Control::VoicePushToTalk, "Voice: Push to Talk", 0x0030FFFF),
+    (Control::Chat, "Chat", 0x0015FFFF),
     (Control::ToggleVisualPreset, "Toggle Visual Preset", 0xFFFFFFFF),
     (Control::VisualPresetEditor, "Visual Preset Editor", 0xFFFFFFFF),
     // Bound by default, as before they were bindings (the keys as the INI codes them).
@@ -823,17 +828,17 @@ impl Bindings {
         }
     }
 
-    /// What a prompt names for the control on the device in use: `[E]`, `[A]`, the shape
-    /// of the built-in `sPCMenuHint*` labels [design, #4495: in place of the key and ")"
-    /// read from the original's screen; with a controller NVForever writes the button's
-    /// letter where the original shows its picture].
+    /// What a prompt names for the control on the device in use: `E)`, `A)`, the key and
+    /// ")" as the original writes its hints [observed: screen-strings-observed.md, "Take
+    /// All A)" and "Exit E)" in the container menu, `o40d_menus.007.container`]; with a
+    /// controller the original shows the button's picture, NVForever its letter [design].
     pub fn prompt(&self, c: Control) -> String {
         let b = self.get(c);
         let name = match self.device {
             InputDevice::Controller => self.pad_binding(c).map(|_| self.pad_shown_of(c)),
             InputDevice::KeyboardMouse => b.key.and_then(key_name).map(String::from).or_else(|| b.mouse.map(mouse_name)),
         };
-        format!("[{}]", name.unwrap_or_else(|| "?".into()))
+        format!("{})", name.unwrap_or_else(|| "?".into()))
     }
 
     /// What the Controls tab shows for the control on the device in use.
@@ -1014,6 +1019,7 @@ pub fn label(c: Control) -> &'static str {
         Ping => "Ping",
         Emote => "Emote",
         VoicePushToTalk => "Voice: Push to Talk",
+        Chat => "Chat",
         ToggleVisualPreset => "Toggle Visual Preset",
         VisualPresetEditor => "Visual Preset Editor",
         Console => "Console",
@@ -1259,13 +1265,17 @@ pub fn read_controls(text: &str, b: &mut Bindings, bad: &mut Vec<String>) -> (us
     // An INI from before the voice chat has no Push to Talk line, so the control keeps its
     // default key (B). If a control of that INI already holds the key, Push to Talk stays
     // unbound: the chat's microphone must never open on a key the player uses for
-    // something else (the lines above are applied without a swap).
-    if ini_get(text, SECTION, Bindings::name(Control::VoicePushToTalk)).is_none() {
-        if let Some(key) = b.get(Control::VoicePushToTalk).key {
-            if b.map.iter().any(|(k, x)| *k != Control::VoicePushToTalk && x.key == Some(key)) {
-                let mut x = b.get(Control::VoicePushToTalk);
+    // something else (the lines above are applied without a swap). The co-op Chat (Y) is
+    // kept the same way, so its line never opens on a key the player gave to another control.
+    for control in [Control::VoicePushToTalk, Control::Chat] {
+        if ini_get(text, SECTION, Bindings::name(control)).is_some() {
+            continue;
+        }
+        if let Some(key) = b.get(control).key {
+            if b.map.iter().any(|(k, x)| *k != control && x.key == Some(key)) {
+                let mut x = b.get(control);
                 x.key = None;
-                b.set(Control::VoicePushToTalk, x);
+                b.set(control, x);
             }
         }
     }
@@ -2962,11 +2972,13 @@ mod tests {
             assert!(x.key.is_some() || x.mouse.is_some(), "{c:?}");
         }
         let extra = GAME_CONTROLS.len() - MODE_CONTROLS - BOUND_EXTRA_CONTROLS;
-        // Push to Talk, the voice chat's, starts on B (a key no other default binding uses).
-        for (c, _, _) in GAME_CONTROLS[TWEAK_CONTROLS..extra].iter().filter(|(c, _, _)| *c != Control::VoicePushToTalk) {
+        // Push to Talk, the voice chat's, starts on B and the co-op Chat on Y (keys no other
+        // default binding uses).
+        for (c, _, _) in GAME_CONTROLS[TWEAK_CONTROLS..extra].iter().filter(|(c, _, _)| !matches!(c, Control::VoicePushToTalk | Control::Chat)) {
             assert_eq!(b.get(*c), Binding { key: None, mouse: None }, "{c:?}");
         }
         assert_eq!(b.get(Control::VoicePushToTalk), Binding { key: Some(KeyCode::KeyB), mouse: None });
+        assert_eq!(b.get(Control::Chat), Binding { key: Some(KeyCode::KeyY), mouse: None });
         assert_eq!(b.get(Control::Console), Binding { key: Some(KeyCode::Backquote), mouse: None });
         assert_eq!(b.get(Control::Screenshot), Binding { key: Some(KeyCode::F12), mouse: None });
     }
@@ -3000,6 +3012,25 @@ mod tests {
         let mut back = Bindings::game_defaults();
         read_controls(&written, &mut back, &mut vec![]);
         assert_eq!(back.get(ptt), b_key);
+    }
+
+    /// The co-op Chat starts on Y [design, #8124]; an INI from before it whose controls
+    /// already use Y leaves Chat unbound, so its line never opens on another control's key.
+    #[test]
+    fn chat_default_never_shares_a_key() {
+        let y = Binding { key: Some(KeyCode::KeyY), mouse: None };
+        let mut taken = Bindings::game_defaults();
+        taken.set(Control::Jump, y);
+        let old: String = with_controls("", &taken).lines().filter(|l| !l.starts_with("Chat=")).map(|l| format!("{l}\n")).collect();
+        let mut back = Bindings::game_defaults();
+        assert_eq!(back.get(Control::Chat), y);
+        read_controls(&old, &mut back, &mut vec![]);
+        assert_eq!(back.get(Control::Jump), y);
+        assert_eq!(back.get(Control::Chat), Binding { key: None, mouse: None });
+        let free: String = with_controls("", &Bindings::game_defaults()).lines().filter(|l| !l.starts_with("Chat=")).map(|l| format!("{l}\n")).collect();
+        let mut back = Bindings::game_defaults();
+        read_controls(&free, &mut back, &mut vec![]);
+        assert_eq!(back.get(Control::Chat), y);
     }
 
     /// Photo Mode's one binding, its opener (#3634, the maintainer's decision): no key and no

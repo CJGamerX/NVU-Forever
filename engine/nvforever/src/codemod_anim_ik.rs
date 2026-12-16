@@ -10,7 +10,7 @@
 //!   `BoneOverrides` without disturbing vanilla death `ragdoll.rs`).
 
 use crate::codemod_gltf::{
-    load_mod_gltf, spawn_parsed_gltf_skinned, ParsedGltfAnimChannel, ParsedGltfAnimTrack,
+    load_and_spawn_gltf_skinned, ParsedGltfAnimChannel, ParsedGltfAnimTrack,
     ParsedGltfAnimation, ParsedGltfInterpolation,
 };
 use crate::limbs::ActorRig;
@@ -104,6 +104,32 @@ pub struct LiveSkinnedRig {
     pub animations: Vec<ParsedGltfAnimation>,
     pub active_clips: Vec<RigClipLayer>,
     pub joint_overrides: BTreeMap<usize, RigJointOverride>,
+    pub morphs: Vec<crate::codemod_gltf::RigMorph>,
+    /// Synthetic world-reference FormID registered in `PhysWorld` and `Phase4bBridge`
+    /// so VATS object targeting can discover and hit this rig.
+    pub vats_ref_id: Option<u32>,
+}
+
+fn rig_collider_box(center: [f32; 3], scale: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let [cx, cy, cz] = center;
+    let s = scale.abs().max(0.25);
+    let (hx, hy, hz) = (24.0 * s, 24.0 * s, 64.0 * s);
+    let verts = vec![
+        [cx - hx, cy - hy, cz],
+        [cx + hx, cy - hy, cz],
+        [cx + hx, cy + hy, cz],
+        [cx - hx, cy + hy, cz],
+        [cx - hx, cy - hy, cz + hz * 2.0],
+        [cx + hx, cy - hy, cz + hz * 2.0],
+        [cx + hx, cy + hy, cz + hz * 2.0],
+        [cx - hx, cy + hy, cz + hz * 2.0],
+    ];
+    let indices = vec![
+        [0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6],
+        [0, 5, 1], [0, 4, 5], [2, 7, 3], [2, 6, 7],
+        [0, 3, 7], [0, 7, 4], [1, 5, 6], [1, 6, 2],
+    ];
+    (verts, indices)
 }
 
 impl LiveSkinnedRig {
@@ -275,6 +301,10 @@ impl ActiveRagdollSpring {
     }
 }
 
+/// Synthetic world-reference FormID base for spawned Code Mods skinned rigs so VATS
+/// object targeting maps `FormId -> HandleToken` without aliasing raw tokens.
+const RIG_VATS_REF_BASE: u32 = 0x7EA0_0000;
+
 #[derive(Resource, Default)]
 pub struct AnimIkRuntime {
     pub rigs: BTreeMap<(OwnerScope, HandleToken), LiveSkinnedRig>,
@@ -282,6 +312,7 @@ pub struct AnimIkRuntime {
     pub tracked_actors: HashSet<Entity>,
     pub active_override_mods: HashSet<String>,
     pub retired_override_mods: Vec<String>,
+    next_rig_ref_seq: u32,
 }
 
 fn game_transform_to_bevy(pos: [f32; 3], rot: [f32; 4], scale: f32) -> Transform {
@@ -319,6 +350,7 @@ pub fn evaluate_channel(
     };
 
     match &ch.track {
+        ParsedGltfAnimTrack::Weights { .. } => (None, None, None),
         ParsedGltfAnimTrack::Translation(vals) => {
             let v = sample_vec3_track(vals, ch.interpolation, idx0, idx1, alpha, dt);
             (Some(v), None, None)
@@ -331,6 +363,25 @@ pub fn evaluate_channel(
             let q = sample_quat_track(vals, ch.interpolation, idx0, idx1, alpha, dt);
             (None, Some(q), None)
         }
+    }
+}
+
+fn blend_morph_channel(weights: &mut [f32], ch: &ParsedGltfAnimChannel, time: f32, gain: f32) {
+    let ParsedGltfAnimTrack::Weights { width, values } = &ch.track else {
+        return;
+    };
+    let ts = &ch.timestamps;
+    let a = ts.partition_point(|v| *v <= time).saturating_sub(1);
+    let b = (a + 1).min(ts.len() - 1);
+    let u = if ch.interpolation == ParsedGltfInterpolation::Step || a == b {
+        0.
+    } else {
+        ((time - ts[a]) / (ts[b] - ts[a])).clamp(0., 1.)
+    };
+    for (i, w) in weights.iter_mut().enumerate() {
+        let start = values[a * width + i];
+        let end = values[b * width + i];
+        *w += (start + (end - start) * u - *w) * gain.clamp(0., 1.);
     }
 }
 
@@ -757,18 +808,26 @@ fn resolve_actor_entity(
         .map(|(e, _)| e)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn drain_anim_ik_ops(
     mut commands: Commands,
     bridge: Option<Res<Phase3eBridge>>,
     p2a: Option<Res<Phase2aBridge>>,
-    asset_budget: Option<Res<crate::codemod_gltf::budget::AssetBudget>>,
     p2c: Option<Res<Phase2cBridge>>,
+    (scene, p4b, mut phys): (
+        Option<Res<nvf_play::codemod_p3b::Phase3bBridge>>,
+        Option<Res<nvf_play::codemod_p4b::Phase4bBridge>>,
+        Option<ResMut<nvf_play::phys::PhysState>>,
+    ),
     mut runtime: ResMut<AnimIkRuntime>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut inverse_bindposes: ResMut<Assets<SkinnedMeshInverseBindposes>>,
+    (mut pbr_materials, mut asset_cache): (
+        Option<ResMut<Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>>,
+        Option<ResMut<crate::codemod_gltf_pbr::CodemodAssetCache>>,
+    ),
     mut transforms: Query<&mut Transform>,
 ) {
     let Some(bridge) = bridge else {
@@ -782,19 +841,23 @@ fn drain_anim_ik_ops(
                     bridge.report_finished_handle(owner, token);
                     continue;
                 };
-                match load_mod_gltf(b2a, asset_budget.as_deref(), &owner.mod_id, &spec.asset_path, None) {
-                    Ok(parsed) => {
-                        let root_tf = game_transform_to_bevy(spec.pos, spec.rot, spec.scale);
-                        let spawned = spawn_parsed_gltf_skinned(
-                            &mut commands,
-                            &mut meshes,
-                            &mut materials,
-                            &mut images,
-                            &mut inverse_bindposes,
-                            parsed,
-                            root_tf,
-                            Visibility::Visible,
-                        );
+                let root_tf = game_transform_to_bevy(spec.pos, spec.rot, spec.scale);
+                match load_and_spawn_gltf_skinned(
+                    &mut commands,
+                    b2a,
+                    &owner.mod_id,
+                    &spec.asset_path,
+                    None,
+                    root_tf,
+                    Visibility::Visible,
+                    asset_cache.as_deref_mut(),
+                    &mut meshes,
+                    &mut materials,
+                    pbr_materials.as_deref_mut(),
+                    &mut images,
+                    &mut inverse_bindposes,
+                ) {
+                    Ok(spawned) => {
                         let mut live = LiveSkinnedRig {
                             owner: owner.clone(),
                             root: spawned.root,
@@ -806,12 +869,40 @@ fn drain_anim_ik_ops(
                             animations: spawned.animations,
                             active_clips: Vec::new(),
                             joint_overrides: BTreeMap::new(),
+                            morphs: spawned.morphs,
+                            vats_ref_id: None,
                         };
                         if let Some(clip) = &spec.initial_clip {
                             live.play_clip(clip, 1.0, spec.speed, spec.looping, 0.0);
                         }
+                        if let Some(scene) = scene.as_deref() {
+                            scene.rig_ready(
+                                &owner,
+                                token,
+                                spec.pos,
+                                live.morphs
+                                    .iter()
+                                    .flat_map(|m| m.spec.names.iter().cloned())
+                                    .collect(),
+                            );
+                        }
+                        let ref_id = RIG_VATS_REF_BASE.wrapping_add(runtime.next_rig_ref_seq);
+                        runtime.next_rig_ref_seq = runtime.next_rig_ref_seq.wrapping_add(1);
+                        live.vats_ref_id = Some(ref_id);
                         if let Some(prev) = runtime.rigs.insert((owner, token), live) {
                             commands.entity(prev.root).try_despawn();
+                            if let (Some(old_id), Some(phys)) = (prev.vats_ref_id, phys.as_deref_mut()) {
+                                phys.world.remove_ref(old_id);
+                            }
+                        }
+                        if let Some(phys) = phys.as_deref_mut() {
+                            let (verts, indices) = rig_collider_box(spec.pos, spec.scale);
+                            phys.world.add_static_trimesh(ref_id, &verts, &indices);
+                            phys.world.update_queries();
+                        }
+                        if let Some(p4b) = p4b.as_deref() {
+                            p4b.bind_rig_ref(token, ref_id);
+                            p4b.update_bound_object_pose(ref_id, spec.pos);
                         }
                     }
                     Err(e) => {
@@ -837,6 +928,17 @@ fn drain_anim_ik_ops(
                         *root_tf = tf;
                     } else {
                         commands.entity(rig.root).insert(tf);
+                    }
+                    if let Some(ref_id) = rig.vats_ref_id {
+                        if let Some(p4b) = p4b.as_deref() {
+                            p4b.update_bound_object_pose(ref_id, pos);
+                        }
+                        if let Some(phys) = phys.as_deref_mut() {
+                            phys.world.remove_ref(ref_id);
+                            let (verts, indices) = rig_collider_box(pos, scale);
+                            phys.world.add_static_trimesh(ref_id, &verts, &indices);
+                            phys.world.update_queries();
+                        }
                     }
                 }
             }
@@ -898,6 +1000,12 @@ fn drain_anim_ik_ops(
             Phase3eEngineOp::DestroySkinnedRig { owner, token } => {
                 if let Some(rig) = runtime.rigs.remove(&(owner, token)) {
                     commands.entity(rig.root).try_despawn();
+                    if let (Some(ref_id), Some(phys)) = (rig.vats_ref_id, phys.as_deref_mut()) {
+                        phys.world.remove_ref(ref_id);
+                    }
+                }
+                if let Some(p4b) = p4b.as_deref() {
+                    p4b.unbind_rig_ref(token);
                 }
             }
             Phase3eEngineOp::ImpulseActiveRagdoll {
@@ -925,6 +1033,12 @@ fn drain_anim_ik_ops(
                 for key in to_remove {
                     if let Some(rig) = runtime.rigs.remove(&key) {
                         commands.entity(rig.root).try_despawn();
+                        if let (Some(ref_id), Some(phys)) = (rig.vats_ref_id, phys.as_deref_mut()) {
+                            phys.world.remove_ref(ref_id);
+                        }
+                    }
+                    if let Some(p4b) = p4b.as_deref() {
+                        p4b.unbind_rig_ref(key.1);
                     }
                 }
                 let mod_key = format!("{ANIM_IK_OVERRIDE_PREFIX}{}", owner.mod_id);
@@ -1016,6 +1130,13 @@ fn apply_ik_to_rig(
     }
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+struct RigScene<'w, 's> {
+    scene: Option<Res<'w, nvf_play::codemod_p3b::Phase3bBridge>>,
+    phys: Option<ResMut<'w, nvf_play::phys::PhysState>>,
+    faces: Query<'w, 's, &'static mut bevy::mesh::morph::MeshMorphWeights>,
+}
+
 fn advance_skinned_rigs_and_springs(
     time: Res<Time>,
     bridge: Option<Res<Phase3eBridge>>,
@@ -1023,6 +1144,7 @@ fn advance_skinned_rigs_and_springs(
     mut pushes: MessageReader<ActorPush>,
     mut runtime: ResMut<AnimIkRuntime>,
     mut transforms: Query<&mut Transform>,
+    RigScene { scene, mut phys, mut faces }: RigScene,
 ) {
     let dt = time.delta_secs();
     let Some(bridge) = bridge else {
@@ -1083,6 +1205,13 @@ fn advance_skinned_rigs_and_springs(
     // 2. Advance skinned rig clip blend trees and evaluate Rig-targeted IK in the same frame.
     let ik_layers = bridge.active_ik_layers();
     for ((owner, token), rig) in &mut runtime.rigs {
+        if let Some(scene) = scene.as_deref() {
+            let old = nvf_play::space::to_game(rig.root_transform.translation);
+            let pos = scene.advance_rig(owner, *token, old, dt, phys.as_deref_mut());
+            if pos != old {
+                rig.root_transform.translation = nvf_play::space::to_bevy(pos);
+            }
+        }
         for layer in &mut rig.active_clips {
             let dur = rig
                 .animations
@@ -1110,6 +1239,30 @@ fn advance_skinned_rigs_and_springs(
         rig.active_clips
             .retain(|c| !(c.stopping && c.current_weight <= 1e-4));
 
+        for binding in &rig.morphs {
+            let Ok(mut weights) = faces.get_mut(binding.entity) else {
+                continue;
+            };
+            let bevy::mesh::morph::MeshMorphWeights::Value { weights } = &mut *weights else {
+                continue;
+            };
+            weights.copy_from_slice(&binding.spec.defaults);
+            for layer in &rig.active_clips {
+                let Some(clip) = rig.animations.get(layer.clip_index) else {
+                    continue;
+                };
+                for ch in clip
+                    .channels
+                    .iter()
+                    .filter(|ch| ch.target_node == binding.node)
+                {
+                    blend_morph_channel(weights, ch, layer.time, layer.current_weight);
+                }
+            }
+            if let Some(scene) = scene.as_deref() {
+                scene.mix_face(owner, *token, &binding.spec.names, weights);
+            }
+        }
         let mut local_poses = evaluate_rig_blend_tree(rig);
 
         for ik in &ik_layers {
@@ -1494,6 +1647,8 @@ mod tests {
                 },
             ],
             joint_overrides: BTreeMap::new(),
+            morphs: Vec::new(),
+            vats_ref_id: None,
         };
 
         let poses = evaluate_rig_blend_tree(&rig);
@@ -1557,6 +1712,8 @@ mod tests {
             animations: Vec::new(),
             active_clips: Vec::new(),
             joint_overrides: BTreeMap::new(),
+            morphs: Vec::new(),
+            vats_ref_id: None,
         };
 
         // Target in Bevy world space: (1, 0, 1) -> in game space: to_game((1, 0, 1)) = [1, -1, 0].
@@ -1605,6 +1762,8 @@ mod tests {
             animations: Vec::new(),
             active_clips: Vec::new(),
             joint_overrides: BTreeMap::new(),
+            morphs: Vec::new(),
+            vats_ref_id: None,
         };
         rig.joint_overrides.insert(
             0,

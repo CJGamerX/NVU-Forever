@@ -173,7 +173,7 @@ pub(crate) fn add(app: &mut App) {
     if again {
         info!("rtgi entry: test aid {AGAIN_AID}: the first travel's visit is travelled into again while its room is solved");
     }
-    app.insert_resource(Entry { visits, worker: Worker::default(), link: link.clone(), budget, taken: None, again: again.then_some(None), travelled: None, mode: Mode::default(), fading: None, remove: None })
+    app.insert_resource(Entry { visits, worker: Worker::default(), link: link.clone(), budget, taken: None, again: again.then_some(None), travelled: None, mode: Mode::default(), fading: None, remove: None, shown: None })
         .add_systems(Last, (entry.before(nvf_play::loading::LoadingFinish), uncovered.after(nvf_play::loading::LoadingFinish)));
     // F8 and the debug line, a developer's: only in a build with the aids.
     if crate::dev_aids::ON {
@@ -212,6 +212,10 @@ struct Entry {
     /// its visit, whose request goes in [`uncovered`] once the screen has looked, where it is known
     /// whether the screen came down in this very frame ([`Entry::removal`]).
     remove: Option<Place>,
+    /// The admitted room's lost-room guard, from the worker's result until its volume was drawn in
+    /// steadily for [`lost::SHOWN_SECS`] ([`Entry::presented`]); dropped with the visit's stock light
+    /// or its end (#8069).
+    shown: Option<lost::UntilShown>,
 }
 
 impl Entry {
@@ -272,6 +276,9 @@ struct Solved {
     atlas: [u32; 3],
     fit: Fit,
     peak: u64,
+    /// The room noted for a device loss until its volume is drawn (lost.rs `UntilShown`, #8069);
+    /// none where the worker was stopped (its visit left, the give-up limit) as it ended.
+    shown: Option<lost::UntilShown>,
 }
 
 fn ms(d: Duration) -> f64 {
@@ -313,9 +320,9 @@ fn entry(
         // Another visit, a load or the exit: dropped without a word.
         Polled::Stale | Polled::Idle | Polled::Busy => {}
     }
-    let (capability, acked, ended) = {
+    let (capability, acked, ended, run) = {
         let s = e.link.lock();
-        (s.capability.clone(), s.acked, s.ended.clone())
+        (s.capability.clone(), s.acked, s.ended.clone(), s.run)
     };
     let loaded = streamer.as_deref().is_some_and(|s| s.settled && s.loaded.contains_key(&INTERIOR));
     let now = Instant::now();
@@ -344,7 +351,7 @@ fn entry(
                 if let Some(v) = before {
                     take_away(&mut commands, v.place);
                 }
-                (e.taken, e.fading, e.remove) = (None, None, None);
+                e.forgot();
             }
             Do::Warm(place) => commands.insert_resource(RtgiRequest::empty(place, WARM)),
             Do::Take(place, deadline) => {
@@ -375,6 +382,7 @@ fn entry(
             Do::Lit(_) | Do::Stock(..) | Do::Lifted(..) => e.conclude(&step, screen, &mut commands),
         }
     }
+    e.presented(run, ended.as_ref().map(|(place, _)| *place));
     e.fade(here, now, request.as_mut());
     tell(&e.visits, loading.as_deref_mut());
 }
@@ -541,6 +549,8 @@ impl Entry {
                 if let Some(t) = self.taken.as_mut() {
                     t.lit = Some((solved.points, solved.atlas, solved.fit.b, solved.fit.g, solved.peak));
                 }
+                // The room stays noted while its volume's first frames are drawn (#8069).
+                self.shown = solved.shown;
                 return;
             }
             Err(why) => why,
@@ -605,7 +615,7 @@ impl Entry {
                     Stocked::Emptied => empty_again(commands, v.place),
                     Stocked::Kept => {}
                 }
-                self.fading = None;
+                (self.fading, self.shown) = (None, None);
                 info!("{at}: refused, {why}; stock light for the visit; {way}; the screen held {held:.2} s for it");
             }
             Do::Lifted(_, why) => self.lifted_line(why),
@@ -632,6 +642,31 @@ impl Entry {
             Stocked::Emptied => empty_again(commands, place),
             Stocked::Kept => {}
         }
+    }
+
+    /// The visit left (`Do::Forget`): what was kept of it goes, its lost-room guard too (#8069).
+    fn forgot(&mut self) {
+        (self.taken, self.fading, self.remove, self.shown) = (None, None, None, None);
+    }
+
+    /// [design, #8069] The admitted room's lost-room guard ([`lost::UntilShown`]) let go once the
+    /// render world drew its visit's volume steadily for [`lost::SHOWN_SECS`] (`run`), with one
+    /// line; without one once the render world ended that visit's light (`ended`), which draws it no
+    /// more. Frames that stop coming keep it held: that is the point.
+    fn presented(&mut self, run: lost::Run, ended: Option<Place>) {
+        if self.shown.as_ref().is_some_and(|s| Some(s.place()) == ended) {
+            self.shown = None;
+            return;
+        }
+        let Some(shown) = self.shown.take_if(|s| s.shown(run)) else { return };
+        let place = shown.place();
+        let (frames, secs) = run.stretch(place).map_or((0, 0.0), |(n, d)| (n, d.as_secs_f64()));
+        info!(
+            "rtgi entry: {:08X} visit {}: its volume drawn in {frames} frames in a row; the lost-room guard let go ({secs:.1} s steady, no two frames more than {} s apart)",
+            place.cell,
+            place.travels,
+            lost::STALL.as_secs()
+        );
     }
 
     /// The screen let go while the room is still being solved: one line, with the worker's way so far.
@@ -851,7 +886,12 @@ fn solve(observed: Observed, here: Place, disk: &Disk, link: &Link, budget: &Bud
             }
         }
     }
-    Ok(Solved { request, points, atlas, fit, peak })
+    // The room stays noted past the queue's work, until its volume's first frames were drawn: the
+    // hang may come with them (#8069). Armed here, while `_on_gpu` is still held, so there is no gap;
+    // not for a worker stopped meanwhile (its visit left during the texture's making, the give-up
+    // limit), whose result is dropped as it is polled.
+    let shown = (!stop()).then(|| lost::until_shown(here));
+    Ok(Solved { request, points, atlas, fit, peak, shown })
 }
 
 #[cfg(test)]

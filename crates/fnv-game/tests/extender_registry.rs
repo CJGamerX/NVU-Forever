@@ -3,8 +3,8 @@
 //! `crates/fnv-game/data/extender_registry.tsv` lists every extender name and alias of
 //! the function catalogue (`schemas/script/functions.json`, family `extender`) that
 //! reaches a handler, with its owner (`fnv_game::nvse::extender_registry`). This test
-//! probes each catalogue name on an empty game (`fnv_game::nvse::probe_handler`, a call
-//! with no arguments on the player, as `reaches_handler` makes it) and fails when:
+//! probes each catalogue name on an empty game (`fnv_game::nvse::probe_handler`), retrying
+//! unresolved setters with arguments. It fails when:
 //! - a listed name reaches no handler any more, or another owner (an implementation was
 //!   dropped or moved: edit the list in the same change, so review sees it);
 //! - a name reaches a handler and is not listed (a new implementation: add it);
@@ -96,8 +96,9 @@ fn extender_registry_matches_what_the_code_answers() {
     // `nvse::call` jumps to a name's dispatcher; the ordered walk would give the same
     // answer only while no earlier dispatcher answers the name with other arguments.
     let order: BTreeMap<&str, usize> = nvse::dispatcher_names().enumerate().map(|(i, n)| (n, i)).collect();
-    let shapes: [&[XVal]; 4] = [
+    let shapes: [&[XVal]; 5] = [
         &[XVal::Num(1.0)],
+        &[XVal::Num(1.0), XVal::Num(2.0)],
         &[XVal::Str("someVar".into())],
         &[XVal::Ref(FormId::PLAYER_REF.0), XVal::Num(1.0)],
         &[XVal::Str("someVar".into()), XVal::Num(1.0), XVal::Ref(FormId::PLAYER_REF.0)],

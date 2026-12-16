@@ -21,6 +21,7 @@ const MAX_DOWNLOAD: u64 = 32 * 1024 * 1024;
 /// `capabilities::tokens`). The index schema lists the same ones: a test here compares these
 /// with it, and one in fnv-codemod compares it with the game.
 const APIS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1", "0.4"];
+const SCRIPT_APIS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1", "0.4"];
 
 const PERMISSIONS: &[(&str, &str)] = &[
     ("game.read", "Reads the game world"),
@@ -46,6 +47,7 @@ const PERMISSIONS: &[(&str, &str)] = &[
     ("ai.control", "Directs characters and companions"),
     ("dialogue.write", "Adds dialogue"),
     ("vehicles.control", "Adds vehicles"),
+    ("net.sync", "Syncs code-mod messages and state in co-op"),
     ("world.build", "Builds interiors, doors and terrain"),
     ("render.rtt", "Adds cameras that draw onto surfaces"),
     ("render.material", "Changes how surfaces look"),
@@ -55,11 +57,17 @@ const PERMISSIONS: &[(&str, &str)] = &[
     ("ui.menus", "Opens its own menus"),
     ("world.sim", "Runs characters and sound zones out of sight"),
     ("render.shader", "Applies effects to the whole screen"),
+    ("assets.preload", "Preloads models and audio assets"),
+    ("audio.control", "Controls sound mixing, filters and reverb"),
     ("anim.pose", "Animates characters in place of the game"),
     ("anim.movement", "Moves characters in place of the game"),
     ("physics.rig", "Drives characters' bodies with physics"),
     ("debug.draw", "Draws debug shapes (development only)"),
     ("anim.assets", "Reads its own animation files"),
+    ("audio.radio", "Adds Pip-Boy radio stations and adaptive music"),
+    ("combat.vats", "Adds custom VATS weakpoints"),
+    ("camera.cinematic", "Plays scripted camera cutscenes"),
+    ("world.destruct", "Makes props destructible with physics debris"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,7 +290,14 @@ struct ManifestInfo {
     name: String,
     version: String,
     api: String,
-    component: String,
+    /// The Wasm component, for compiled mods. Script mods have none (`scripts` instead).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    component: Option<String>,
+    /// `luau` or `script-host` for script mods; absent (compiled) or `wasm` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    scripts: Vec<String>,
     description: String,
     authors: Vec<String>,
     license: String,
@@ -290,8 +305,25 @@ struct ManifestInfo {
     function_prefix: String,
     #[serde(default)]
     permissions: BTreeSet<String>,
+    #[serde(
+        default,
+        rename = "script-permissions",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    script_permissions: BTreeSet<String>,
     #[serde(default)]
     limits: Limits,
+}
+
+impl ManifestInfo {
+    /// The form a catalog entry and a package's manifest are compared in: an absent `runtime`
+    /// and `runtime = "wasm"` mean the same (the source template leaves it out).
+    fn compared(&self) -> Self {
+        Self {
+            runtime: self.runtime.clone().filter(|r| r != "wasm"),
+            ..self.clone()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -302,7 +334,6 @@ struct Manifest {
     info: ManifestInfo,
     #[serde(default)]
     load: Load,
-    runtime: Option<String>,
     #[serde(default)]
     dependencies: BTreeMap<String, Dependency>,
 }
@@ -337,6 +368,38 @@ enum Dependency {
     },
 }
 
+/// A release is compiled (a `component`, nothing script-shaped) or a script mod (a Luau
+/// `runtime` and `scripts`, no component), checked by the game's package rules
+/// (`fnv_codemod::Manifest::parse`): script-permissions are a subset of permissions, paths are
+/// safe relative Luau paths, and duplicates are refused without regard to case. Any other
+/// runtime (`js` included) is refused. The API a script mod asks for is `unsupported`'s, so one
+/// this build can't run stops only its own release.
+fn kind_valid(info: &ManifestInfo) -> bool {
+    match info.runtime.as_deref() {
+        None | Some("wasm") => {
+            info.component
+                .as_deref()
+                .is_some_and(|c| install::component_path(c).is_some())
+                && info.scripts.is_empty()
+                && info.script_permissions.is_empty()
+        }
+        Some("luau") | Some("script-host") => {
+            info.component.is_none()
+                && (1..=32).contains(&info.scripts.len())
+                && info.scripts.iter().all(|s| install::safe_script_path(s))
+                && info
+                    .scripts
+                    .iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    == info.scripts.len()
+                && info.script_permissions.is_subset(&info.permissions)
+        }
+        Some(_) => false,
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Release {
@@ -367,6 +430,22 @@ impl Release {
                 APIS.join(", ")
             ));
         }
+        if matches!(self.info.runtime.as_deref(), Some("luau" | "script-host"))
+            && !SCRIPT_APIS.contains(&self.info.api.as_str())
+        {
+            return Some(format!(
+                "The game can't run script mods with code-mod API {}. It supports {} for scripts.",
+                self.info.api,
+                SCRIPT_APIS.join(", ")
+            ));
+        }
+        if matches!(self.info.runtime.as_deref(), Some("luau" | "script-host"))
+            && self.info.permissions.union(&self.info.script_permissions).any(|p| {
+                matches!(p.as_str(), "anim.pose" | "anim.movement" | "physics.rig" | "debug.draw" | "anim.assets")
+            })
+        {
+            return Some("Motion-tier permissions require a compiled Wasm component.".into());
+        }
         let unknown: Vec<_> = self.unknown_permissions().collect();
         (!unknown.is_empty()).then(|| {
             format!(
@@ -379,7 +458,7 @@ impl Release {
     fn unknown_permissions(&self) -> impl Iterator<Item = &str> {
         self.info
             .permissions
-            .iter()
+            .union(&self.info.script_permissions)
             .map(String::as_str)
             .filter(|p| !PERMISSIONS.iter().any(|(token, _)| p == token))
     }
@@ -401,8 +480,9 @@ impl Release {
             || info.authors.is_empty()
             || info.authors.iter().any(|s| s.trim().is_empty())
             || !valid_prefix
-            || install::component_path(&info.component).is_none()
+            || !kind_valid(info)
             || !info.permissions.iter().all(|p| permission_syntax(p))
+            || !info.script_permissions.iter().all(|p| permission_syntax(p))
             || self
                 .requires
                 .iter()
@@ -434,16 +514,73 @@ struct Entry {
     previous_versions: Vec<Release>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug)]
 struct Catalog {
+    source_id: String,
+    name: String,
+    repo: Repo,
+    generated_at: String,
+    mods: Vec<Entry>,
+    /// IDs of entries that use something this build doesn't know. They can be listed but never
+    /// installed: a field this build doesn't know may be a safety rule it can't enforce.
+    unreadable: Vec<String>,
+}
+
+/// The index as written, entries still raw so one entry this build can't read can't spoil the rest.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCatalog {
     schema_version: u32,
     source_id: String,
     name: String,
     repo: Repo,
     homepage: String,
     generated_at: String,
-    mods: Vec<Entry>,
+    mods: Vec<serde_json::Value>,
+}
+
+/// What this build knows of an index entry. `the_launcher_knows_every_field_of_the_schema`
+/// holds these to the schema.
+const ENTRY_FIELDS: &[&str] = &["id", "previous_versions"];
+const RELEASE_FIELDS: &[&str] = &[
+    "name", "version", "api", "component", "runtime", "scripts", "description", "authors",
+    "license", "function-prefix", "permissions", "script-permissions", "limits", "requires",
+    "after", "plugins", "tier", "tag", "download_url", "sha256", "size_bytes", "changelog",
+];
+const REQUIREMENT_FIELDS: &[&str] = &["id", "version"];
+const LIMIT_FIELDS: &[&str] = &["memory-mb", "motion-workers"];
+
+/// Shown for an entry this build can't read; it doesn't promise that updating helps.
+const UNREADABLE: &str = "This entry uses something this NVForever doesn't understand.";
+
+type Fields = serde_json::Map<String, serde_json::Value>;
+
+fn outside(value: &serde_json::Value, known: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|o| o.keys().any(|k| !known.contains(&k.as_str())))
+}
+
+/// Whether a release (or an entry, which holds its current release) has a field this build doesn't know.
+fn release_is_newer(fields: &Fields, own: &[&str]) -> bool {
+    fields.iter().any(|(key, value)| match key.as_str() {
+        "requires" => value
+            .as_array()
+            .is_some_and(|a| a.iter().any(|r| outside(r, REQUIREMENT_FIELDS))),
+        "limits" => outside(value, LIMIT_FIELDS),
+        key => !RELEASE_FIELDS.contains(&key) && !own.contains(&key),
+    })
+}
+
+fn entry_is_newer(fields: &Fields) -> bool {
+    release_is_newer(fields, ENTRY_FIELDS)
+        || fields
+            .get("previous_versions")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|old| {
+                old.iter()
+                    .any(|r| r.as_object().is_some_and(|f| release_is_newer(f, &[])))
+            })
 }
 
 impl Catalog {
@@ -451,26 +588,54 @@ impl Catalog {
         if bytes.len() as u64 > MAX_METADATA {
             return Err("Code-mod index exceeds its size limit.".into());
         }
-        let catalog: Self =
+        let raw: RawCatalog =
             serde_json::from_slice(bytes).map_err(|e| format!("Invalid code-mod index: {e}"))?;
-        if catalog.schema_version != 1
-            || !catalog.repo.matches(source)
-            || !valid_id(&catalog.source_id)
-            || catalog.name.trim().is_empty()
-            || !valid_timestamp(&catalog.generated_at)
-            || https_uri(&catalog.homepage).is_none()
+        if raw.schema_version != 1
+            || !raw.repo.matches(source)
+            || !valid_id(&raw.source_id)
+            || raw.name.trim().is_empty()
+            || !valid_timestamp(&raw.generated_at)
+            || https_uri(&raw.homepage).is_none()
         {
             return Err(
                 "Unsupported index version, repository mismatch, or invalid source metadata."
                     .into(),
             );
         }
+        // An entry with a field this build doesn't know is set aside by its ID. Anything else
+        // wrong with an entry (a bad hash, a foreign URL, a missing field) still rejects the source.
+        let mut mods = Vec::new();
+        let mut unreadable = Vec::new();
         let mut ids = BTreeSet::new();
+        for value in raw.mods {
+            let id = value
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| valid_id(id))
+                .map(str::to_string)
+                .ok_or("Invalid or missing mod ID in the code-mod index.")?;
+            if !ids.insert(id.clone()) {
+                return Err(format!("Invalid or duplicate mod ID: {id}"));
+            }
+            if value.as_object().is_some_and(entry_is_newer) {
+                unreadable.push(id);
+            } else {
+                mods.push(
+                    serde_json::from_value::<Entry>(value)
+                        .map_err(|e| format!("Invalid code-mod index: {e}"))?,
+                );
+            }
+        }
+        let catalog = Self {
+            source_id: raw.source_id,
+            name: raw.name,
+            repo: raw.repo,
+            generated_at: raw.generated_at,
+            mods,
+            unreadable,
+        };
         let mut assets = BTreeSet::new();
         for entry in &catalog.mods {
-            if !valid_id(&entry.id) || !ids.insert(&entry.id) {
-                return Err(format!("Invalid or duplicate mod ID: {}", entry.id));
-            }
             let mut versions = BTreeSet::new();
             for release in std::iter::once(&entry.current).chain(&entry.previous_versions) {
                 release.validate(&catalog.repo)?;

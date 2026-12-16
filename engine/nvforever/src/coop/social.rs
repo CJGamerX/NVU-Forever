@@ -11,6 +11,8 @@
 //!   (module tests). A duel's or a trade's messages must name one the host saw begin
 //!   ([`Open`]: the invitations it let through and its own).
 //! - [`EmoteBounds`]: a guest's state names an emote of this build's catalog.
+//! - Chat ([`ChatPart`]): a guest's parts are the host's alone, never relayed; the host's game
+//!   sends each player its own copy of a message, the action's table naming that player.
 //!
 //! Log lines: `co-op actions: …` (a refused send, the first of each game heard).
 
@@ -21,7 +23,8 @@ use nvf_coop::guard::{Ctx, Rate, Reason, Rule, Subject, Verdict};
 use nvf_coop::net::MAX_GUESTS;
 use nvf_play::coop_social::duel::DELAY_MS;
 use nvf_play::coop_social::trade::{cost, PRICE_MAX};
-use nvf_play::coop_social::wire::Msg;
+use nvf_coop::repl::ItemData;
+use nvf_play::coop_social::wire::{Data, Msg, Units};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -46,7 +49,14 @@ pub(super) struct Open(Arc<Mutex<OpenInner>>, Arc<AtomicBool>, Arc<AtomicU32>);
 struct OpenInner {
     sessions: VecDeque<(u16, u8, u8)>,
     invited_at: BTreeMap<u8, Instant>,
+    /// The trade buys let through, (session nonce, buyer, deal), the newest
+    /// [`DEALS_KEPT`]: a deal passes once.
+    deals: VecDeque<(u16, u8, u32)>,
 }
+
+/// How many trade deals the host remembers [design: as many as the owner does, per
+/// session of one inviter's two at a time, with room].
+const DEALS_KEPT: usize = 1024;
 
 /// How many duels and trades the host remembers for each inviter [design: a duel and a
 /// trade at once; the players are few ([`MAX_GUESTS`]), so the whole is bounded too].
@@ -101,6 +111,16 @@ impl Open {
         }
     }
 
+    /// Player `id` left or joined: its duels and trades are over, and its deals with them
+    /// (a guest that comes back counts its nonces and deals from the start again, so its
+    /// first buys are not the old ones'), and its invitation clock starts again.
+    pub(super) fn forget(&self, id: u8) {
+        let mut o = self.lock();
+        o.sessions.retain(|e| e.1 != id && e.2 != id);
+        o.deals.retain(|d| d.1 != id);
+        o.invited_at.remove(&id);
+    }
+
     /// `a` and `b` are the two players of the session `nonce`.
     fn between(&self, nonce: u16, a: u8, b: u8) -> bool {
         self.lock().sessions.iter().any(|&(n, x, y)| n == nonce && ((x, y) == (a, b) || (x, y) == (b, a)))
@@ -109,6 +129,21 @@ impl Open {
     /// `a` is one of the session's players.
     fn with(&self, nonce: u16, a: u8) -> bool {
         self.lock().sessions.iter().any(|&(n, x, y)| n == nonce && (x == a || y == a))
+    }
+
+    /// The buy `deal` of session `nonce` by `from` passes: once (a resent or replayed buy
+    /// is the host's to drop, before it reaches the owner).
+    fn deal_once(&self, nonce: u16, from: u8, deal: u32) -> bool {
+        let mut o = self.lock();
+        if o.deals.contains(&(nonce, from, deal)) {
+            return false;
+        }
+        o.deals.push_back((nonce, from, deal));
+        // The oldest go first.
+        while o.deals.len() > DEALS_KEPT {
+            o.deals.pop_front();
+        }
+        true
     }
 
     /// `by` may invite now (and is counted as having invited): at most one a [`INVITE_GAP`].
@@ -168,15 +203,28 @@ impl GameRule for Social {
         if !known {
             return Verdict::Drop(Reason::Rule("social: no such duel or trade"));
         }
+        // A buy passes once: its deal is the buyer's number for it (0 is none).
+        if let Msg::TradeBuy { deal, .. } = m {
+            if deal == 0 || !self.0.deal_once(nonce, from, deal) {
+                return Verdict::Drop(Reason::Rule("social: a trade deal that was heard before"));
+            }
+        }
         let item_ok = |item: u32| ctx.forms.is_none_or(|f| f.item(item));
+        // What a line or a sale names of an item's units and data: in bounds, and what that
+        // item can have (mods only in its own slots).
+        let units_ok = |item: u32, u: &Units| u.in_bounds() && ctx.forms.is_none_or(|f| f.item_data(item, &ItemData { condition: u.at, mods: u.mods, ..Default::default() }));
+        let data_ok = |item: u32, d: &Data| d.in_bounds() && ctx.forms.is_none_or(|f| f.item_data(item, &ItemData { condition: d.condition, mods: d.mods, magazine: d.magazine, owner: d.owner }));
         // A price is 1 to PRICE_MAX (a price of 0 is the owner declining); what a count of
         // them costs fits in the caps a player holds (`trade::cost`).
-        let priced = |item: u32, count: u16, each: u32| count >= 1 && (1..=PRICE_MAX).contains(&each) && cost(each, count).is_some() && item_ok(item);
+        let priced = |item: u32, units: &Units, count: u16, each: u32| count >= 1 && (1..=PRICE_MAX).contains(&each) && cost(each, count).is_some() && item_ok(item) && units_ok(item, units);
         let in_bounds = match m {
-            Msg::TradeStock { items, .. } => items.iter().all(|&(item, count)| count >= 1 && item_ok(item)),
-            Msg::TradeRequest { item, count, .. } => count >= 1 && item_ok(item),
-            Msg::TradePrice { item, each, .. } => each <= PRICE_MAX && item_ok(item),
-            Msg::TradeBuy { item, count, each, .. } | Msg::TradeSold { item, count, each, .. } | Msg::TradeRefused { item, count, each, .. } => priced(item, count, each),
+            Msg::TradeStock { items, .. } => items.iter().all(|(item, units, count)| *count >= 1 && item_ok(*item) && units_ok(*item, units)),
+            // (a count of 0 withdraws the request)
+            Msg::TradeRequest { item, units, .. } => item_ok(item) && units_ok(item, &units),
+            Msg::TradePrice { item, units, each, .. } => each <= PRICE_MAX && item_ok(item) && units_ok(item, &units),
+            Msg::TradeBuy { item, units, count, each, .. } | Msg::TradeRefused { item, units, count, each, .. } => priced(item, &units, count, each),
+            // The units a sale hands over add up to what was bought, each in bounds.
+            Msg::TradeSold { item, units, count, each, groups, .. } => priced(item, &units, count, each) && groups.iter().map(|g| u32::from(g.1)).sum::<u32>() == u32::from(count) && groups.iter().all(|(d, n)| *n >= 1 && data_ok(item, d)),
             Msg::DuelFreeze { delay_ms, .. } => (DELAY_MS.0..=DELAY_MS.1).contains(&delay_ms),
             Msg::DuelOver { winner, .. } => winner == from || winner == to || winner == u8::MAX, // 255: nobody
             Msg::Thrown { velocity, .. } => velocity.iter().all(|v| v.abs() <= THROW_MAX),
@@ -288,9 +336,36 @@ impl GameRule for Party {
                 Some(forms) if !forms.actor(actor) && actor >> 24 != 0xFF => Verdict::Drop(Reason::Rule("party: not a placed actor")),
                 _ => Verdict::Accept,
             },
-            Some(Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. }) => Verdict::Accept,
-            Some(Msg::Reply { .. }) => Verdict::Drop(Reason::HostOnly),
+            Some(Msg::Activate { reference, .. }) => {
+                if reference == 0 {
+                    Verdict::Drop(Reason::Bounds)
+                } else {
+                    Verdict::Accept
+                }
+            }
+            Some(Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. } | Msg::Button { .. }) => Verdict::Accept,
+            Some(Msg::Reply { .. } | Msg::MenuReply { .. }) => Verdict::Drop(Reason::HostOnly),
             None => Verdict::Drop(Reason::Rule("party: unreadable")),
+        }
+    }
+}
+
+/// A guest's chat message part (`nvf_play::coop_chat`): one that parses, of a kind a guest
+/// sends (an overheard whisper is the host's to make), a public one for everyone and a
+/// whisper for the other player it names, never the sender. The host's game puts the parts
+/// together, cleans and cuts the text at the lobby's limit and keeps each sender's message
+/// budget (`nvf_play::coop_chat::HostChat`); this is the parse and the names [design, #8124].
+struct ChatPart;
+
+impl GameRule for ChatPart {
+    fn check(&self, _: &Ctx, from: u8, table: u32, blob: &[u8]) -> Verdict {
+        use nvf_play::coop_chat::{Kind, Part};
+        let Some(p) = Part::decode(blob) else { return Verdict::Drop(Reason::Rule("chat: unreadable")) };
+        match p.kind {
+            Kind::Overheard => Verdict::Drop(Reason::HostOnly),
+            Kind::Public if table != game::EVERYONE => Verdict::Drop(Reason::Rule("chat: a public message for one player")),
+            Kind::Whisper if table != u32::from(p.other) || !a_player(table) || table == u32::from(from) => Verdict::Drop(Reason::Rule("chat: a whisper for no other player")),
+            _ => Verdict::Accept,
         }
     }
 }
@@ -414,6 +489,9 @@ pub(super) fn host_rules(open: Open) -> Actions {
     // [design: the count of taps goes every 0.08 s while tapping and again every few seconds; a
     // seat, a leave and a call for the opponent are a few a minute.]
     a.register(game::ARMWRESTLE, Rate { burst: 20.0, per_sec: 14.0 }, Box::new(super::arm::ArmWrestle::new(open)));
+    // [design: a message is one part, or up to 45 for the longest; the host's game keeps the
+    // message budget (`nvf_play::coop_chat::SPAM_BURST`), this bounds the parts.]
+    a.register(game::CHAT, Rate { burst: 48.0, per_sec: 24.0 }, Box::new(ChatPart));
     a
 }
 
@@ -433,8 +511,18 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     let host = link.is_host();
     let names = coop.peers.iter().map(|(&id, p)| (id, label(id, &p.name))).chain(me.map(|id| (id, coop.name.clone()))).collect();
     let on = me.is_some();
-    if tables.on != on || tables.me != me || tables.host != host || tables.names != names {
-        (tables.on, tables.me, tables.host, tables.names) = (on, me, host, names);
+    let chat = on && link.supports_peer(0, nvf_coop::net::CHAT_FEATURE);
+    let mut chat_peers: Vec<u8> = if host && chat {
+        std::iter::once(0)
+            .chain(coop.peers.keys().copied().filter(|&id| link.supports_peer(id, nvf_coop::net::CHAT_FEATURE)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    chat_peers.sort_unstable();
+    chat_peers.dedup();
+    if tables.on != on || tables.me != me || tables.host != host || tables.names != names || tables.chat != chat || tables.chat_peers != chat_peers {
+        (tables.on, tables.me, tables.host, tables.names, tables.chat, tables.chat_peers) = (on, me, host, names, chat, chat_peers);
     }
     // The guests' actors in this world, for the host's party-mode reach checks.
     let actors: std::collections::HashMap<u8, u32> = if host { coop.peers.iter().filter_map(|(&id, p)| Some((id, p.actor?.0))).collect() } else { Default::default() };
@@ -460,23 +548,36 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
                 coop.social_open.invited(nonce, from, table as u8);
             }
         }
+        if g == game::CHAT && !chat {
+            continue;
+        }
         let Some(item) = (Action { game: g, from, table, blob }).encode() else {
             warn!("co-op actions: an action of game {g} is too long to send");
             continue;
         };
-        // A party-mode answer is for the one guest it names (its items are its own).
-        let to = (host && g == game::PARTY).then(|| u8::try_from(table).ok()).flatten();
+        // A party-mode answer is for the one guest it names (its items are its own), and so
+        // is a chat part: the host sends each negotiated player its own copy (`nvf_play::coop_chat`).
+        let to = (host && (g == game::PARTY || g == game::CHAT)).then(|| u8::try_from(table).ok()).flatten();
+        if host && g == game::CHAT && !to.is_some_and(|target| link.supports_peer(target, nvf_coop::net::CHAT_FEATURE)) {
+            continue;
+        }
         if !link.send_reliable(to, item) {
             warn!("co-op actions: the stream refused an action of game {g} (full)");
         }
     }
     for (id, item) in inbox {
         let Some(a) = Action::decode(&item) else { continue };
+        if a.game == game::CHAT {
+            let sender = if host { id } else { 0 };
+            if !link.supports_peer(sender, nvf_coop::net::CHAT_FEATURE) {
+                continue;
+            }
+        }
         let a = if host {
             // Admitted by the guard already; to the other guests, the sender stamped.
             let a = action::relay(id, a);
-            // A guest's party-mode request is the host's alone to take.
-            if let Some(item) = a.encode().filter(|_| a.game != game::PARTY) {
+            // A guest's party-mode request and chat parts are the host's alone to take.
+            if let Some(item) = a.encode().filter(|_| a.game != game::PARTY && a.game != game::CHAT) {
                 for &guest in coop.peers.keys().filter(|&&g| g != id && g != 0) {
                     if !link.send_reliable(Some(guest), item.clone()) {
                         warn!("co-op actions: player {}'s stream refused a relayed action (full)", guest + 1);
@@ -498,6 +599,9 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plain units: no condition, no mods.
+    const P: Units = Units { at: None, mods: 0 };
     use nvf_coop::net::{EmoteState, Place, PlayerState};
     use nvf_play::coop_social::wire::Kind;
 
@@ -547,7 +651,7 @@ mod tests {
         assert_eq!(check(&acts, 2, game::SOCIAL, 1, Msg::Invite { kind: Kind::Trade, nonce }.encode(), now), Verdict::Accept);
         assert_eq!(check(&acts, 1, game::SOCIAL, 2, answer.clone(), now), Verdict::Accept, "the invited answers");
         assert_eq!(check(&acts, 3, game::SOCIAL, 2, answer, now), NO_SUCH, "a third player cannot");
-        assert_eq!(check(&acts, 2, game::SOCIAL, 1, Msg::TradeRequest { nonce, item: 0xF, count: 1 }.encode(), now), Verdict::Accept);
+        assert_eq!(check(&acts, 2, game::SOCIAL, 1, Msg::TradeRequest { nonce, item: 0xF, units: Units::default(), count: 1 }.encode(), now), Verdict::Accept);
         assert_eq!(check(&acts, 3, game::SOCIAL, 1, Msg::Quit { nonce }.encode(), now), NO_SUCH);
         // The host's own invitation (`pump` records it).
         open.invited(5, 0, 3);
@@ -562,6 +666,120 @@ mod tests {
         assert_eq!(check(&acts, 5, game::SOCIAL, 4, Msg::Quit { nonce: 100 }.encode(), now), NO_SUCH, "the spammer's oldest are gone");
         assert_eq!(check(&acts, 5, game::SOCIAL, 4, Msg::Quit { nonce: 299 }.encode(), now), Verdict::Accept, "its newest stay");
         assert_eq!(open.lock().sessions.iter().filter(|e| e.1 == 4).count(), OPEN_PER_INVITER);
+    }
+
+    #[test]
+    fn a_trade_buy_passes_the_host_once() {
+        let open = Open::default();
+        let acts = host_rules(open.clone());
+        let now = Instant::now();
+        let nonce = 1 << 12 | 3;
+        open.invited(nonce, 1, 2);
+        let n = std::cell::Cell::new(0u64);
+        let ok = |from: u8, to: u32, m: Msg| {
+            n.set(n.get() + 1);
+            check_forms(&acts, from, game::SOCIAL, to, m.encode(), now + Duration::from_secs(n.get()))
+        };
+        let buy = |deal| Msg::TradeBuy { nonce, deal, item: 0x100, units: Units::default(), count: 2, each: 10 };
+        let replay = Verdict::Drop(Reason::Rule("social: a trade deal that was heard before"));
+        assert_eq!(ok(1, 2, buy(7)), Verdict::Accept);
+        assert_eq!(ok(1, 2, buy(7)), replay, "the same buy again is not passed on");
+        assert_eq!(ok(1, 2, buy(7)), replay, "nor a third time");
+        assert_eq!(ok(1, 2, buy(8)), Verdict::Accept, "the next deal is its own");
+        assert_eq!(ok(1, 2, buy(0)), replay, "no deal number: no buy");
+        // Another buyer's deal 7 of another session is another deal.
+        open.invited(2 << 12 | 1, 2, 1);
+        assert_eq!(ok(2, 1, Msg::TradeBuy { nonce: 2 << 12 | 1, deal: 7, item: 0x100, units: Units::default(), count: 2, each: 10 }), Verdict::Accept);
+    }
+
+    #[test]
+    fn a_guest_that_comes_back_buys_again_under_its_restarted_nonces_and_deals() {
+        let open = Open::default();
+        let acts = host_rules(open.clone());
+        let now = Instant::now();
+        let nonce = 1 << 12 | 3;
+        let n = std::cell::Cell::new(0u64);
+        let ok = |m: Msg| {
+            n.set(n.get() + 1);
+            check_forms(&acts, 1, game::SOCIAL, 2, m.encode(), now + Duration::from_secs(n.get()))
+        };
+        let buy = |deal| Msg::TradeBuy { nonce, deal, item: 0x100, units: Units::default(), count: 2, each: 10 };
+        let replay = Verdict::Drop(Reason::Rule("social: a trade deal that was heard before"));
+        open.invited(nonce, 1, 2);
+        assert_eq!(ok(buy(1)), Verdict::Accept);
+        // The same session invited again (a repeated invitation): its deals stay.
+        open.invited(nonce, 1, 2);
+        assert_eq!(ok(buy(1)), replay, "a repeated invitation does not forget the deal");
+        // The guest left co-op and came back: the host's leave handling forgets it (the
+        // same call `Event::Left` and `Event::Joined` make), and its counters start again
+        // at the same nonce and deal 1.
+        crate::coop::forget_player(&open, 1);
+        open.invited(nonce, 1, 2);
+        assert_eq!(ok(buy(1)), Verdict::Accept, "the first buy of the new session passes");
+        assert_eq!(ok(buy(1)), replay, "and still only once");
+        // A guest whose game crashed and came back within the grace keeps its slot: the
+        // host sees a Hello with a new token (`Event::Restarted`), which also forgets it.
+        let hello = nvf_coop::net::Event::Restarted { id: 1 };
+        let id = crate::coop::guest_started_over(&hello, true).expect("a restarted game starts the guest over");
+        // A known token's Hello (the host was silent a while) does not: the session goes on.
+        assert_eq!(crate::coop::guest_started_over(&nvf_coop::net::Event::RelReset { id: 1 }, true), None);
+        crate::coop::forget_player(&open, id);
+        open.invited(nonce, 1, 2);
+        assert_eq!(ok(buy(1)), Verdict::Accept, "the restarted guest's first buy passes");
+        assert_eq!(crate::coop::guest_started_over(&hello, false), None, "a guest's own game forgets nothing");
+        assert_eq!(crate::coop::guest_started_over(&nvf_coop::net::Event::Restarted { id: 0 }, true), None, "the host's stream is not a guest");
+    }
+
+    #[test]
+    fn the_hosts_deal_memory_forgets_the_oldest_first() {
+        let open = Open::default();
+        for deal in 1..=(DEALS_KEPT as u32 + 10) {
+            assert!(open.deal_once(1 << 12 | 1, 1, deal));
+        }
+        assert_eq!(open.lock().deals.len(), DEALS_KEPT);
+        assert!(open.deal_once(1 << 12 | 1, 1, 1), "the oldest was forgotten");
+        assert!(!open.deal_once(1 << 12 | 1, 1, DEALS_KEPT as u32 + 10), "the newest is remembered");
+    }
+
+    #[test]
+    fn a_trades_units_and_what_a_sale_hands_over_are_bounded() {
+        let open = Open::default();
+        let acts = host_rules(open.clone());
+        let now = Instant::now();
+        let nonce = 1 << 12 | 3;
+        open.invited(nonce, 1, 2);
+        let n = std::cell::Cell::new(0u64);
+        let ok = |m: Msg| {
+            n.set(n.get() + 1);
+            check_forms(&acts, 1, game::SOCIAL, 2, m.encode(), now + Duration::from_secs(n.get()))
+        };
+        let refused = Verdict::Drop(Reason::Bounds);
+        let worn = Units { at: Some(0.37), mods: 1 };
+        // A damaged weapon with a mod it has: listed, asked for, priced, bought.
+        assert_eq!(ok(Msg::TradeStock { nonce, page: 0, pages: 1, items: vec![(0x101, worn, 1), (0x101, Units { at: Some(1.0), mods: 0 }, 2)] }), Verdict::Accept);
+        assert_eq!(ok(Msg::TradeRequest { nonce, item: 0x101, units: worn, count: 1 }), Verdict::Accept);
+        assert_eq!(ok(Msg::TradeBuy { nonce, deal: 1, item: 0x101, units: worn, count: 1, each: 40 }), Verdict::Accept);
+        // A condition past full or below none, a mod slot that does not exist, a mod the
+        // weapon does not have: refused, in a line, an ask, a price and a buy.
+        for (i, bad) in [Units { at: Some(1.5), mods: 0 }, Units { at: Some(-0.2), mods: 0 }, Units { at: None, mods: 4 }].into_iter().enumerate() {
+            assert_eq!(ok(Msg::TradeStock { nonce, page: 0, pages: 1, items: vec![(0x101, bad, 1)] }), refused, "{bad:?}");
+            assert_eq!(ok(Msg::TradeRequest { nonce, item: 0x101, units: bad, count: 1 }), refused, "{bad:?}");
+            assert_eq!(ok(Msg::TradePrice { nonce, item: 0x101, units: bad, each: 5 }), refused, "{bad:?}");
+            assert_eq!(ok(Msg::TradeBuy { nonce, deal: 2 + i as u32, item: 0x101, units: bad, count: 1, each: 5 }), refused, "{bad:?}");
+        }
+        assert_eq!(ok(Msg::TradeRequest { nonce, item: 0x100, units: Units { at: None, mods: 1 }, count: 1 }), refused, "an item with no mod slot");
+        // What a sale hands over: groups that add up to the count, each in bounds and
+        // fitting the item.
+        let sold = |count: u16, groups: Vec<(Data, u16)>| Msg::TradeSold { nonce, deal: 1, item: 0x101, units: worn, count, each: 40, groups };
+        let data = Data { condition: Some(0.37), mods: 1, magazine: Some(6), owner: Some(0x14) };
+        assert_eq!(ok(sold(3, vec![(data, 1), (Data { magazine: Some(0), ..data }, 2)])), Verdict::Accept);
+        assert_eq!(ok(sold(3, vec![(data, 1), (data, 1)])), refused, "fewer than bought");
+        assert_eq!(ok(sold(1, vec![(data, 1), (data, 1)])), refused, "more than bought");
+        assert_eq!(ok(sold(1, vec![(Data { condition: Some(2.0), ..data }, 1)])), refused, "a condition past full");
+        assert_eq!(ok(sold(1, vec![(Data { mods: 4, ..data }, 1)])), refused, "a mod the weapon does not have");
+        assert_eq!(ok(sold(1, vec![(Data { magazine: Some(Data::MAGAZINE_MAX + 1), ..data }, 1)])), refused, "a magazine past any clip");
+        assert_eq!(ok(sold(1, vec![(Data { owner: Some(0xBAD), ..data }, 1)])), refused, "an owner the host does not know");
+        assert_eq!(ok(sold(1, vec![])), refused, "no units at all");
     }
 
     fn answer_to(nonce: u16) -> Vec<u8> {
@@ -583,6 +801,10 @@ mod tests {
         }
         fn item(&self, form: u32) -> bool {
             (0x100..0x200).contains(&form) || form == 0xF
+        }
+        /// Item 0x101 has its first two mod slots; no other has any.
+        fn item_data(&self, form: u32, data: &ItemData) -> bool {
+            data.mods & !(if form == 0x101 { 0b011 } else { 0 }) == 0 && data.owner.is_none_or(|o| o != 0xBAD)
         }
         fn caravan_card(&self, form: u32) -> bool {
             (0x300..0x400).contains(&form)
@@ -613,32 +835,38 @@ mod tests {
         };
         let refused = Verdict::Drop(Reason::Bounds);
         // Stock: items a player can hold, each at least one.
-        assert_eq!(ok(Msg::TradeStock { nonce, page: 0, pages: 1, items: vec![(0x100, 3), (0xF, 40)] }), Verdict::Accept);
-        assert_eq!(ok(Msg::TradeStock { nonce, page: 0, pages: 1, items: vec![(0x100, 0)] }), refused, "none of it");
-        assert_eq!(ok(Msg::TradeStock { nonce, page: 0, pages: 1, items: vec![(0x100, 1), (0x9999, 1)] }), refused, "not an item");
+        assert_eq!(ok(Msg::TradeStock { nonce, page: 0, pages: 1, items: vec![(0x100, P, 3), (0xF, P, 40)] }), Verdict::Accept);
+        assert_eq!(ok(Msg::TradeStock { nonce, page: 0, pages: 1, items: vec![(0x100, P, 0)] }), refused, "none of it");
+        assert_eq!(ok(Msg::TradeStock { nonce, page: 0, pages: 1, items: vec![(0x100, P, 1), (0x9999, P, 1)] }), refused, "not an item");
         // A request.
-        assert_eq!(ok(Msg::TradeRequest { nonce, item: 0x100, count: 1 }), Verdict::Accept);
-        assert_eq!(ok(Msg::TradeRequest { nonce, item: 0x100, count: 0 }), refused);
-        assert_eq!(ok(Msg::TradeRequest { nonce, item: 0x9999, count: 1 }), refused);
+        assert_eq!(ok(Msg::TradeRequest { nonce, item: 0x100, units: P, count: 1 }), Verdict::Accept);
+        assert_eq!(ok(Msg::TradeRequest { nonce, item: 0x100, units: P, count: 0 }), Verdict::Accept, "a request withdrawn");
+        assert_eq!(ok(Msg::TradeRequest { nonce, item: 0x9999, units: P, count: 1 }), refused);
         // A price: 0 declines, over PRICE_MAX is refused.
-        assert_eq!(ok(Msg::TradePrice { nonce, item: 0x100, each: 0 }), Verdict::Accept);
-        assert_eq!(ok(Msg::TradePrice { nonce, item: 0x100, each: PRICE_MAX }), Verdict::Accept);
-        assert_eq!(ok(Msg::TradePrice { nonce, item: 0x100, each: PRICE_MAX + 1 }), refused);
-        assert_eq!(ok(Msg::TradePrice { nonce, item: 0x9999, each: 5 }), refused);
+        assert_eq!(ok(Msg::TradePrice { nonce, item: 0x100, units: P, each: 0 }), Verdict::Accept);
+        assert_eq!(ok(Msg::TradePrice { nonce, item: 0x100, units: P, each: PRICE_MAX }), Verdict::Accept);
+        assert_eq!(ok(Msg::TradePrice { nonce, item: 0x100, units: P, each: PRICE_MAX + 1 }), refused);
+        assert_eq!(ok(Msg::TradePrice { nonce, item: 0x9999, units: P, each: 5 }), refused);
         // A buy, a sale and a refusal: count, price, total and item.
+        // (each buy under a deal of its own: a deal passes once)
+        let deals = std::cell::Cell::new(100u32);
+        let deal = || {
+            deals.set(deals.get() + 1);
+            deals.get()
+        };
         for make in [
-            (|nonce, item, count, each| Msg::TradeBuy { nonce, item, count, each }) as fn(u16, u32, u16, u32) -> Msg,
-            |nonce, item, count, each| Msg::TradeSold { nonce, item, count, each },
-            |nonce, item, count, each| Msg::TradeRefused { nonce, item, count, each },
+            (|nonce, item, count, each, deal| Msg::TradeBuy { nonce, deal, item, units: P, count, each }) as fn(u16, u32, u16, u32, u32) -> Msg,
+            |nonce, item, count, each, deal| Msg::TradeSold { nonce, deal, item, units: P, count, each, groups: vec![(Data::default(), count)] },
+            |nonce, item, count, each, deal| Msg::TradeRefused { nonce, deal, item, units: P, count, each },
         ] {
-            assert_eq!(ok(make(nonce, 0x100, 3, 40)), Verdict::Accept);
-            assert_eq!(ok(make(nonce, 0x100, 0, 40)), refused, "no count");
-            assert_eq!(ok(make(nonce, 0x100, 3, 0)), refused, "no price");
-            assert_eq!(ok(make(nonce, 0x100, 3, PRICE_MAX + 1)), refused, "over the price cap");
-            assert_eq!(ok(make(nonce, 0x100, u16::MAX, PRICE_MAX)), refused, "a total past i32::MAX");
-            assert_eq!(ok(make(nonce, 0x100, 21_475, PRICE_MAX)), Verdict::Accept, "just under it");
-            assert_eq!(ok(make(nonce, 0x100, 21_476, PRICE_MAX)), refused, "just over it");
-            assert_eq!(ok(make(nonce, 0x9999, 3, 40)), refused, "not an item");
+            assert_eq!(ok(make(nonce, 0x100, 3, 40, deal())), Verdict::Accept);
+            assert_eq!(ok(make(nonce, 0x100, 0, 40, deal())), refused, "no count");
+            assert_eq!(ok(make(nonce, 0x100, 3, 0, deal())), refused, "no price");
+            assert_eq!(ok(make(nonce, 0x100, 3, PRICE_MAX + 1, deal())), refused, "over the price cap");
+            assert_eq!(ok(make(nonce, 0x100, u16::MAX, PRICE_MAX, deal())), refused, "a total past i32::MAX");
+            assert_eq!(ok(make(nonce, 0x100, 21_475, PRICE_MAX, deal())), Verdict::Accept, "just under it");
+            assert_eq!(ok(make(nonce, 0x100, 21_476, PRICE_MAX, deal())), refused, "just over it");
+            assert_eq!(ok(make(nonce, 0x9999, 3, 40, deal())), refused, "not an item");
         }
     }
 
@@ -1042,6 +1270,24 @@ mod tests {
     }
 
     #[test]
+    fn party_menu_messages_check_sender_table_bounds_and_host_only() {
+        use fnv_game::coop_party::Refusal;
+        use fnv_game::coop_party_menu::MenuReply;
+        use nvf_play::coop_party::Msg;
+        let acts = host_rules(Open::default());
+        let now = Instant::now();
+        let activate = Msg::Activate { seq: 1, reference: 0x000A_CDA3 }.encode();
+        let zero_ref = Msg::Activate { seq: 1, reference: 0 }.encode();
+        let button = Msg::Button { seq: 2, index: 2 }.encode();
+        let reply = Msg::MenuReply { seq: 1, reply: MenuReply::refused(Refusal::Busy) }.encode();
+        assert_eq!(check(&acts, 1, game::PARTY, 0, activate.clone(), now), Verdict::Accept);
+        assert_eq!(check(&acts, 1, game::PARTY, 1, activate, now), Verdict::Drop(Reason::Rule("party: not for the host")));
+        assert_eq!(check(&acts, 1, game::PARTY, 0, zero_ref, now), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check(&acts, 1, game::PARTY, 0, button, now), Verdict::Accept);
+        assert_eq!(check(&acts, 1, game::PARTY, 0, reply, now), Verdict::Drop(Reason::HostOnly));
+    }
+
+    #[test]
     fn pings_and_talks_are_checked_and_kept_to_their_rates() {
         let acts = host_rules(Open::default());
         let now = Instant::now();
@@ -1056,5 +1302,72 @@ mod tests {
         assert_eq!(check(&acts, 2, game::TALK, 0, vec![1, 2, 3], now), Verdict::Drop(Reason::Rule("talk: not one reference")));
         assert_eq!(check(&acts, 2, game::TALK, 5, 0u32.to_le_bytes().to_vec(), now), Verdict::Drop(Reason::Rule("talk: not one reference")));
         assert_eq!(check(&acts, 2, 99, 0, Vec::new(), now), Verdict::Drop(Reason::Rule("action of no known game")));
+    }
+
+    #[test]
+    fn chat_parts_are_checked_at_the_host_and_overheard_from_a_guest_is_refused() {
+        use nvf_play::coop_chat::{split, Kind, Part, NO_ONE};
+        let acts = host_rules(Open::default());
+        let now = Instant::now();
+        let pub_blob = split("hello", Kind::Public, NO_ONE, NO_ONE, 1).remove(0);
+        assert_eq!(check(&acts, 1, game::CHAT, game::EVERYONE, pub_blob.clone(), now), Verdict::Accept);
+        assert_eq!(check(&acts, 1, game::CHAT, 2, pub_blob, now), Verdict::Drop(Reason::Rule("chat: a public message for one player")));
+        let w_blob = split("psst", Kind::Whisper, 2, NO_ONE, 2).remove(0);
+        assert_eq!(check(&acts, 1, game::CHAT, 2, w_blob.clone(), now), Verdict::Accept);
+        assert_eq!(check(&acts, 1, game::CHAT, 0, w_blob.clone(), now), Verdict::Drop(Reason::Rule("chat: a whisper for no other player")));
+        let self_w = split("psst", Kind::Whisper, 1, NO_ONE, 3).remove(0);
+        assert_eq!(check(&acts, 1, game::CHAT, 1, self_w, now), Verdict::Drop(Reason::Rule("chat: a whisper for no other player")));
+        let overheard = Part { kind: Kind::Overheard, other: 2, sender: 1, id: 4, index: 0, count: 1, text: b"hi".to_vec() }.encode();
+        assert_eq!(check(&acts, 1, game::CHAT, 0, overheard, now), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(check(&acts, 1, game::CHAT, game::EVERYONE, vec![0, 1], now), Verdict::Drop(Reason::Rule("chat: unreadable")));
+    }
+
+    #[test]
+    fn pump_gates_chat_by_peer_negotiation_and_drops_unsolicited_inbound() {
+        use nvf_play::coop_chat::{split, Kind, NO_ONE};
+        struct NullTransport;
+        impl nvf_coop::seam::Transport for NullTransport {
+            fn send_to(&self, bytes: &[u8], _: std::net::SocketAddr) -> std::io::Result<usize> { Ok(bytes.len()) }
+            fn recv_from(&mut self, _: &mut [u8]) -> std::io::Result<Option<(usize, std::net::SocketAddr)>> { Ok(None) }
+            fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+                Ok("127.0.0.1:0".parse().unwrap())
+            }
+        }
+        let secret = || Box::new(nvf_coop::seam::SharedSecret::new(7).unwrap());
+        // Host with unnegotiated peer 1: host tables.chat is true, chat_peers has only [0],
+        // unsolicited inbound CHAT from peer 1 is dropped and outbound CHAT to peer 1 is skipped.
+        let host_session = nvf_coop::net::Session::host_on(Box::new(NullTransport), secret());
+        let mut app = App::new();
+        app.insert_resource(Coop::new("Host".into()));
+        app.world_mut().resource_mut::<Coop>().link = Some(nvf_coop::net::Link::new(host_session).unwrap());
+        let bad_blob = split("unsolicited", Kind::Public, NO_ONE, NO_ONE, 1).remove(0);
+        let item = Action { game: game::CHAT, from: ANYONE, table: game::EVERYONE, blob: bad_blob.clone() }.encode().unwrap();
+        app.world_mut().resource_mut::<Coop>().actions_in.push((1, item));
+        app.init_resource::<Tables>();
+        app.world_mut().resource_mut::<Tables>().actions_out.push((1, game::CHAT, bad_blob));
+        app.add_systems(Update, pump);
+        app.update();
+        let tables = app.world().resource::<Tables>();
+        assert!(tables.chat);
+        assert_eq!(tables.chat_peers, vec![0]);
+        assert!(tables.actions_in.is_empty(), "unsolicited CHAT from unnegotiated peer 1 dropped");
+
+        // Unnegotiated guest (no Welcome agreement yet): tables.chat is false, CHAT actions skipped.
+        let guest_session = nvf_coop::net::Session::join_on(
+            Box::new(NullTransport),
+            secret(),
+            &["127.0.0.1:7777".parse().unwrap()],
+            0,
+            "Guest",
+            9,
+        );
+        let mut g_app = App::new();
+        g_app.insert_resource(Coop::new("Guest".into()));
+        g_app.world_mut().resource_mut::<Coop>().link = Some(nvf_coop::net::Link::new(guest_session).unwrap());
+        g_app.init_resource::<Tables>();
+        g_app.add_systems(Update, pump);
+        g_app.update();
+        assert!(!g_app.world().resource::<Tables>().chat);
+        assert!(g_app.world().resource::<Tables>().chat_peers.is_empty());
     }
 }

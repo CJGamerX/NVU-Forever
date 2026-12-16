@@ -77,6 +77,10 @@ pub enum CombatRequest {
     /// carrying the script caller as `source` for explosion-ref queries and
     /// `ShowOff:OnExplosionHit` without fabricating a weapon `Cause`.
     Explode { explosion: FormId, at: [f32; 3], source: Option<FormId> },
+    /// A turret died (`by` its killer): it blows up and is removed
+    /// (docs/spec-notes/turret-death.md, `crate::turret_death`). The engine sets off the
+    /// explosion, throws the debris, then calls [`Game::remove_blown_up`].
+    BlowUp { actor: FormId, by: Option<FormId> },
 }
 
 /// A vetoed KillActor with a limb argument. The host decides whether the named
@@ -220,6 +224,13 @@ pub struct HitInfo {
     pub hit_dir: Option<[f32; 3]>,
     /// The body part's limb damage, when the hit is on a part with a condition.
     pub limb: Option<LimbHit>,
+    /// The ammunition the shot was loaded with (`AMMO`), when the hit is a shot's and
+    /// the engine knows it. No script function reads it: co-op carries it to the host,
+    /// whose world gives the hit what that ammunition does [design].
+    pub ammo: Option<FormId>,
+    /// The explosion (`EXPL`) whose blast this hit is (`explosion`), when the engine
+    /// knows it; carried to a co-op host as `ammo` is [design].
+    pub blast: Option<FormId>,
 }
 
 fn finite_vec3(v: [f32; 3]) -> Option<[f32; 3]> {
@@ -662,6 +673,8 @@ impl Game<'_> {
             e.furniture = None;
         }
         self.deaths.push(r);
+        // A turret blows up and is gone (`crate::turret_death`, #8149).
+        self.blow_up_if_turret(r, killer);
         // A dead actor immediately stops detecting on the same tick
         // [observed: w4g_05_isactordetected_and_setclass_invalid].
         self.detection.forget_detector(r);

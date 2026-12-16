@@ -819,16 +819,20 @@ fn caps_flow(p: &mut ChildSpawnerCommands, c: &mut Ctx, flow: Flow, caps: u64, a
     let w = first_line(&c.kit.title.font, &figure).width;
     let x = flow_figure_x(flow, w);
     c.text(p, true, &figure, x, FLOW_Y + 50.0, Align::Centre, bright);
-    c.text(p, false, "Caps", x + 2.5, FLOW_Y + 93.5, Align::Centre, bright);
+    c.text(p, false, crate::pipboy::labels::word("sInventoryCaps", "Caps"), x + 2.5, FLOW_Y + 93.5, Align::Centre, bright);
 }
 
 fn buttons(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel) {
     use crate::pad::{at_menu, hint};
+    use crate::pipboy::labels::word;
     use KeyCode::*;
     let (barter, container) = (at_menu(fnv_game::game::menus::BARTER), at_menu(crate::script::MENU_CONTAINER));
     let list: Vec<(&str, String, Command, bool)> = match (m.mode, &m.trade) {
-        (Mode::Barter(_), Some(t)) => vec![("Accept", hint(&[KeyA], barter), Command::Accept, !t.is_empty()), ("Exit", hint(&[KeyX, Escape], barter), Command::Close, true)],
-        _ => vec![("Take All", hint(&[KeyR], container), Command::TakeAll, !m.list(Side::Container).rows.is_empty()), ("Exit", hint(&[KeyE, Escape], container), Command::Close, true)],
+        // A localized install's language plugin names the buttons (`sAccept`, `sExit`,
+        // `sTakeAll`) [observed: the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956];
+        // else ours in the language shown.
+        (Mode::Barter(_), Some(t)) => vec![(word("sAccept", "Accept"), hint(&[KeyA], barter), Command::Accept, !t.is_empty()), (word("sExit", "Exit"), hint(&[KeyX, Escape], barter), Command::Close, true)],
+        _ => vec![(word("sTakeAll", "Take All"), hint(&[KeyR], container), Command::TakeAll, !m.list(Side::Container).rows.is_empty()), (word("sExit", "Exit"), hint(&[KeyE, Escape], container), Command::Close, true)],
     };
     let h = (31.0 + BUTTON_PAD)*c.kit.text_size;
     for (i, (label, hint, cmd, on)) in list.into_iter().enumerate() {
@@ -1318,9 +1322,11 @@ mod tests {
         let card_w = TILE.x;
         let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
         let mut seen = (false, false);
+        // The built-in "CND" [observed: o40f_pip.017.items_row0] and the long word a load
+        // order's setting may give ("Condition"), so that both places are tried.
         for em in [20.0, 25.0, 31.0] {
             let Some(face) = sharp_body(em) else { return };
-            for scale in [0.5, 1.0, 1.25, 1.5, 2.0] {
+            for (condition, scale) in [condition, "Condition"].into_iter().flat_map(|c| [0.5, 1.0, 1.25, 1.5, 2.0].map(|s| (c, s))) {
                 let (title, _) = sharp_card_words(&face.font, condition, card_w, "", scale);
                 let m = sharp_meter(&face, &title, card_w, scale);
                 let (l, r) = crate::chargen::draw::ink_span(&face, &first_line(&face.font, &title));
@@ -1338,8 +1344,15 @@ mod tests {
                     assert!(m.width >= METER_LEAST, "{em} {scale}: {m:?}");
                 }
             }
-            let (title, _) = sharp_card_words(&face.font, condition, card_w, "", 1.0);
-            assert_eq!(title, condition, "{em}: the title whole");
+            for condition in [condition, "Condition"] {
+                let (title, _) = sharp_card_words(&face.font, condition, card_w, "", 1.0);
+                assert_eq!(title, condition, "{em}: the title whole");
+            }
+            // The built-in word is short enough to keep the meter on its line at every size.
+            for scale in [0.5, 1.0, 1.25, 1.5, 2.0] {
+                let (title, _) = sharp_card_words(&face.font, condition, card_w, "", scale);
+                assert!(!sharp_meter(&face, &title, card_w, scale).own_row, "{em} {scale}: {condition}");
+            }
         }
         assert_eq!(seen, (true, true), "both places tried");
         // The menus' body font (monofonto_large, its capitals 24 over the line [observed:
@@ -1347,6 +1360,7 @@ mod tests {
         // letters' own size "Condition" is 94.8 wide and the meter runs from 109.8 to the file's
         // end, 56.9 long, on its line; the file's 62 stood after "Condi".
         let Some(face) = sharp_body(25.0) else { return };
+        let condition = "Condition";
         let m = sharp_meter(&face, condition, card_w, 1.0);
         assert!(!m.own_row && (m.left - 109.76).abs() < 0.05 && (m.width - 56.90).abs() < 0.05, "{m:?}");
         assert!((face.font.width("Condi") + CARD_TEXT_X - 62.0).abs() < 0.1);
@@ -1471,9 +1485,9 @@ mod tests {
         use crate::pad::Labels;
         use fnv_sim::FormId;
         for mode in [Mode::Container(FormId(0x105658)), Mode::Barter(FormId(0x104C0C))] {
-            assert_eq!(pick_hint(mode, Side::Player, Labels::Xbox).as_deref(), Some("[LT]"));
-            assert_eq!(pick_hint(mode, Side::Container, Labels::Xbox).as_deref(), Some("[RT]"));
-            assert_eq!(pick_hint(mode, Side::Player, Labels::PlayStation).as_deref(), Some("[L2]"));
+            assert_eq!(pick_hint(mode, Side::Player, Labels::Xbox).as_deref(), Some("LT)"));
+            assert_eq!(pick_hint(mode, Side::Container, Labels::Xbox).as_deref(), Some("RT)"));
+            assert_eq!(pick_hint(mode, Side::Player, Labels::PlayStation).as_deref(), Some("L2)"));
             assert_eq!(pick_hint(mode, Side::Player, Labels::Keys), None);
         }
         assert_eq!(pick_hint(Mode::Inventory, Side::Player, Labels::Xbox), None);

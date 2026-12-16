@@ -63,6 +63,7 @@ pub enum HandleKind {
     Terminal,
     StatusEffect,
     VehicleJoint,
+    ReplicatedEntity,
     InteriorCell,
     DoorPortal,
     NavmeshRegion,
@@ -75,10 +76,15 @@ pub enum HandleKind {
     PoseClaim,
     MovementClaim,
     PhysicalRig,
+    RadioStation,
+    MusicStems,
+    VatsPart,
+    Cutscene,
+    Destructible,
 }
 
 impl HandleKind {
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 47] = [
         Self::Light,
         Self::Beam,
         Self::Rope,
@@ -108,6 +114,7 @@ impl HandleKind {
         Self::Terminal,
         Self::StatusEffect,
         Self::VehicleJoint,
+        Self::ReplicatedEntity,
         Self::InteriorCell,
         Self::DoorPortal,
         Self::NavmeshRegion,
@@ -120,6 +127,11 @@ impl HandleKind {
         Self::PoseClaim,
         Self::MovementClaim,
         Self::PhysicalRig,
+        Self::RadioStation,
+        Self::MusicStems,
+        Self::VatsPart,
+        Self::Cutscene,
+        Self::Destructible,
     ];
 
     /// WIT spelling.
@@ -154,6 +166,7 @@ impl HandleKind {
             Self::Terminal => "terminal",
             Self::StatusEffect => "status-effect",
             Self::VehicleJoint => "vehicle-joint",
+            Self::ReplicatedEntity => "replicated-entity",
             Self::InteriorCell => "interior-cell",
             Self::DoorPortal => "door-portal",
             Self::NavmeshRegion => "navmesh-region",
@@ -166,6 +179,11 @@ impl HandleKind {
             Self::PoseClaim => "pose-claim",
             Self::MovementClaim => "movement-claim",
             Self::PhysicalRig => "physical-rig",
+            Self::RadioStation => "radio-station",
+            Self::MusicStems => "music-stems",
+            Self::VatsPart => "vats-part",
+            Self::Cutscene => "cutscene",
+            Self::Destructible => "destructible",
         }
     }
 
@@ -178,9 +196,9 @@ impl HandleKind {
         match self {
             Self::Light | Self::Beam | Self::Rope | Self::ParticleEmitter | Self::Decal
             | Self::MeshInstance | Self::PostShader | Self::RenderCamera | Self::HudRtt => CleanupDomain::Render,
-            Self::Sound => CleanupDomain::Audio,
-            Self::InputBinding => CleanupDomain::Input,
-            Self::Tether => CleanupDomain::Physics,
+            Self::Sound | Self::RadioStation | Self::MusicStems => CleanupDomain::Audio,
+            Self::InputBinding | Self::Cutscene => CleanupDomain::Input,
+            Self::Tether | Self::Destructible => CleanupDomain::Physics,
             Self::RuntimeForm
             | Self::WorldReference
             | Self::LeveledListInjection
@@ -200,7 +218,8 @@ impl HandleKind {
             Self::DialogueTree | Self::ActivatorPrompt => CleanupDomain::Dialogue,
             Self::Vehicle | Self::VehicleJoint => CleanupDomain::Vehicle,
             Self::HudElement | Self::Terminal | Self::UiPanel => CleanupDomain::Ui,
-            Self::Projectile => CleanupDomain::Combat,
+            Self::Projectile | Self::VatsPart => CleanupDomain::Combat,
+            Self::ReplicatedEntity => CleanupDomain::CoopNet,
             Self::InteriorCell | Self::DoorPortal | Self::NavmeshRegion => {
                 CleanupDomain::WorldBuilder
             }
@@ -229,6 +248,7 @@ pub enum CleanupDomain {
     Vehicle,
     Ui,
     Combat,
+    CoopNet,
     WorldBuilder,
     Gameplay,
 }
@@ -805,7 +825,7 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_cleanup_domain_and_round_trips_its_name() {
-        assert_eq!(HandleKind::ALL.len(), 41);
+        assert_eq!(HandleKind::ALL.len(), 47);
         for kind in HandleKind::ALL {
             assert_eq!(HandleKind::from_name(kind.name()), Some(kind));
             assert_eq!(OwnedResource::new(kind, 0).domain, kind.domain());
