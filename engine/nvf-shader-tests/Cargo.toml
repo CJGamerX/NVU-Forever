@@ -11,6 +11,9 @@ publish = false
 [dev-dependencies]
 bevy_asset = { version = "=0.20.1", default-features = false }
 bevy_shader = { version = "=0.20.1", default-features = false }
+# parallax_jacobian.rs: the f32 mirror of the parallax Jacobian's position rebuild and its f64
+# truth, with the projections Bevy builds (bevy_math's glam; f64 for the DVec/DMat types).
+glam = { version = "=0.33.12", default-features = false, features = ["std", "f64"] }
 # hlsl-out and msl-out for surface_buffer.rs: what each back end writes for a local declared
 # without a value (no dependency of their own).
 naga = { version = "=30.0.1", features = ["wgsl-in", "spv-out", "hlsl-out", "msl-out"] }

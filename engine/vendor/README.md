@@ -1471,8 +1471,26 @@ Jacobian derivatives`:
   `sqrt(c^2 + PARALLAX_GRAZING_K * (1 - c^2)^2)` (`PARALLAX_GRAZING_K = 0.40`, plateau
   `1 / sqrt(k) ~ 1.58x`, `df/dtheta -> 0` at 90 deg) and adds `parallax_full_shift` +
   `parallaxed_uv_from_shift`.
-- `pbr_fragment.wesl` captures `dpdx`/`dpdy` of `in.world_position.xyz` and transformed `uv` in
-  uniform control flow before the `DEPTH_MAP_BIT` branch, and `parallax_full_shift` projects the
+- `pbr_fragment.wesl` captures `dpdx`/`dpdy` of the fragment's camera-relative position and of
+  the transformed `uv` in uniform control flow before the `DEPTH_MAP_BIT` branch. The position
+  (#8261, `parallax_camera_relative_position`, marked `NVForever parallax Jacobian precision`) is
+  rebuilt from the frag coord (against `main_pass_viewport`) and its depth through
+  `view_from_clip`, then turned to world axes by the linear part of `world_from_view` (w = 0, no
+  translation: a rotation for an ordinary camera, a reflection for the mirrored water reflection
+  camera, either way the map from view-space to world-space offsets the derivatives need; an
+  added import of
+  `view_transformations::{uv_to_ndc, position_ndc_to_view, direction_view_to_world}`), because
+  the absolute f32 `in.world_position` steps 0.0078 units at x ~ 70,000, so its per-pixel
+  differences close up can be off by tens of percent (nvf-assets
+  `absolute_f32_positions_cannot_hold_a_close_up_pixel_step`). [observed 2026-12-15, RTX 5070 Ti,
+  Vulkan, 1920x1080, Goodsprings roofs with a pack's height maps at x ~ -71,680: upstream main
+  cfaa095bcb drew the close roof tiles' relief edges serrated in blocks of a pixel or two, this
+  change draws them smooth as main with #8233 reverted does, and on the far roof it matches main
+  (mean difference 0.2 of 255 against 8.8 between main and the revert).] nvf-shader-tests
+  `parallax_jacobian.rs` checks the rebuild's numbers against ray-plane hits on the CPU. A forward decal
+  (`FORWARD_DECAL`, whose `world_position` pbr.wesl moves onto the surface behind it) and a
+  depth-clamping pass (`UNCLIPPED_DEPTH_ORTHO_EMULATION`) keep `in.world_position.xyz`.
+  `parallax_full_shift` projects the
   tangent-plane ray displacement through the smooth-normal (`normalize(pbr_input.world_normal)`)
   screen-space UV Jacobian (`grad_u`, `grad_v`) with a world-space depth cap
   (`PARALLAX_MAX_WORLD_DEPTH = 8.0` game units, ~11.4 cm) and a Gram-Schmidt orthonormalized
