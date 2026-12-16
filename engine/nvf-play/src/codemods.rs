@@ -165,6 +165,7 @@ pub struct Launch {
     plan: Plan,
     vfs: Arc<Vfs>,
     options: DiscoveryOptions,
+    root: Option<PathBuf>,
     home: Option<preferences::Home>,
     legacy: Settings,
     ini: preferences::Ini,
@@ -188,6 +189,72 @@ pub struct Launch {
     phase3h: Option<crate::codemod_p3h::Phase3hBridge>,
     audio_live: Option<crate::codemod_audio_live::AudioLiveBridge>,
     phase4a: Option<crate::codemod_p4a::Phase4aBridge>,
+    /// Set by developer mode's first refresh: a mod switched on keeps running whatever
+    /// permissions it asks for now, without a new approval (#8186).
+    keep_approvals: bool,
+    refresh_key: Option<KeyCode>,
+    /// The `RefreshKey` value already warned about.
+    bad_refresh_key: Option<String>,
+    file_reload: bool,
+}
+
+/// What one developer-mode refresh did (#8186).
+#[derive(Debug, Default)]
+pub struct Refreshed {
+    /// Mods now running, in load order.
+    pub loaded: Vec<String>,
+    /// Mods the plan has that did not load, with why.
+    pub failed: Vec<(String, String)>,
+    /// Packages discovery could not take, and other notes from it.
+    pub notes: Vec<String>,
+    /// Applied to a running game; else the next load takes it.
+    pub live: bool,
+}
+
+/// Find the packages, falling back to the installed ones when the `--codemod` folder is bad.
+fn find_packages(
+    root: Option<&Path>,
+    vfs: &Vfs,
+    options: &DiscoveryOptions,
+) -> Result<Discovery, String> {
+    fnv_codemod::discover_with_home(root, Some(vfs), options)
+        .or_else(|error| {
+            if options.dev_override.is_none() {
+                return Err(error);
+            }
+            warn!("codemod[dev]: {error:#}");
+            fnv_codemod::discover_with_home(root, Some(vfs), &DiscoveryOptions::default())
+        })
+        .map_err(|error| format!("{error:#}"))
+}
+
+fn read_load_order(root: Option<&Path>) -> Vec<String> {
+    root.map(Plan::read_order)
+        .transpose()
+        .unwrap_or_else(|error| {
+            warn!("codemod[host]: could not read load order: {error:#}");
+            None
+        })
+        .unwrap_or_default()
+}
+
+fn config_schemas(discovery: &Discovery) -> BTreeMap<String, fnv_codemod::ConfigSchema> {
+    discovery
+        .packages
+        .iter()
+        .filter_map(|(id, package)| {
+            if !package.manifest.permissions.contains("config") {
+                return None;
+            }
+            match package.config_schema() {
+                Ok(schema) => Some((id.clone(), schema)),
+                Err(error) => {
+                    warn!("codemod[{id}]: could not read config.toml: {error:#}");
+                    None
+                }
+            }
+        })
+        .collect()
 }
 
 impl Launch {
@@ -196,6 +263,27 @@ impl Launch {
         vfs: Arc<Vfs>,
         plugins: &[String],
         dev_folder: Option<&Path>,
+    ) -> Option<Self> {
+        Self::discover_with(home, vfs, plugins, dev_folder, false)
+    }
+
+    /// [`Self::discover`] for developer mode: there even with no package yet, so a mod
+    /// installed during the game can be refreshed in (#8186).
+    pub fn discover_for_development(
+        home: Option<&EngineHome>,
+        vfs: Arc<Vfs>,
+        plugins: &[String],
+        dev_folder: Option<&Path>,
+    ) -> Option<Self> {
+        Self::discover_with(home, vfs, plugins, dev_folder, true)
+    }
+
+    fn discover_with(
+        home: Option<&EngineHome>,
+        vfs: Arc<Vfs>,
+        plugins: &[String],
+        dev_folder: Option<&Path>,
+        keep_empty: bool,
     ) -> Option<Self> {
         let root = home.map(|home| home.root.as_path());
         let legacy = match root.map(Settings::read).transpose() {
@@ -216,31 +304,19 @@ impl Launch {
             no_codemods: false,
             dev_override: dev_folder.clone(),
         };
-        let found = fnv_codemod::discover_with_home(root, Some(&vfs), &options).or_else(|error| {
-            if options.dev_override.is_none() {
-                return Err(error);
-            }
-            warn!("codemod[dev]: {error:#}");
-            fnv_codemod::discover_with_home(root, Some(&vfs), &DiscoveryOptions::default())
-        });
-        let discovery = match found {
+        let discovery = match find_packages(root, &vfs, &options) {
             Ok(discovery) => discovery,
             Err(error) => {
-                warn!("codemod[host]: discovery failed: {error:#}");
+                warn!("codemod[host]: discovery failed: {error}");
                 return None;
             }
         };
-        if discovery.packages.is_empty() {
+        if discovery.packages.is_empty() && !keep_empty {
             return None;
         }
-        let order = root
-            .map(Plan::read_order)
-            .transpose()
-            .unwrap_or_else(|error| {
-                warn!("codemod[host]: could not read load order: {error:#}");
-                None
-            });
-        let home = root.and_then(|path| match preferences::Home::open(path) {
+        let order = read_load_order(root);
+        let root = root.map(Path::to_path_buf);
+        let home = root.as_deref().and_then(|path| match preferences::Home::open(path) {
             Ok(home) => Some(home),
             Err(error) => {
                 warn!("codemod[host]: could not anchor settings directory: {error}");
@@ -255,31 +331,17 @@ impl Launch {
                     preferences::Ini::default()
                 })
             });
-        let schemas = discovery
-            .packages
-            .iter()
-            .filter_map(|(id, package)| {
-                if !package.manifest.permissions.contains("config") {
-                    return None;
-                }
-                match package.config_schema() {
-                    Ok(schema) => Some((id.clone(), schema)),
-                    Err(error) => {
-                        warn!("codemod[{id}]: could not read config.toml: {error:#}");
-                        None
-                    }
-                }
-            })
-            .collect();
+        let schemas = config_schemas(&discovery);
         let mut launch = Self {
             discovery,
             plan: Plan::default(),
             vfs,
             options,
+            root,
             home,
             legacy,
             ini,
-            order: order.unwrap_or_default(),
+            order,
             plugins: plugins.to_vec(),
             schemas,
             visual: None,
@@ -299,23 +361,99 @@ impl Launch {
             phase3h: None,
             audio_live: None,
             phase4a: None,
+            keep_approvals: false,
+            refresh_key: None,
+            bad_refresh_key: None,
+            file_reload: true,
         };
+        launch.read_developer_keys();
         launch.resolve();
         Some(launch)
     }
 
     /// Load order and frame budget when the plan includes a visual guest.
     pub fn visual_plan(&self) -> Option<(&[String], Duration)> {
-        self.plan
-            .order
-            .iter()
-            .any(|id| {
+        // Developer mode may switch a visual mod on later (#8186).
+        let wanted = self.developer()
+            || self.plan.order.iter().any(|id| {
                 self.discovery.packages[id]
                     .manifest
                     .permissions
                     .contains("visual.bones")
-            })
-            .then_some((&self.plan.order, self.legacy.visual_budget()))
+            });
+        wanted.then_some((&self.plan.order, self.legacy.visual_budget()))
+    }
+
+    /// The plan's mods in load order.
+    pub fn load_order(&self) -> &[String] {
+        &self.plan.order
+    }
+
+    fn developer(&self) -> bool {
+        self.phase3g.as_ref().is_some_and(|b| b.is_dev_mode())
+    }
+
+    /// The key that refreshes the code mods, when the developer set one (#8186).
+    pub fn refresh_key(&self) -> Option<KeyCode> {
+        self.refresh_key
+    }
+
+    /// Whether loaded mods reload when their files change ("Reload when files change").
+    pub fn file_reload(&self) -> bool {
+        self.file_reload
+    }
+
+    fn read_developer_keys(&mut self) {
+        use crate::bindings::{parse_input, Input, RESERVED_KEYS};
+        self.file_reload = self.ini.file_reload();
+        let text = self.ini.refresh_key();
+        self.refresh_key = text.and_then(|name| match parse_input(name) {
+            Some(Input::Key(key)) if !RESERVED_KEYS.contains(&key) => Some(key),
+            _ => None,
+        });
+        let bad = text
+            .filter(|_| self.refresh_key.is_none())
+            .map(str::to_owned);
+        if let Some(name) = bad.as_ref().filter(|_| bad != self.bad_refresh_key) {
+            warn!("codemod[dev]: RefreshKey={name} in codemods.ini is not a key; none is set");
+        }
+        self.bad_refresh_key = bad;
+    }
+
+    /// Read the home and the packages again. On an error nothing changes.
+    fn rescan(&mut self) -> Result<(), String> {
+        let root = self.root.as_deref();
+        let legacy = root
+            .map(Settings::read)
+            .transpose()
+            .map_err(|e| format!("could not read settings: {e:#}"))?
+            .unwrap_or_default();
+        let ini = match &self.home {
+            Some(home) => home
+                .read()
+                .map_err(|e| format!("could not read codemods.ini: {e}"))?,
+            None => preferences::Ini::default(),
+        };
+        let discovery = find_packages(root, &self.vfs, &self.options)
+            .map_err(|e| format!("discovery failed: {e}"))?;
+        self.order = read_load_order(root);
+        self.schemas = config_schemas(&discovery);
+        self.discovery = discovery;
+        self.legacy = legacy;
+        self.ini = ini;
+        self.keep_approvals = true;
+        self.read_developer_keys();
+        self.resolve();
+        if let Some(bridge) = self.phase2a.clone() {
+            self.set_phase2a_bridge(bridge);
+        }
+        if let Some(bridge) = self.phase3a.clone() {
+            self.set_phase3a_bridge(bridge);
+        }
+        if let Some(bridge) = self.phase4a.clone() {
+            self.set_phase4a_bridge(bridge);
+        }
+        Ok(())
     }
 
     /// The engine supplies the render adapter before the play session starts.
@@ -513,7 +651,8 @@ impl Launch {
         };
         self.legacy.enabled
             && (self.discovery.dev_id() == Some(id)
-                || self.ini.enabled(id, &permissions(package)))
+                || self.ini.enabled(id, &permissions(package))
+                || (self.keep_approvals && self.ini.approved_before(id)))
     }
 
     pub(crate) fn can_toggle(&self, id: &str) -> bool {
@@ -765,44 +904,7 @@ impl Session {
             engine_frame: None,
         });
         if let Some(launch) = launch {
-            for (id, package) in &launch.discovery.packages {
-                let state = launch
-                    .plan
-                    .disabled
-                    .get(id)
-                    .map_or(PlannedState::Enabled, |reason| {
-                        PlannedState::Disabled(reason.clone())
-                    });
-                session.status.insert(
-                    id.clone(),
-                    ModStatus {
-                        version: package.manifest.version.clone(),
-                        state,
-                    },
-                );
-            }
-            if let Some(id) = launch.discovery.dev_id() {
-                if launch.plan.order.iter().any(|planned| planned == id) {
-                    session.dev = launch
-                        .options.dev_override
-                        .clone()
-                        .map(|folder| (id.to_owned(), launch.discovery.packages[id].pin(folder)));
-                }
-            }
-            session.load_order = launch.plan.order.clone();
-            for id in &launch.plan.order {
-                if let Some(pkg) = launch.discovery.packages.get(id) {
-                    let folder = pkg.folder().to_path_buf();
-                    session.pinned.insert(id.clone(), pkg.pin(folder));
-                    for dep_id in pkg.manifest.dependencies.keys() {
-                        session
-                            .dependents
-                            .entry(dep_id.clone())
-                            .or_default()
-                            .push(id.clone());
-                    }
-                }
-            }
+            session.index(launch);
             if !launch.plan.order.is_empty()
                 || launch.phase3g.as_ref().is_some_and(|b| b.is_dev_mode())
             {
@@ -912,6 +1014,51 @@ impl Session {
             warn!("{notice}");
         }
         Some(session)
+    }
+
+    /// The tables of `launch`'s packages and plan: states, pinned folders, load order.
+    fn index(&mut self, launch: &Launch) {
+        self.status.clear();
+        self.dev = None;
+        self.pinned.clear();
+        self.dependents.clear();
+        for (id, package) in &launch.discovery.packages {
+            let state = launch
+                .plan
+                .disabled
+                .get(id)
+                .map_or(PlannedState::Enabled, |reason| {
+                    PlannedState::Disabled(reason.clone())
+                });
+            self.status.insert(
+                id.clone(),
+                ModStatus {
+                    version: package.manifest.version.clone(),
+                    state,
+                },
+            );
+        }
+        if let Some(id) = launch.discovery.dev_id() {
+            if launch.plan.order.iter().any(|planned| planned == id) {
+                self.dev = launch
+                    .options.dev_override
+                    .clone()
+                    .map(|folder| (id.to_owned(), launch.discovery.packages[id].pin(folder)));
+            }
+        }
+        self.load_order = launch.plan.order.clone();
+        for id in &launch.plan.order {
+            if let Some(pkg) = launch.discovery.packages.get(id) {
+                let folder = pkg.folder().to_path_buf();
+                self.pinned.insert(id.clone(), pkg.pin(folder));
+                for dep_id in pkg.manifest.dependencies.keys() {
+                    self.dependents
+                        .entry(dep_id.clone())
+                        .or_default()
+                        .push(id.clone());
+                }
+            }
+        }
     }
 
     fn loaded_version(&self, id: &str) -> Option<&Version> {
@@ -1380,6 +1527,80 @@ pub fn reload_all_mods(
     results
 }
 
+/// Developer mode's refresh (#8186): read the packages and `codemods.ini` again and
+/// restart the running session's mods from the new plan. The only path that takes a
+/// replaced package folder. `None` without developer mode: nothing is touched.
+pub fn refresh_mods(
+    launch: &mut Launch,
+    script: Option<&mut crate::script::ScriptState>,
+    sim: Option<&mut crate::sim::SimState>,
+) -> Option<Result<Refreshed, String>> {
+    if !launch.developer() {
+        return None;
+    }
+    if let Err(error) = launch.rescan() {
+        return Some(Err(error));
+    }
+    let mut done = Refreshed {
+        notes: launch.discovery.diagnostics.clone(),
+        ..Refreshed::default()
+    };
+    let (Some(rt), Some(sim)) = (script.and_then(|s| s.rt.as_mut()), sim) else {
+        return Some(Ok(done));
+    };
+    done.live = true;
+    crate::script::with_world(rt, sim, |rt| {
+        match rt.codemods.as_deref_mut().filter(|s| s.host.is_some()) {
+            Some(session) => {
+                session.index(launch);
+                let host = session.host.as_ref().expect("filtered").clone();
+                let failed = host
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .restart_plan_in_game(
+                        &launch.discovery,
+                        &launch.plan,
+                        Some(&launch.vfs),
+                        &mut rt.game,
+                    );
+                for (id, error) in failed {
+                    if let Some(status) = session.status.get_mut(&id) {
+                        status.state = PlannedState::Faulted(error);
+                    }
+                }
+            }
+            None => {
+                let records = rt
+                    .codemods
+                    .as_ref()
+                    .map_or_else(Records::default, |old| old.snapshot());
+                rt.codemods = None;
+                rt.game.set_code_mod_runtime(None);
+                let saved = Saved {
+                    records,
+                    ..Saved::default()
+                };
+                rt.codemods = Session::start(Some(launch), saved, &mut rt.game);
+                if let Some(session) = &rt.codemods {
+                    session.game_loaded(&mut rt.game);
+                }
+            }
+        }
+        if let Some(session) = &rt.codemods {
+            for id in &launch.plan.order {
+                match session.status.get(id).map(|status| &status.state) {
+                    Some(PlannedState::Faulted(error)) => {
+                        done.failed.push((id.clone(), error.clone()))
+                    }
+                    _ if session.loaded_version(id).is_some() => done.loaded.push(id.clone()),
+                    _ => done.failed.push((id.clone(), "did not start".into())),
+                }
+            }
+        }
+    });
+    Some(Ok(done))
+}
+
 /// Evaluate a sandboxed Luau snippet in the DevTools REPL.
 pub fn eval_repl(
     script: &mut crate::script::ScriptState,
@@ -1407,3 +1628,6 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 pub(crate) mod m3b_tests;
+
+#[cfg(test)]
+mod refresh_tests;

@@ -35,11 +35,18 @@ use crate::{limbs::ActorRig, player_body::PlayerBody, ragdoll::Corpse, sky::SkyS
 const PLAYER: u32 = FormId::PLAYER_REF.0;
 
 #[derive(Resource)]
-struct VisualRuntime {
+pub(crate) struct VisualRuntime {
     adapter: Adapter,
     order: HashMap<String, usize>,
     budget: Duration,
     host: Option<Arc<Mutex<Host>>>,
+}
+
+impl VisualRuntime {
+    /// The load order after developer mode's refresh (#8186).
+    pub(crate) fn set_order(&mut self, ids: &[String]) {
+        self.order = ids.iter().cloned().enumerate().map(|(i, id)| (id, i)).collect();
+    }
 }
 
 pub(crate) fn install(app: &mut App, launch: &mut nvf_play::codemods::Launch) {

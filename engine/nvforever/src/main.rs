@@ -3804,9 +3804,16 @@ fn install_code_mods(
         return;
     }
     let vfs = app.world().resource::<GameData>().vfs.clone();
-    if let Some(mut launch) = nvf_play::codemods::Launch::discover(
-        home().as_ref(), vfs, &args.plugins, args.codemod.as_deref(),
-    ) {
+    let developer = app
+        .world()
+        .get_resource::<nvf_play::codemod_p3g::Phase3gBridge>()
+        .is_some_and(|bridge| bridge.is_dev_mode());
+    let discover = if developer {
+        nvf_play::codemods::Launch::discover_for_development
+    } else {
+        nvf_play::codemods::Launch::discover
+    };
+    if let Some(mut launch) = discover(home().as_ref(), vfs, &args.plugins, args.codemod.as_deref()) {
         let bridge = app
             .world()
             .get_resource::<nvf_play::codemod_p2a::Phase2aBridge>()

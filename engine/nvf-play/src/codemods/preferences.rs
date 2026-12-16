@@ -2,6 +2,7 @@
 
 use fnv_codemod::{ConfigKey, ConfigValue};
 use fnv_vfs::anchored::{AnchoredDir, PackageIdentity};
+use nvf_settings_layout::codemod_dev;
 use std::{
     ffi::OsStr,
     io::{self, Write},
@@ -120,6 +121,22 @@ impl Ini {
 
     pub(super) fn enabled(&self, id: &str, permissions: &str) -> bool {
         self.get(ENABLED, id) == Some("1") && self.get(APPROVED, id) == Some(permissions)
+    }
+
+    /// Switched on, with an approval of some permissions on record: what developer mode's
+    /// refresh takes without asking again (#8186).
+    pub(super) fn approved_before(&self, id: &str) -> bool {
+        self.get(ENABLED, id) == Some("1") && self.get(APPROVED, id).is_some()
+    }
+
+    /// The developer's refresh key, as the file names it.
+    pub(super) fn refresh_key(&self) -> Option<&str> {
+        self.get(ENABLED, codemod_dev::REFRESH_KEY).filter(|key| !key.is_empty())
+    }
+
+    /// "Reload when files change": on unless the file says `0`.
+    pub(super) fn file_reload(&self) -> bool {
+        self.get(ENABLED, codemod_dev::FILE_RELOAD) != Some("0")
     }
 
     pub(super) fn enable(home: &Home, id: &str, approved: Option<&str>) -> io::Result<Self> {
