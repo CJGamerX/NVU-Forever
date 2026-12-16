@@ -955,7 +955,7 @@ fn until_quiet(g: &mut Game) {
 /// The host hears the NPC a guest talks to: its world says the reply's lines after the
 /// answer, one after another, said to the guest's actor and run by no script again; a new
 /// answer cuts the line of the one before; a guest that leaves lets the line end and drops
-/// the rest [observed: buckallobill, in game, NVForever co-op, 2026-12-11: "host cant hear
+/// the rest [observed: in game, NVForever co-op, 2026-12-11: "host cant hear
 /// NPCs when guest is talking to them"].
 #[test]
 fn the_hosts_world_says_a_guests_talk_for_the_others_to_hear() {

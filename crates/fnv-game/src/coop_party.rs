@@ -18,7 +18,7 @@
 //!   no script runs again), so the host hears the NPC where it stands, as vanilla NPC speech is
 //!   heard, and its other guests hear them as any line of the host's world. The guest of the
 //!   talk says them itself and does not hear that copy (`Game::set_remote_speech`) [observed:
-//!   buckallobill, in game, NVForever co-op, 2026-12-11: the host heard nothing of an NPC a
+//!   in game, NVForever co-op, 2026-12-11: the host heard nothing of an NPC a
 //!   guest talked to]. A new answer cuts the line being said for the one before; a guest that
 //!   leaves lets it end and drops the rest.
 //! - **The guest stands for the player while its conversation runs on the host.** For the
