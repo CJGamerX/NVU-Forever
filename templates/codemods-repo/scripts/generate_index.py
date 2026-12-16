@@ -27,6 +27,8 @@ MAX_SCRIPT_BYTES = 128 * 1024
 MAX_TOTAL_SCRIPT_BYTES = 512 * 1024
 # What the game takes; schemas/codemod/codemods-index.schema.json in NVForever lists the same.
 APIS = ("0.1", "0.2", "0.3", "0.3.1", "0.4")
+# The game's script hosts stop before 0.4, which needs a compiled component.
+SCRIPT_APIS = ("0.1", "0.2", "0.3", "0.3.1")
 ASSET_CLUTTER = {"thumbs.db", "ehthumbs.db", "desktop.ini"}
 ASSET_WORKING_SUFFIXES = (".blend", ".blend1", ".psd", ".bak")
 PERMISSIONS = {
@@ -206,6 +208,7 @@ def validate_info(info):
         expect(not info.get("scripts"), 'scripts require runtime = "script-host" or "luau"')
         expect(not info.get("script-permissions"), 'script-permissions require runtime = "script-host" or "luau"')
     else:
+        expect(info["api"] in SCRIPT_APIS, f"Script mods need an API of {', '.join(SCRIPT_APIS)}")
         expect(not info.get("component"), "Script runtimes use a bundled script host component")
         scripts = info.get("scripts")
         expect(

@@ -707,6 +707,27 @@ mod tests {
             fields["api"]["enum"],
             serde_json::json!(crate::manifest::API_VERSIONS)
         );
+        // The script rule's list is what a script manifest may ask for.
+        let script_rule = schema["$defs"]["release"]["allOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["if"]["required"][0] == "scripts")
+            .unwrap();
+        for runtime in ["luau", "script-host"] {
+            let taken: Vec<_> = crate::manifest::API_VERSIONS
+                .iter()
+                .filter(|api| {
+                    crate::Manifest::parse(&format!(
+                        "id = \"script-mod\"\nname = \"A\"\nversion = \"1.0.0\"\napi = \"{api}\"\n\
+                         runtime = \"{runtime}\"\nscripts = [\"main.lua\"]\nauthors = [\"T\"]\n\
+                         license = \"MIT\"\ndescription = \"A\"\nfunction-prefix = \"A_\"\n"
+                    ))
+                    .is_ok()
+                })
+                .collect();
+            assert_eq!(script_rule["then"]["properties"]["api"]["enum"], serde_json::json!(taken), "{runtime}");
+        }
         let newest = ApiVersion::parse(crate::manifest::API_VERSIONS.last().unwrap()).unwrap();
         let sorted = |mut list: Vec<String>| {
             list.sort();

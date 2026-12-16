@@ -327,14 +327,23 @@ fn script_entries_parse_and_bad_kinds_reject_the_source() {
         assert!(parse(&index).is_ok(), "{field} = {value}");
     }
 
-    // No API ceiling here: a newer API parses and is this release's own "unsupported", so the
-    // game stays the judge of runtime against API at load time.
-    let mut index = valid_index();
-    let mut entry = script_entry("script-mod");
-    entry["api"] = json!("0.99");
-    index["mods"] = json!([entry]);
-    let catalog = parse(&index).unwrap();
-    assert!(!catalog.mods[0].current.compatible());
+    // The game refuses 0.4 and later for both script runtimes. That stops the release, not its
+    // source: a compiled mod beside it, on 0.4 too, still installs.
+    for runtime in ["luau", "script-host"] {
+        for (api, runs) in [("0.1", true), ("0.3.1", true), ("0.4", false), ("0.99", false)] {
+            let mut index = valid_index();
+            let mut entry = script_entry("script-mod");
+            entry["runtime"] = json!(runtime);
+            entry["api"] = json!(api);
+            index["mods"][0]["api"] = json!("0.4");
+            index["mods"].as_array_mut().unwrap().push(entry);
+            let catalog = parse(&index).unwrap();
+            assert!(catalog.mods[0].current.compatible(), "{runtime} {api}");
+            let reason = catalog.mods[1].current.unsupported();
+            assert_eq!(reason.is_none(), runs, "{runtime} {api}");
+            assert!(reason.is_none_or(|r| r.contains(&format!("API {api}"))), "{runtime} {api}");
+        }
+    }
 }
 
 #[test]
@@ -412,6 +421,13 @@ fn the_launcher_knows_every_api_and_permission_of_the_schema() {
     .unwrap();
     let fields = &schema["$defs"]["release"]["properties"];
     assert_eq!(fields["api"]["enum"], json!(APIS));
+    let script_rule = schema["$defs"]["release"]["allOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["if"]["required"][0] == "scripts")
+        .unwrap();
+    assert_eq!(script_rule["then"]["properties"]["api"]["enum"], json!(SCRIPT_APIS));
     let listed: BTreeSet<_> = fields["permissions"]["items"]["enum"]
         .as_array()
         .unwrap()
