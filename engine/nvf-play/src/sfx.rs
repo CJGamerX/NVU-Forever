@@ -3243,7 +3243,7 @@ mod tests {
         let samples = out.drain_samples(96 * 20);
         let peak = samples[0].abs();
         assert!(peak > 0.0);
-        for pair in samples.chunks_exact(4) {
+        for &pair in samples.as_chunks::<4>().0 {
             assert_eq!(pair, [samples[0], samples[0], -samples[0], -samples[0]]);
         }
 
