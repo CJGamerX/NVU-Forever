@@ -2426,6 +2426,7 @@ impl Plugin for ScriptPlugin {
                     crate::ScriptStep::Tutorial,
                     crate::ScriptStep::Run,
                     crate::ScriptStep::CodeModHooks,
+                    crate::ScriptStep::CodeModPhase4b,
                     crate::ScriptStep::After,
                 )
                     .chain()

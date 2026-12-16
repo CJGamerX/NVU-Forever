@@ -359,6 +359,8 @@ pub enum ScriptStep {
     Run,
     /// The code mods' hooks on what the scripts did this frame (Phase 2B).
     CodeModHooks,
+    /// Phase 4B runtime bridge (cutscenes, VATS weakpoints, radio, destructibles) [design].
+    CodeModPhase4b,
     /// What follows from the scripts' frame: world aids, control locks, the player walked or
     /// held, the clock's rate, exits.
     After,

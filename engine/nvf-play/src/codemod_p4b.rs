@@ -1428,10 +1428,16 @@ pub struct CodemodPhase4bPlugin;
 
 impl Plugin for CodemodPhase4bPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::CodeModPhase4b.configure(app);
         app.init_resource::<Phase4bBridge>()
             .init_resource::<CutsceneHudState>()
             .init_resource::<DispatchedCutsceneActorCues>()
-            .add_systems(Update, (step_phase4b_runtime, sync_cutscene_hud_ui).chain());
+            .add_systems(
+                Update,
+                (step_phase4b_runtime, sync_cutscene_hud_ui)
+                    .chain()
+                    .in_set(crate::ScriptStep::CodeModPhase4b),
+            );
     }
 }
 
