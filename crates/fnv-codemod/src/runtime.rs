@@ -518,7 +518,8 @@ pub struct Host {
     /// other than time raises it, as the tests share one engine whose epoch every
     /// parallel test's frame advances (#7120).
     visual_epochs: u64,
-    #[cfg(test)]
+    /// Epochs an audio-decide pass may run ([`AUDIO_EPOCHS`]); raised the same way, by a
+    /// test that checks something other than time (#8394).
     audio_epochs: u64,
     #[cfg(test)]
     audio_epoch_gate: Option<Arc<AtomicBool>>,
@@ -704,7 +705,6 @@ impl Host {
             saved: BTreeMap::new(),
             visual_start: 0,
             visual_epochs: VISUAL_EPOCHS,
-            #[cfg(test)]
             audio_epochs: AUDIO_EPOCHS,
             #[cfg(test)]
             audio_epoch_gate: None,
@@ -2616,6 +2616,16 @@ impl Host {
         self.visual_epochs = u64::MAX / 2;
     }
 
+    /// Lets every audio-decide pass run without its wall-clock limit ([`AUDIO_EPOCHS`]),
+    /// for a test in another crate that checks something other than time: as with
+    /// [`Host::lift_visual_time_limit`], every parallel test advances the one engine's
+    /// epoch, so a busy runner stopped a test mod's `on-sounds-start` and the test read
+    /// its sound unchanged (`voice::tests` in nvf-play, #8394).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lift_audio_time_limit(&mut self) {
+        self.audio_epochs = u64::MAX / 2;
+    }
+
     #[cfg(test)]
     pub(crate) fn disable_audio_epoch_limit(&mut self) {
         self.audio_epochs = u64::MAX / 2;
@@ -3217,7 +3227,6 @@ impl Host {
                 continue;
             }
 
-            #[cfg(test)]
             let audio_epochs = self.audio_epochs;
             #[cfg(test)]
             let epoch_gate = self.audio_epoch_gate.clone();
@@ -3239,7 +3248,7 @@ impl Host {
                     tier.store.set_epoch_deadline(audio_epochs);
                 }
                 #[cfg(not(test))]
-                tier.store.set_epoch_deadline(AUDIO_EPOCHS);
+                tier.store.set_epoch_deadline(audio_epochs);
                 tier.store.data_mut().in_audio_decide = true;
                 tier.store.data().scope.begin();
                 let outcome = contain_host_panic(|| {
