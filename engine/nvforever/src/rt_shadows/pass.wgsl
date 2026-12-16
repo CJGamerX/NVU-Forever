@@ -236,118 +236,118 @@ fn visibility_pass(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_
         var vis = vec4<f32>(1.0);
         var dist = 0.0;
         // HALF: var contact = -1.0;
-        // Reverse depth: 0 is nothing drawn; near-zero depth overflows world_at.
-        if d > 1e-7 {
-            let world = world_at(p, d);
-            let raw_dist = -dot(params.view_z, vec4<f32>(world, 1.0));
-            if raw_dist > 0.0 && raw_dist < 60000.0 && all(abs(world) < vec3<f32>(1e15)) {
-                dist = raw_dist;
-                // The normal from the neighbour on each axis whose distance is nearer the texel's (the
-                // texel's own surface across a silhouette), each difference taken along +x and +y.
-                let xl = neighbour(p, vec2<i32>(-1, 0), full);
-                let xr = neighbour(p, vec2<i32>(1, 0), full);
-                let yu = neighbour(p, vec2<i32>(0, -1), full);
-                let yd = neighbour(p, vec2<i32>(0, 1), full);
-                let sx = nearer(dist, view_dist(xl.world), view_dist(xr.world), xl.ok, xr.ok);
-                let sy = nearer(dist, view_dist(yu.world), view_dist(yd.world), yu.ok, yd.ok);
-                let wx = select(world - xl.world, xr.world - world, sx > 0);
-                let wy = select(world - yu.world, yd.world - world, sy > 0);
-                var n = cross(wx, wy);
-                if sx == 0 || sy == 0 {
-                    n = vec3<f32>(0.0);
-                }
-                let n2 = dot(n, n);
-                let ok = n2 > 1e-12 && n2 < 1e30;
-                if ok {
-                    n = normalize(n);
-                } else {
-                    n = vec3<f32>(0.0);
-                }
-                if dot(n, params.eye.xyz - world) < 0.0 {
-                    n = -n;
-                }
-                // Contact needs a reliable plane for its near-tangent rays. Skip unresolved
-                // silhouette samples; the main pass drops their negative G during the resolve.
-                // HALF: if params.origin.w != 0u && ok && abs(dot(params.view_z.xyz, wx)) <= max(0.75, 0.002 * dist) && abs(dot(params.view_z.xyz, wy)) <= max(0.75, 0.002 * dist) {
-                // HALF:     contact = half_contact(world, n, params.origin.w);
-                // HALF: }
-                let origin = world + n * (0.5 + dist * params.eye.w);
-                // The lamps, one block a slot and no loop over them [observed]: on a Radeon 780M under AMD's
-                // own Vulkan driver (26.8.1 and 26.11.2, LLPC) the game crashed natively in amdvlk64.dll in
-                // every form of this lamp loop tried (the unchanged `for` with four `continue`s 7 of 7 and
-                // more before, `loop`/`continuing` 3 of 3, the `for` with its exits folded into one
-                // condition 1 of 3). The diagnostic variant `unrolled` (a start-up rewrite of the kernel
-                // text behind a debug switch on a local branch; the same code lines as this block written
-                // once a slot) ran 18 of 18 (two rooms, the lamp shadows, the Pronounced look's contact
-                // rays, both together); then this kernel's own text ran 14 of 14 there (driver 26.11.2,
-                // runs of 30 s: the saloon with either row and both, Doc Mitchell's house with the lamp
-                // shadows). What was varied is the lamp loop alone: its `ray_query` declared in the loop's
-                // body, the slot index in the cull mask and in `vis[k]`. The contact kernel
-                // (half_contact.wgsl) has its own `for` around ray queries (`pairs` of them: 2 with the
-                // Pronounced look's values, rt_settings.rs `LOOKS`) and ran in those runs without a crash.
-                // [hypothesis] the driver's compiler fails
-                // on something in the lamp loop's shape; which part is not known. A `for` or `loop` must
-                // not come back here without running it on that driver.
-                // pass.rs `shader_text` writes the block between the two marker lines once per slot
-                // (`choose::K` of them), its `k` made the slot's own; the file as it stands is slot 0's alone.
-                // LAMP_SLOTS_BEGIN
-                {
-                    let k = 0u;
-                    let lamp = params.lamps[2u * k];
-                    let cone = params.lamps[2u * k + 1u];
-                    let to = lamp.xyz - origin;
-                    let len = length(to);
-                    // The condition holds only where len >= 1e-3: every ray cast has `to / len`. A NaN
-                    // length casts no ray; pass.rs `lamp_words` writes reach 0 for a non-finite or
-                    // non-positive range or position, so only a NaN origin could give one.
-                    let dir = to / max(len, 1e-3);
-                    // In reach, not too near; conservative: only a surface clearly turned away is left lit
-                    // (the lamp's own N.L takes it away there); in the spot's cone.
-                    if lamp.w > 0.0 && len < lamp.w && len >= 1e-3 && !(ok && dot(n, dir) < -0.25) && !(cone.w > -1.5 && dot(-dir, cone.xyz) < cone.w) {
-                        let end = max(len - min(f32(params.room.w), 0.5 * len), 0.0);
-                        var rq: ray_query;
-                        // The slot's own bit beside the shadow rays' mask: a movable that is a housing of
-                        // this slot's lamp carries the other slots' bits alone (effects.rs `mask_of`).
-                        rayQueryInitialize(&rq, scene, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT, params.origin.z | (MASK_SLOT << k), 0.0, end, origin, dir));
-                        rays += 1u;
-                        while rayQueryProceed(&rq) {
-                            let c = rayQueryGetCandidateIntersection(&rq);
-                            if c.kind == RAY_QUERY_INTERSECTION_TRIANGLE {
-                                // The static copy with housings: its geometries' count first, their firsts,
-                                // then each geometry's housing (none: 0xffffffff). A housing's primitives are
-                                // all candidates: passed by a ray toward the lamp it sits at, met by any other.
-                                let seg = c.instance_custom_data & (HOUSING_BIT - 1u);
-                                var first = 0u;
-                                var keep = true;
-                                if (c.instance_custom_data & HOUSING_BIT) != 0u {
-                                    let count = firsts[seg];
-                                    first = firsts[seg + 1u + c.geometry_index];
-                                    let h = firsts[seg + 1u + count + c.geometry_index];
-                                    if h != NONE {
-                                        keep = housing_gap(h, lamp.xyz) > HOUSING_MARGIN;
-                                        housing_candidates += 1u;
-                                    } else {
-                                        candidates += 1u;
-                                    }
+        // Reverse depth: 0 is nothing drawn; a near-zero depth overflows world_at. The position and
+        // its view distance are worked out before the one branch, so the lamp block below sits where
+        // it did before #8340 (its comment: the shape is not to change without a run on that driver);
+        // what a tiny depth gives is computed and then refused. Past 60000 units of view distance the
+        // texel is left lit and its distance 0 (nothing drawn): the main pass takes the darker of
+        // this and the shadow map, which still applies there [design, #8340].
+        let world = world_at(p, d);
+        let raw_dist = -dot(params.view_z, vec4<f32>(world, 1.0));
+        if d > 1e-7 && raw_dist > 0.0 && raw_dist < 60000.0 && all(abs(world) < vec3<f32>(1e15)) {
+            dist = raw_dist;
+            // The normal from the neighbour on each axis whose distance is nearer the texel's (the
+            // texel's own surface across a silhouette), each difference taken along +x and +y.
+            let xl = neighbour(p, vec2<i32>(-1, 0), full);
+            let xr = neighbour(p, vec2<i32>(1, 0), full);
+            let yu = neighbour(p, vec2<i32>(0, -1), full);
+            let yd = neighbour(p, vec2<i32>(0, 1), full);
+            let sx = nearer(dist, view_dist(xl.world), view_dist(xr.world), xl.ok, xr.ok);
+            let sy = nearer(dist, view_dist(yu.world), view_dist(yd.world), yu.ok, yd.ok);
+            let wx = select(world - xl.world, xr.world - world, sx > 0);
+            let wy = select(world - yu.world, yd.world - world, sy > 0);
+            var n = cross(wx, wy);
+            if sx == 0 || sy == 0 {
+                n = vec3<f32>(0.0);
+            }
+            let n2 = dot(n, n);
+            let ok = n2 > 1e-12 && n2 < 1e30;
+            // A normal that is not usable is 0 (the select drops what normalize gives for it).
+            n = select(vec3<f32>(0.0), normalize(n), ok);
+            if dot(n, params.eye.xyz - world) < 0.0 {
+                n = -n;
+            }
+            // Contact needs a reliable plane for its near-tangent rays. Skip unresolved
+            // silhouette samples; the main pass drops their negative G during the resolve.
+            // HALF: if params.origin.w != 0u && ok && abs(dot(params.view_z.xyz, wx)) <= max(0.75, 0.002 * dist) && abs(dot(params.view_z.xyz, wy)) <= max(0.75, 0.002 * dist) {
+            // HALF:     contact = half_contact(world, n, params.origin.w);
+            // HALF: }
+            let origin = world + n * (0.5 + dist * params.eye.w);
+            // The lamps, one block a slot and no loop over them [observed]: on a Radeon 780M under AMD's
+            // own Vulkan driver (26.8.1 and 26.11.2, LLPC) the game crashed natively in amdvlk64.dll in
+            // every form of this lamp loop tried (the unchanged `for` with four `continue`s 7 of 7 and
+            // more before, `loop`/`continuing` 3 of 3, the `for` with its exits folded into one
+            // condition 1 of 3). The diagnostic variant `unrolled` (a start-up rewrite of the kernel
+            // text behind a debug switch on a local branch; the same code lines as this block written
+            // once a slot) ran 18 of 18 (two rooms, the lamp shadows, the Pronounced look's contact
+            // rays, both together); then this kernel's own text ran 14 of 14 there (driver 26.11.2,
+            // runs of 30 s: the saloon with either row and both, Doc Mitchell's house with the lamp
+            // shadows). What was varied is the lamp loop alone: its `ray_query` declared in the loop's
+            // body, the slot index in the cull mask and in `vis[k]`. The contact kernel
+            // (half_contact.wgsl) has its own `for` around ray queries (`pairs` of them: 2 with the
+            // Pronounced look's values, rt_settings.rs `LOOKS`) and ran in those runs without a crash.
+            // [hypothesis] the driver's compiler fails
+            // on something in the lamp loop's shape; which part is not known. A `for` or `loop` must
+            // not come back here without running it on that driver.
+            // pass.rs `shader_text` writes the block between the two marker lines once per slot
+            // (`choose::K` of them), its `k` made the slot's own; the file as it stands is slot 0's alone.
+            // LAMP_SLOTS_BEGIN
+            {
+                let k = 0u;
+                let lamp = params.lamps[2u * k];
+                let cone = params.lamps[2u * k + 1u];
+                let to = lamp.xyz - origin;
+                let len = length(to);
+                // The condition holds only where len >= 1e-3: every ray cast has `to / len`. A NaN
+                // length casts no ray; pass.rs `lamp_words` writes reach 0 for a non-finite or
+                // non-positive range or position, so only a NaN origin could give one.
+                let dir = to / max(len, 1e-3);
+                // In reach, not too near; conservative: only a surface clearly turned away is left lit
+                // (the lamp's own N.L takes it away there); in the spot's cone.
+                if lamp.w > 0.0 && len < lamp.w && len >= 1e-3 && !(ok && dot(n, dir) < -0.25) && !(cone.w > -1.5 && dot(-dir, cone.xyz) < cone.w) {
+                    let end = max(len - min(f32(params.room.w), 0.5 * len), 0.0);
+                    var rq: ray_query;
+                    // The slot's own bit beside the shadow rays' mask: a movable that is a housing of
+                    // this slot's lamp carries the other slots' bits alone (effects.rs `mask_of`).
+                    rayQueryInitialize(&rq, scene, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT, params.origin.z | (MASK_SLOT << k), 0.0, end, origin, dir));
+                    rays += 1u;
+                    while rayQueryProceed(&rq) {
+                        let c = rayQueryGetCandidateIntersection(&rq);
+                        if c.kind == RAY_QUERY_INTERSECTION_TRIANGLE {
+                            // The static copy with housings: its geometries' count first, their firsts,
+                            // then each geometry's housing (none: 0xffffffff). A housing's primitives are
+                            // all candidates: passed by a ray toward the lamp it sits at, met by any other.
+                            let seg = c.instance_custom_data & (HOUSING_BIT - 1u);
+                            var first = 0u;
+                            var keep = true;
+                            if (c.instance_custom_data & HOUSING_BIT) != 0u {
+                                let count = firsts[seg];
+                                first = firsts[seg + 1u + c.geometry_index];
+                                let h = firsts[seg + 1u + count + c.geometry_index];
+                                if h != NONE {
+                                    keep = housing_gap(h, lamp.xyz) > HOUSING_MARGIN;
+                                    housing_candidates += 1u;
                                 } else {
-                                    first = firsts[seg + c.geometry_index];
                                     candidates += 1u;
                                 }
-                                if keep {
-                                    let tri = first + c.primitive_index;
-                                    if tri < params.room.x || solid(tri, c.barycentrics) {
-                                        rayQueryConfirmIntersection(&rq);
-                                    }
+                            } else {
+                                first = firsts[seg + c.geometry_index];
+                                candidates += 1u;
+                            }
+                            if keep {
+                                let tri = first + c.primitive_index;
+                                if tri < params.room.x || solid(tri, c.barycentrics) {
+                                    rayQueryConfirmIntersection(&rq);
                                 }
                             }
                         }
-                        if rayQueryGetCommittedIntersection(&rq).kind != RAY_QUERY_INTERSECTION_NONE {
-                            vis[k] = 0.0;
-                        }
+                    }
+                    if rayQueryGetCommittedIntersection(&rq).kind != RAY_QUERY_INTERSECTION_NONE {
+                        vis[k] = 0.0;
                     }
                 }
-                // LAMP_SLOTS_END
             }
+            // LAMP_SLOTS_END
         }
         textureStore(visibility, vec2<i32>(id.xy), vis);
         textureStore(distances, vec2<i32>(id.xy), vec4<f32>(dist, 0.0, 0.0, 0.0));
