@@ -285,10 +285,17 @@ impl SourceWatch {
     fn prune_tombstones(&mut self, now: Instant, budget: &RebuildBudget) {
         let exhausted = budget.exhausted();
         self.tracks.retain(|_, t| {
-            t.phase.is_some()
-                || t.mean.is_some()
-                || now.duration_since(t.since) <= CYCLE_WINDOW
-                || (!exhausted && t.installed.is_some())
+            if t.phase.is_some() || t.mean.is_some() || now.duration_since(t.since) <= CYCLE_WINDOW || (!exhausted && t.installed.is_some()) {
+                return true;
+            }
+            // A lit installed pose or a cleared mean leaves the GPU only through a relight. Hold
+            // the tombstone, lighting nothing, until that relight is accepted; then it goes.
+            if t.force_light || t.installed.is_some_and(|r| r.active) {
+                t.installed = None;
+                t.force_light = true;
+                return true;
+            }
+            false
         });
     }
 
@@ -323,6 +330,7 @@ impl SourceWatch {
                                 !self.found.contains(&(false, *k))
                                     && t.lit_in_clip.is_none()
                                     && t.mean.is_none()
+                                    && !t.force_light
                                     && t.installed.is_none_or(|r| !r.active)
                                     && t.phase.is_none_or(|r| !r.active)
                             })
@@ -660,6 +668,9 @@ mod tests {
         let mut watch = SourceWatch::new(initial_rows, start, None, false);
         assert_eq!(watch.tracks.len(), MAX_WATCHED_BLENDS);
         watch.tracks.get_mut(&flashing_dark).unwrap().lit_in_clip = Some(sign());
+        // The first plain track eviction would pick, but its cleared mean still awaits a relight.
+        let awaiting_relight = *plain_inactive.iter().max().unwrap();
+        watch.tracks.get_mut(&awaiting_relight).unwrap().force_light = true;
 
         w.resource_mut::<Assets<NifMaterial>>().get_mut(&toggled_mat).unwrap().base.emissive = LinearRgba::rgb(1.0, 0.5, 0.25);
         let mut newly_active = Vec::new();
@@ -668,22 +679,27 @@ mod tests {
         }
 
         let now = start + POLL / 2;
-        watch.discover = now;
         let mut budget = RebuildBudget::default();
-        while watch.due(now) {
-            let area = scope.clone();
+        let walk = |w: &mut World, mut watch: SourceWatch, budget: RebuildBudget, now: Instant| {
+            watch.discover = now;
             let mut state = Some((watch, budget));
-            let (next_watch, next_budget, res) = w
-                .run_system_once(move |capture: Capture| {
-                    let (mut watch, budget) = state.take().unwrap();
-                    let res = watch.poll(now, &capture, &area, &budget);
-                    (watch, budget, res)
-                })
-                .unwrap();
-            res.unwrap();
-            watch = next_watch;
-            budget = next_budget;
-        }
+            loop {
+                let area = scope.clone();
+                let (watch, budget, res) = w
+                    .run_system_once(move |capture: Capture| {
+                        let (mut watch, budget) = state.take().unwrap();
+                        let res = watch.poll(now, &capture, &area, &budget);
+                        (watch, budget, res)
+                    })
+                    .unwrap();
+                res.unwrap();
+                if !watch.due(now) {
+                    return (watch, budget);
+                }
+                state = Some((watch, budget));
+            }
+        };
+        (watch, budget) = walk(&mut w, watch, budget, now);
 
         assert_eq!(watch.tracks.len(), MAX_WATCHED_BLENDS);
         for id in &newly_active {
@@ -691,8 +707,19 @@ mod tests {
         }
         assert!(watch.tracks.contains_key(&existing_turned_active), "existing blend observed active must not be evicted");
         assert!(watch.tracks.contains_key(&flashing_dark), "flashing sign with lit_in_clip must not be evicted");
+        assert!(watch.tracks.contains_key(&awaiting_relight), "a track awaiting its forced relight must not be evicted");
         let remaining_plain = plain_inactive.iter().filter(|id| watch.tracks.contains_key(id)).count();
         assert_eq!(remaining_plain, plain_inactive.len() - newly_active.len());
+
+        // Its relight is scheduled; once accepted, the next walk may evict it.
+        let settled = start + SETTLE;
+        assert_eq!(watch.decision(settled, &budget), Some(Refresh::Relight));
+        watch.accept_light(settled);
+        assert!(!watch.tracks[&awaiting_relight].force_light);
+        let one_more = spawn_blend(&mut w, 0x4000, &active_mat);
+        (watch, _) = walk(&mut w, watch, budget, settled);
+        assert!(watch.tracks.contains_key(&one_more));
+        assert!(!watch.tracks.contains_key(&awaiting_relight), "after its relight the track is evictable again");
     }
 
     #[test]
@@ -713,7 +740,31 @@ mod tests {
         assert!(budget.exhausted());
         watch.prune_tombstones(despawned_at + CYCLE_WINDOW, &budget);
         assert!(watch.tracks.contains_key(&id), "tombstone stays during classification window");
-        watch.prune_tombstones(despawned_at + CYCLE_WINDOW + POLL, &budget);
-        assert!(watch.tracks.is_empty(), "stale despawned track is pruned once rebuild budget is exhausted");
+        let late = despawned_at + CYCLE_WINDOW + POLL;
+        watch.prune_tombstones(late, &budget);
+        assert!(watch.poses().is_empty(), "the despawned sign's pose is dropped once rebuild budget is exhausted");
+        assert_eq!(watch.decision(late, &budget), Some(Refresh::Relight), "dropping a lit pose schedules a relight");
+        watch.accept_light(late);
+        watch.prune_tombstones(late + POLL, &budget);
+        assert!(watch.tracks.is_empty(), "stale despawned track is pruned once its relight is accepted");
+    }
+
+    #[test]
+    fn a_tombstone_awaiting_its_forced_relight_survives_pruning() {
+        // A sign despawned while cycling: its mean has just cleared, so the GPU still holds the
+        // mean emission and only the forced relight takes it off.
+        let start = Instant::now();
+        let mut watch = SourceWatch::new(vec![sign()], start, None, false);
+        let id = sign().entity;
+        let track = watch.tracks.get_mut(&id).unwrap();
+        (track.phase, track.installed, track.mean, track.force_light) = (None, None, None, true);
+        let budget = RebuildBudget::default();
+        let late = start + CYCLE_WINDOW + POLL;
+        watch.prune_tombstones(late, &budget);
+        assert!(watch.tracks.get(&id).is_some_and(|t| t.force_light), "a pending forced relight keeps the tombstone");
+        assert_eq!(watch.decision(late, &budget), Some(Refresh::Relight));
+        watch.accept_light(late);
+        watch.prune_tombstones(late, &budget);
+        assert!(watch.tracks.is_empty(), "the tombstone goes once its relight is accepted");
     }
 }

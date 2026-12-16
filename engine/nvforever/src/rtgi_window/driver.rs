@@ -70,10 +70,11 @@ fn lamp_component_equivalent(a: f32, b: f32) -> bool {
 fn lamps_equivalent(a: &[LampSeen], b: &[LampSeen]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(x, y)| {
-            x.position == y.position
-                && x.range == y.range
-                && x.cone == y.cone
-                && x.display.into_iter().zip(y.display).all(|(c, d)| lamp_component_equivalent(c, d))
+            let LampSeen { position, display, range, cone } = x;
+            *position == y.position
+                && *range == y.range
+                && *cone == y.cone
+                && display.iter().zip(y.display).all(|(&c, d)| lamp_component_equivalent(c, d))
         })
 }
 
