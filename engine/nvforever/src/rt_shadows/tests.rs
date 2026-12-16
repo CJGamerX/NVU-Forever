@@ -605,6 +605,22 @@ mod hard {
         }
     }
 
+    #[test]
+    fn pass_and_half_contact_guard_non_finite_rays() {
+        let pass = include_str!("pass.wgsl");
+        assert!(pass.contains("if !(d > 1e-7) {"));
+        // One branch, as before #8340: the lamp block sits at the depth it was run at on the Radeon 780M
+        // (pass.wgsl, the comment above LAMP_SLOTS_BEGIN), so its marker is 12 spaces in, under one `if`.
+        assert!(pass.contains("        if d > 1e-7 && raw_dist > 0.0 && raw_dist < 60000.0 && all(abs(world) < vec3<f32>(1e15)) {"));
+        assert!(pass.lines().any(|l| l == "            // LAMP_SLOTS_BEGIN"));
+        assert!(!pass.contains("if raw_dist > 0.0"));
+        assert!(pass.contains("n = select(vec3<f32>(0.0), normalize(n), ok);"));
+        assert!(pass.contains("let ok = n2 > 1e-12 && n2 < 1e30;"));
+        let half = include_str!("half_contact.wgsl");
+        assert!(half.contains("if !(dot(n, n) >= 1e-8 && dot(n, n) < 1e30 && abs(n.y) < 0.90) { return 0.0; }"));
+        assert!(half.contains("if !(dir2 > 1e-12 && dir2 < 1e30 && reach > 0.15 && reach < 1e6 && all(abs(origin) < vec3<f32>(1e15)))"));
+    }
+
     /// The real kernel's lamps in the form the device was seen to run [observed: on a Radeon 780M under
     /// AMD's own Vulkan driver every form of the lamp loop tried crashed; the diagnostic variant
     /// `unrolled`, a start-up rewrite of the kernel text behind a debug switch on a local branch with
