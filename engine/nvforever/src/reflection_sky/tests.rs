@@ -1096,3 +1096,109 @@ fn without_the_scene_cube_every_near_room_keeps_its_probe() {
         }
     }
 }
+
+/// Room probes carry `SlotAware` so `place_layers::follow` keeps them on the current place's
+/// slot, and initialize directly on Slot B or C when spawned there (#8334).
+#[test]
+fn room_probes_follow_the_current_slot_and_spawn_on_slots_b_and_c() {
+    use crate::place_layers::{follow, PlaceSlots, Slot, SlotAware};
+    use bevy::camera::visibility::RenderLayers;
+
+    let rooms = corridor_and_command_room();
+    let wanted = vec![(rooms[0].id, bevy_box(&rooms[0]))];
+    let light = command_room_light();
+    let profile = DomeProfile::fallback();
+
+    for slot in [Slot::A, Slot::B, Slot::C] {
+        let mut world = World::new();
+        world.insert_resource(ReflectionSky::default());
+        let mut schedule = Schedule::default();
+        let wanted = wanted.clone();
+        let light = light.clone();
+        let profile = profile.clone();
+        schedule.add_systems(move |mut commands: Commands, mut state: ResMut<ReflectionSky>, mut probes: Query<(Entity, &mut room_probes::RoomProbe)>| {
+            room_probes::update(&mut state, &mut commands, &mut probes, Some(&light), &wanted, None, Vec3::ZERO, &[], &profile, slot);
+        });
+        schedule.run(&mut world);
+
+        let mut q = world.query_filtered::<(Entity, Option<&RenderLayers>, Has<SlotAware>), With<room_probes::RoomProbe>>();
+        let (probe, layers, aware) = q.single(&world).expect("one room probe spawned");
+        assert!(aware, "RoomProbe carries SlotAware in {slot:?}");
+        let expected = (slot != Slot::A).then(|| RenderLayers::layer(slot.place()));
+        assert_eq!(layers.cloned(), expected, "initial RenderLayers on spawn in {slot:?}");
+
+        let mut follow_schedule = Schedule::default();
+        follow_schedule.add_systems(follow);
+        for next in [Slot::B, Slot::C, Slot::A] {
+            world.insert_resource(PlaceSlots { current: next, staged: None });
+            follow_schedule.run(&mut world);
+            assert_eq!(world.get::<RenderLayers>(probe), Some(&RenderLayers::layer(next.place())), "remapped to {next:?}");
+        }
+    }
+}
+
+/// Staged-place lamps (under a Slot B `PlaceRoot` while Slot A is current, and under a Slot
+/// A `PlaceRoot` while Slot B is current) are excluded from the gathered lamps (#8334).
+#[test]
+fn staged_place_lamps_are_excluded_from_gathered_lamps() {
+    use crate::place_layers::{tag, PlaceLayered, PlaceRoot, PlaceSlots, Slot};
+
+    let (mut app, _) = running_producer();
+    app.world_mut().resource_mut::<SkyState>().interior = Some(warm_interior());
+    app.insert_resource(PlaceSlots { current: Slot::A, staged: Some(Slot::B) });
+
+    let root_a = app.world_mut().spawn(PlaceRoot { slot: Slot::A }).id();
+    let root_b = app.world_mut().spawn(PlaceRoot { slot: Slot::B }).id();
+    let cell_a = app.world_mut().spawn(ChildOf(root_a)).id();
+    let cell_b = app.world_mut().spawn(ChildOf(root_b)).id();
+    let unit = crate::sky::light_unit();
+    let spawn_lamp = |world: &mut World, parent: Entity, pos: Vec3, rgb: [f32; 3]| {
+        world
+            .spawn((
+                crate::lights::SessionLight::test_stub(),
+                PointLight {
+                    color: crate::lights::display_color(rgb),
+                    intensity: crate::lights::lumens(2.0, unit),
+                    range: 400.0,
+                    ..default()
+                },
+                GlobalTransform::from_translation(pos),
+                InheritedVisibility::VISIBLE,
+                ChildOf(parent),
+            ))
+            .id()
+    };
+    let lamp_a = spawn_lamp(app.world_mut(), cell_a, Vec3::new(100.0, 50.0, 0.0), [1.0, 0.5, 0.2]);
+    let lamp_b = spawn_lamp(app.world_mut(), cell_b, Vec3::new(-100.0, 50.0, 0.0), [0.2, 0.6, 1.0]);
+
+    let lamp_ids = |app: &App| -> Vec<u64> {
+        match app.world().resource::<ReflectionSky>().last.as_ref() {
+            Some(Inputs::Indoors { room: Some(r), .. }) => r.lamps.iter().map(|l| l.id).collect(),
+            other => panic!("expected an interior room fill, got {other:?}"),
+        }
+    };
+
+    // Before `place_layers::tag` runs, `lamp_b` has no `PlaceLayered` yet and is excluded via
+    // its `PlaceRoot` ancestor.
+    settle(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp_a.to_bits()], "untagged staged Slot B lamp excluded while Slot A is current");
+
+    // Once `place_layers::tag` runs, `lamp_b` carries `PlaceLayered(Slot::B)`.
+    let mut tag_schedule = Schedule::default();
+    tag_schedule.add_systems(tag);
+    tag_schedule.run(app.world_mut());
+    assert_eq!(app.world().get::<PlaceLayered>(lamp_b), Some(&PlaceLayered(Slot::B)));
+    assert_eq!(app.world().get::<PlaceLayered>(lamp_a), None);
+
+    // Switch to Slot B current with Slot A staged: only `lamp_b` enters the cube.
+    app.insert_resource(PlaceSlots { current: Slot::B, staged: Some(Slot::A) });
+    app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(1));
+    settle(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp_b.to_bits()], "staged Slot A lamp excluded while Slot B is current");
+
+    // Switch back to Slot A current with Slot B staged: tagged `lamp_b` is excluded again.
+    app.insert_resource(PlaceSlots { current: Slot::A, staged: Some(Slot::B) });
+    app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(1));
+    settle(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp_a.to_bits()], "tagged staged Slot B lamp excluded while Slot A is current");
+}

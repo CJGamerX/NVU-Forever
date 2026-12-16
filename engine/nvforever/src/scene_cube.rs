@@ -761,6 +761,18 @@ type World3d<'w, 's> = Query<
 >;
 type Capture<'w, 's> = Query<'w, 's, (&'static mut Camera, &'static mut Transform, &'static mut GlobalTransform, &'static mut Projection, &'static mut DistanceFog), (With<SceneCubeCamera>, Without<FlyCam>)>;
 
+/// Take `GeneratedEnvironmentMapLight` off the active filter entity and return to
+/// [`Stage::Idle`] when a filter pass is in flight, so Bevy does not keep filtering every
+/// frame after an early exit or room change.
+fn stop_filtering(state: &mut SceneCube, commands: &mut Commands) {
+    if let Stage::Filtering { into, .. } = state.stage {
+        if let Some(filters) = state.filters {
+            commands.entity(filters[into]).remove::<GeneratedEnvironmentMapLight>();
+        }
+        state.stage = Stage::Idle;
+    }
+}
+
 /// The main world's part (module notes): wait for the synthetic cube, then schedule faces,
 /// start the filter and bind its result.
 #[allow(clippy::too_many_arguments)]
@@ -776,6 +788,7 @@ fn drive(
     time: Res<Time<Real>>,
     sky: Option<Res<crate::reflection_sky::ReflectionSky>>,
     mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
+    slots: Option<Res<crate::place_layers::PlaceSlots>>,
 ) {
     state.frame += 1;
     let frame = state.frame;
@@ -825,6 +838,8 @@ fn drive(
             Projection::Perspective(p) => (p.near, p.far),
             _ => (5.0, crate::sky::OUTDOOR_FAR),
         };
+        let slot = slots.as_deref().map_or(crate::place_layers::Slot::A, |s| s.current);
+        let layers = crate::place_layers::twin(slot, &RenderLayers::from_layers(&[0, crate::volumetric_clouds::FLAT_CLOUD_LAYER]));
         let camera = commands
             .spawn((
                 Name::new("Scene cube camera"),
@@ -843,8 +858,9 @@ fn drive(
                 fog.cloned().unwrap_or_else(crate::sky::initial_fog),
                 // The world and the weather's flat clouds (when the volumetric clouds take
                 // their place in the main view, as for the water mirror): not the water, the
-                // player's body or arms, decals, the camera overlays or the volume.
-                RenderLayers::from_layers(&[0, crate::volumetric_clouds::FLAT_CLOUD_LAYER]),
+                // player's body or arms, decals, the camera overlays or the volume. On the
+                // current seamless doors place's slot (place_layers.rs).
+                (layers, crate::place_layers::SlotAware),
                 Transform::from_translation(gt.translation()),
             ))
             .id();
@@ -868,6 +884,7 @@ fn drive(
     let Ok((mut camera, mut transform, mut global, mut projection, mut capture_fog)) = capture.single_mut() else { return };
     if state.shared.blend_failed.load(Ordering::Acquire) {
         camera.is_active = false;
+        stop_filtering(&mut state, &mut commands);
         state.phase = Phase::Off("the blend pipeline failed");
         if let (Some((fly_entity, ..)), Some((cube, _))) = (fly, synthetic) {
             if state.bound.is_some() {
@@ -881,12 +898,14 @@ fn drive(
     }
     let Some((fly_entity, gt, _, env, fly_projection, fly_fog)) = fly else {
         camera.is_active = false;
+        stop_filtering(&mut state, &mut commands);
         return;
     };
     let Some((cube, attached)) = synthetic else {
         // The world camera lost its synthetic cube (replaced, or a new camera): drop ours too
         // until the synthetic one is back.
         camera.is_active = false;
+        stop_filtering(&mut state, &mut commands);
         if state.bound.is_some() {
             state.bound = None;
             state.fallbacks += 1;
@@ -909,9 +928,7 @@ fn drive(
         state.settle_at = None;
         // A capture under way is dropped (its faces show the place left); a filter left on
         // would run every frame.
-        if let (Stage::Filtering { into, .. }, Some(filters)) = (state.stage, state.filters) {
-            commands.entity(filters[into]).remove::<GeneratedEnvironmentMapLight>();
-        }
+        stop_filtering(&mut state, &mut commands);
         // A fade under way stops; the shown cube is no longer bound below and is written
         // whole by the new room's first capture.
         state.shown.room_changed();
@@ -1668,5 +1685,116 @@ mod tests {
     fn copied_faces_belong_to_their_refresh() {
         assert_eq!(copied_mask(3 << 8 | 0b101, 3), 0b101);
         assert_eq!(copied_mask(3 << 8 | 0b101, 4), 0);
+    }
+
+    /// A minimal app running [`drive`] with a world camera holding a ready synthetic cube.
+    fn drive_app(initial_slot: crate::place_layers::Slot) -> (App, Entity) {
+        let mut app = App::new();
+        let shared = Arc::new(Shared::default());
+        shared.filter.store(1, Ordering::Release);
+        app.insert_resource(SceneCube::new(Mode::Moved, shared))
+            .init_resource::<SceneCubeOrder>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Time<Real>>()
+            .insert_resource(crate::place_layers::PlaceSlots { current: initial_slot, staged: None })
+            .add_systems(Update, drive);
+        let mut cube = ReflectionCube::new(&mut app.world_mut().resource_mut::<Assets<Image>>());
+        cube.set_levels(Vec::new());
+        reflection_cube::test_support::mark_uploaded(&cube);
+        let light = cube.light();
+        let fly = app
+            .world_mut()
+            .spawn((
+                FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 },
+                Camera3d::default(),
+                GlobalTransform::IDENTITY,
+                Projection::Perspective(PerspectiveProjection::default()),
+                cube,
+                light,
+            ))
+            .id();
+        (app, fly)
+    }
+
+    /// Start a capture app and place it in `Stage::Filtering` with a live
+    /// `GeneratedEnvironmentMapLight` on `filters[into]`.
+    fn filtering_app(into: usize) -> (App, Entity, Entity) {
+        let (mut app, fly) = drive_app(crate::place_layers::Slot::A);
+        app.update();
+        let (filter, raw) = {
+            let mut state = app.world_mut().resource_mut::<SceneCube>();
+            assert_eq!(state.phase, Phase::On);
+            state.stage = Stage::Filtering { since: state.frame, into };
+            (state.filters.expect("filter entities")[into], state.raw.clone())
+        };
+        app.world_mut().entity_mut(filter).insert(GeneratedEnvironmentMapLight {
+            environment_map: raw,
+            intensity: reflection_cube::light_unit(),
+            ..default()
+        });
+        assert!(app.world().get::<GeneratedEnvironmentMapLight>(filter).is_some());
+        (app, fly, filter)
+    }
+
+    /// `SceneCubeCamera` carries `SlotAware`, starts on the active slot on its spawn frame,
+    /// and remaps across slots A, B and C while keeping `FLAT_CLOUD_LAYER` (#8334).
+    #[test]
+    fn scene_cube_camera_follows_place_slots_and_keeps_flat_clouds() {
+        use crate::place_layers::{follow, PlaceSlots, Slot, SlotAware};
+        let clouds = crate::volumetric_clouds::FLAT_CLOUD_LAYER;
+
+        for initial in [Slot::A, Slot::B, Slot::C] {
+            let (mut app, _) = drive_app(initial);
+            app.update();
+            let cam = app.world().resource::<SceneCube>().camera.expect("capture camera spawned");
+            assert!(app.world().get::<SlotAware>(cam).is_some(), "carries SlotAware in {initial:?}");
+            assert_eq!(
+                app.world().get::<RenderLayers>(cam),
+                Some(&RenderLayers::from_layers(&[initial.place(), clouds])),
+                "initialized directly on {initial:?} on spawn frame"
+            );
+        }
+
+        let (mut app, _) = drive_app(Slot::A);
+        app.update();
+        let cam = app.world().resource::<SceneCube>().camera.expect("capture camera spawned");
+        let mut follow_schedule = Schedule::default();
+        follow_schedule.add_systems(follow);
+        for slot in [Slot::A, Slot::B, Slot::C, Slot::A] {
+            app.world_mut().insert_resource(PlaceSlots { current: slot, staged: None });
+            follow_schedule.run(app.world_mut());
+            assert_eq!(
+                app.world().get::<RenderLayers>(cam),
+                Some(&RenderLayers::from_layers(&[slot.place(), clouds])),
+                "remapped to {slot:?}"
+            );
+        }
+    }
+
+    /// Early returns during `Stage::Filtering` (`blend_failed`, missing `FlyCam`, missing
+    /// synthetic cube) remove `GeneratedEnvironmentMapLight` and reset to `Stage::Idle` (#8334).
+    #[test]
+    fn early_returns_during_filtering_remove_generated_env_map_and_reset_stage() {
+        // Blend pipeline failure.
+        let (mut app, _, filter) = filtering_app(0);
+        app.world().resource::<SceneCube>().shared.blend_failed.store(true, Ordering::Release);
+        app.update();
+        assert!(app.world().get::<GeneratedEnvironmentMapLight>(filter).is_none(), "blend failure drops the filter");
+        assert_eq!(app.world().resource::<SceneCube>().stage, Stage::Idle);
+        assert!(matches!(app.world().resource::<SceneCube>().phase, Phase::Off(_)));
+
+        // Missing FlyCam.
+        let (mut app, fly, filter) = filtering_app(1);
+        app.world_mut().despawn(fly);
+        app.update();
+        assert!(app.world().get::<GeneratedEnvironmentMapLight>(filter).is_none(), "missing FlyCam drops the filter");
+        assert_eq!(app.world().resource::<SceneCube>().stage, Stage::Idle);
+
+        // Missing synthetic cube on FlyCam.
+        let (mut app, fly, filter) = filtering_app(0);
+        app.world_mut().entity_mut(fly).remove::<ReflectionCube>();
+        app.update();
+        assert!(app.world().get::<GeneratedEnvironmentMapLight>(filter).is_none(), "missing synthetic cube drops the filter");
+        assert_eq!(app.world().resource::<SceneCube>().stage, Stage::Idle);
     }
 }
