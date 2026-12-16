@@ -213,10 +213,14 @@ pub struct TerrainVisibility {
     pub texel: f32,
     /// Texels per side.
     pub side: u32,
+    /// Height baseline subtracted from near `Rgba16Float` shadow heights.
+    pub base_y: f32,
     /// The far map's uv offset (docs/design/far-shadows.md), when one is published in rows
     /// `side..2·side` of `image`: its texel [`TERRAIN_FAR_RATIO`] times `texel`, its side `side`,
     /// so its uv scale is `uv_scale` divided by the ratio. `None`: the near map alone.
     pub far_offset: Option<Vec2>,
+    /// Height baseline subtracted from far `Rgba16Float` shadow heights.
+    pub far_base_y: f32,
 }
 
 /// The terrain receiver's constants (sun_visibility.wesl `NVF_TERRAIN_*`, word for word;
@@ -251,7 +255,10 @@ fn smooth(t: f32) -> f32 {
 /// the penumbra.
 #[cfg_attr(not(test), allow(dead_code))] // the receivers' formulas, which the tests hold
 pub fn terrain_lit(s: Vec4, y: f32, extra: f32, texel: f32) -> f32 {
-    let band = (s.y * TERRAIN_PENUMBRA).max(TERRAIN_SOFT_MIN * texel) + extra;
+    if s.x <= crate::terrain_shadows::NO_SHADOW_F16_CUTOFF {
+        return 1.0;
+    }
+    let band = (s.y * (crate::terrain_shadows::DIST_SCALE * TERRAIN_PENUMBRA)).max(TERRAIN_SOFT_MIN * texel) + extra;
     smooth(((y - s.x) / band + 1.0).clamp(0.0, 1.0))
 }
 
@@ -307,7 +314,7 @@ fn terrain_near_with_tan(u: &SunVisibilityUniform, load: &impl Fn(IVec2) -> Vec4
     let (t00, t10, t01, t11) = (load(i0), load(IVec2::new(i1.x, i0.y)), load(IVec2::new(i0.x, i1.y)), load(i1));
     let (w00, w10, w01, w11) = ((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
     let relief = w00 * t00.z + w10 * t10.z + w01 * t01.z + w11 * t11.z;
-    let y = p.y + TERRAIN_BIAS_MIN + TERRAIN_BIAS_RELIEF * relief;
+    let y = (p.y - u.terrain_base.x) + TERRAIN_BIAS_MIN + TERRAIN_BIAS_RELIEF * relief;
     let extra = TERRAIN_SOFT_TEXELS * texel * tan_e;
     let lit = w00 * terrain_lit(t00, y, extra, texel) + w10 * terrain_lit(t10, y, extra, texel) + w01 * terrain_lit(t01, y, extra, texel) + w11 * terrain_lit(t11, y, extra, texel);
     (lit, edge)
@@ -341,7 +348,7 @@ fn terrain_far_with_tan(u: &SunVisibilityUniform, load: &impl Fn(IVec2) -> Vec4,
     let t = [load(i0 + row), load(IVec2::new(i1.x, i0.y) + row), load(IVec2::new(i0.x, i1.y) + row), load(i1 + row)];
     let w = [(1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y];
     let relief: f32 = (0..4).map(|i| w[i] * t[i].z).sum();
-    let y = p.y + TERRAIN_BIAS_MIN + TERRAIN_BIAS_RELIEF * relief;
+    let y = (p.y - u.terrain_base.y) + TERRAIN_BIAS_MIN + TERRAIN_BIAS_RELIEF * relief;
     let extra = TERRAIN_SOFT_TEXELS * texel * tan_e;
     let mut out = 1.0;
     if inner > 0.0 {
@@ -414,6 +421,7 @@ pub struct SunVisibilityUniform {
     pub cloud: Vec4,
     pub terrain_uv: Vec4,
     pub terrain: Vec4,
+    pub terrain_base: Vec4,
     pub mode: UVec4,
     /// The cloud from the light volume: x its strength, y and z the low-sun band (as `cloud.zw`).
     pub volume: Vec4,
@@ -634,11 +642,13 @@ impl SunVisibilityUniform {
         if let Some(t) = v.terrain.as_ref().filter(|t| t.side > 0 && t.texel > 0.0) {
             u.terrain_uv = Vec4::new(t.uv_scale.x, t.uv_scale.y, t.uv_offset.x, t.uv_offset.y);
             u.terrain = Vec4::new(0.0, 0.0, t.texel, t.side as f32);
+            u.terrain_base = Vec4::new(t.base_y, 0.0, 0.0, 0.0);
             mask |= MASK_TERRAIN;
             // The far map: its uv offset in the two words the near map leaves unused.
             if let Some(far) = t.far_offset.filter(|o| o.is_finite()) {
                 u.terrain.x = far.x;
                 u.terrain.y = far.y;
+                u.terrain_base.y = t.far_base_y;
                 mask |= MASK_TERRAIN_FAR;
             }
         }
@@ -1158,17 +1168,18 @@ fn light_fallback(device: &RenderDevice, queue: &RenderQueue) -> TextureView {
 
 /// The terrain map's format (terrain_shadows.rs `OUTPUT_FORMAT`): binding 41 is declared
 /// unfilterable float for it (engine/vendor/README.md).
-pub const TERRAIN_FORMAT: TextureFormat = TextureFormat::Rgba32Float;
+pub const TERRAIN_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
 /// The terrain binding's stand-in while no map is uploaded: one texel of [`TERRAIN_FORMAT`]
-/// that casts nothing (S = -1e30, the producer's `NO_SHADOW`; bevy's white fallback would
+/// that casts nothing (S = -65000, the producer's `NO_SHADOW_F16`; bevy's white fallback would
 /// read S = 1 and shade every receiver below y = 1). Whenever it is bound in place of a
 /// requested map, [`usable_uniform`] clears the uniform's terrain bit, so the shader returns
 /// T = 1 before any load; the texel only matters if something reads it anyway.
 fn terrain_fallback(device: &RenderDevice, queue: &RenderQueue) -> TextureView {
     crate::rtgi_volume::outside_frame_gpu();
-    let texel = [crate::terrain_shadows::NO_SHADOW, 0.0, 0.0, 0.0];
-    let bytes: Vec<u8> = texel.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let no = crate::terrain_shadows::NO_SHADOW_F16;
+    let texel = [no, 0.0, 0.0, no];
+    let bytes: Vec<u8> = texel.iter().flat_map(|&v| half::f16::from_f32(v).to_le_bytes()).collect();
     let texture = device.create_texture_with_data(
         queue,
         &TextureDescriptor {
@@ -1763,11 +1774,11 @@ pub(crate) mod tests {
 
     #[test]
     fn uniform_packing() {
-        assert_eq!(SunVisibilityUniform::min_size().get(), 176, "eleven vec4s, as sun_visibility.wesl's struct (the light volume's five among them)");
+        assert_eq!(SunVisibilityUniform::min_size().get(), 192, "twelve vec4s, as sun_visibility.wesl's struct (the light volume's five among them)");
         let image = Handle::<Image>::default();
         let v = SunVisibility {
             cloud: Some(CloudVisibility { image: image.clone(), uv_scale: Vec2::new(0.5, 0.25), uv_offset: Vec2::new(3.0, 4.0), plane_height: 9_000.0, strength: 1.5 }),
-            terrain: Some(TerrainVisibility { image, uv_scale: Vec2::splat(2.0), uv_offset: Vec2::new(-1.0, 1.0), texel: 256.0, side: 512, far_offset: None }),
+            terrain: Some(TerrainVisibility { image, uv_scale: Vec2::splat(2.0), uv_offset: Vec2::new(-1.0, 1.0), texel: 256.0, side: 512, base_y: 0.0, far_offset: None, far_base_y: 0.0 }),
             debug: DebugMode::Terrain,
             ..default()
         };
@@ -1819,8 +1830,8 @@ pub(crate) mod tests {
         assert_eq!(crate::volumetric_clouds_lightvol::gpu::LV_FORMAT, TextureFormat::R16Float, "filterable without a feature");
         assert!(!wesl.contains("textureSampleLevel(nvf_terrain_texture") && !wesl.contains("textureSample(nvf_terrain_texture"));
         assert_eq!(TERRAIN_FORMAT, crate::terrain_shadows::OUTPUT_FORMAT, "the stand-in has the producer's format");
-        // Eleven vec4s on the CPU too.
-        assert_eq!(std::mem::size_of::<SunVisibilityUniform>(), 176);
+        // Twelve vec4s on the CPU too.
+        assert_eq!(std::mem::size_of::<SunVisibilityUniform>(), 192);
     }
 
     /// Switched on with nothing published: the plumbing is on and the views take the cloud
@@ -2790,12 +2801,17 @@ pub(crate) mod tests {
         fn produce(heights: &[f32], valid: &[u8], side: usize, light: Vec3) -> Self {
             let (lo, hi) = heights.iter().zip(valid).filter(|(_, &v)| v != 0).fold((f32::MAX, f32::MIN), |(lo, hi), (&h, _)| (lo.min(h), hi.max(h)));
             let p = crate::terrain_shadows::march_params(light, TEXEL, side as u32, lo, hi).expect("a light above the horizon");
-            Self::from_output(crate::terrain_shadows::produce_output(heights, valid, &p), side)
+            let (out, base_y) = crate::terrain_shadows::produce_output_f16(heights, valid, &p);
+            Self::from_output_with_base(out, side, base_y)
         }
 
         fn from_output(out: Vec<Vec4>, side: usize) -> Self {
+            Self::from_output_with_base(out, side, 0.0)
+        }
+
+        fn from_output_with_base(out: Vec<Vec4>, side: usize, base_y: f32) -> Self {
             let (uv_scale, uv_offset) = crate::terrain_shadows::TerrainShadows::uv_transform(Vec2::ZERO, TEXEL, side as u32);
-            let terrain = TerrainVisibility { image: Handle::default(), uv_scale, uv_offset, texel: TEXEL, side: side as u32, far_offset: None };
+            let terrain = TerrainVisibility { image: Handle::default(), uv_scale, uv_offset, texel: TEXEL, side: side as u32, base_y, far_offset: None, far_base_y: 0.0 };
             let u = SunVisibilityUniform::pack(&SunVisibility { terrain_enabled: true, terrain: Some(terrain), ..default() });
             Self { out, side, u }
         }
@@ -2989,7 +3005,7 @@ pub(crate) mod tests {
     #[test]
     fn terrain_bit_needs_an_uploaded_map() {
         let (uv_scale, uv_offset) = crate::terrain_shadows::TerrainShadows::uv_transform(Vec2::ZERO, TEXEL, 512);
-        let terrain = TerrainVisibility { image: Handle::default(), uv_scale, uv_offset, texel: TEXEL, side: 512, far_offset: None };
+        let terrain = TerrainVisibility { image: Handle::default(), uv_scale, uv_offset, texel: TEXEL, side: 512, base_y: 0.0, far_offset: None, far_base_y: 0.0 };
         let cloud = checker_cloud(Handle::default());
         let packed = SunVisibilityUniform::pack(&SunVisibility { terrain_enabled: true, terrain: Some(terrain), cloud_enabled: true, cloud: Some(cloud), ..default() });
         assert_eq!(packed.mode.x, MASK_TERRAIN | MASK_CLOUD);
@@ -3015,7 +3031,7 @@ pub(crate) mod tests {
     fn far_map_packs_beside_the_near_one() {
         let (uv_scale, uv_offset) = crate::terrain_shadows::TerrainShadows::uv_transform(Vec2::ZERO, TEXEL, 512);
         let far = Vec2::new(0.375, -0.25);
-        let terrain = TerrainVisibility { image: Handle::default(), uv_scale, uv_offset, texel: TEXEL, side: 512, far_offset: Some(far) };
+        let terrain = TerrainVisibility { image: Handle::default(), uv_scale, uv_offset, texel: TEXEL, side: 512, base_y: 0.0, far_offset: Some(far), far_base_y: 0.0 };
         let packed = SunVisibilityUniform::pack(&SunVisibility { terrain_enabled: true, terrain: Some(terrain.clone()), ..default() });
         assert_eq!(packed.terrain, Vec4::new(0.375, -0.25, TEXEL, 512.0));
         assert_eq!(packed.mode.x, MASK_TERRAIN | MASK_TERRAIN_FAR);
@@ -3045,7 +3061,7 @@ pub(crate) mod tests {
         let (uv_scale, uv_offset) = crate::terrain_shadows::TerrainShadows::uv_transform(Vec2::ZERO, TEXEL, side as u32);
         let (far_scale, far_offset) = crate::terrain_shadows::TerrainShadows::uv_transform(far_origin, far_texel, side as u32);
         assert_eq!(far_scale, uv_scale / TERRAIN_FAR_RATIO, "the far scale is the near's over the ratio");
-        let terrain = TerrainVisibility { image: Handle::default(), uv_scale, uv_offset, texel: TEXEL, side: side as u32, far_offset: Some(far_offset) };
+        let terrain = TerrainVisibility { image: Handle::default(), uv_scale, uv_offset, texel: TEXEL, side: side as u32, base_y: 0.0, far_offset: Some(far_offset), far_base_y: 0.0 };
         let u = SunVisibilityUniform::pack(&SunVisibility { terrain_enabled: true, terrain: Some(terrain), ..default() });
         let none = Vec4::new(crate::terrain_shadows::NO_SHADOW, 0.0, 0.0, crate::terrain_shadows::NO_SHADOW);
         // The near map casts nothing; the far map's every-caster march (A) sees a near caster 1,000
@@ -3109,7 +3125,7 @@ pub(crate) mod tests {
         let (side, far_texel) = (16usize, TEXEL * TERRAIN_FAR_RATIO);
         let (uv_scale, uv_offset) = crate::terrain_shadows::TerrainShadows::uv_transform(Vec2::ZERO, TEXEL, side as u32);
         let (_, far_offset) = crate::terrain_shadows::TerrainShadows::uv_transform(Vec2::splat(-6_144.0), far_texel, side as u32);
-        let terrain = TerrainVisibility { image: Handle::default(), uv_scale, uv_offset, texel: TEXEL, side: side as u32, far_offset: Some(far_offset) };
+        let terrain = TerrainVisibility { image: Handle::default(), uv_scale, uv_offset, texel: TEXEL, side: side as u32, base_y: 0.0, far_offset: Some(far_offset), far_base_y: 0.0 };
         let u = SunVisibilityUniform::pack(&SunVisibility { terrain_enabled: true, terrain: Some(terrain), ..default() });
         let no = crate::terrain_shadows::NO_SHADOW;
         let both = |c: IVec2| -> Vec4 {
@@ -3146,7 +3162,7 @@ pub(crate) mod tests {
         let (side, far_texel) = (16usize, TEXEL * TERRAIN_FAR_RATIO);
         let (uv_scale, uv_offset) = crate::terrain_shadows::TerrainShadows::uv_transform(Vec2::ZERO, TEXEL, side as u32);
         let (_, far_offset) = crate::terrain_shadows::TerrainShadows::uv_transform(Vec2::splat(-6_144.0), far_texel, side as u32);
-        let terrain = TerrainVisibility { image: Handle::default(), uv_scale, uv_offset, texel: TEXEL, side: side as u32, far_offset: Some(far_offset) };
+        let terrain = TerrainVisibility { image: Handle::default(), uv_scale, uv_offset, texel: TEXEL, side: side as u32, base_y: 0.0, far_offset: Some(far_offset), far_base_y: 0.0 };
         let u = SunVisibilityUniform::pack(&SunVisibility { terrain_enabled: true, terrain: Some(terrain), ..default() });
         let light = bevy_axes(toward_game(0.3, 1.0));
         let centre = bevy_axes(Vec3::new(2_048.0, 2_048.0, 0.0));
