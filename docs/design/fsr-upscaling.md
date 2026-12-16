@@ -740,7 +740,7 @@ It draws clean (0 wgpu validation errors) and matches native exposure, but on th
 6.2 ms a frame is more than it saves at Quality: 4–30 % slower than native 4x MSAA with the
 Enhanced preset, −16 % to +12 % at Performance [observed 2026-11-28].
 
-**MetalFX** (`UpscalerChoice::MetalFx`, runs on macOS only; `metalfx.rs`). The Upscaler row's
+**MetalFX** (`UpscalerChoice::MetalFx`, runs on macOS and iPadOS; `apple/metalfx.rs`). The Upscaler row's
 fifth and last choice (after SGSR 2, before Download DLSS…), Apple's `MTLFXTemporalScaler` in place of FSR's reconstruction. It shares FSR's
 preparation: `graphics::apply` puts `FsrUpscaling { metalfx: true }` on the camera
 (`UpscalerChoice::fsr_pipeline`), so the render size of the mode, the jitter, mip bias,

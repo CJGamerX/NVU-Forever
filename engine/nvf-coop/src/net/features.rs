@@ -3,7 +3,14 @@
 use super::Reader;
 
 pub(super) const VOICE: u32 = 32;
+pub(super) const GUEST_PLACE: u32 = 5942;
+/// The host's restart for a load (#5908): an empty [`super::Msg::Restarting`] on the lane.
+/// A guest without it is never told, and finds the host lost as before.
+pub(super) const RESTART: u32 = 5908;
+#[cfg(test)]
+pub(super) const PARTY_GUEST_MENU: u32 = 8122;
 pub(super) const ITEM_USE: u32 = 7758;
+pub(super) const CHAT: u32 = 8124;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -88,12 +95,28 @@ impl Offer {
 
 #[cfg(test)]
 impl Offer {
+    pub(crate) fn without_guest_place(&mut self) {
+        self.features.retain(|f| f.id != GUEST_PLACE);
+    }
+
     pub(crate) fn without_voice(&mut self) {
-        self.features.retain(|f| f.id != VOICE);
+        self.without(VOICE);
+    }
+
+    pub(crate) fn without(&mut self, id: u32) {
+        self.features.retain(|f| f.id != id);
+    }
+
+    pub(crate) fn without_destroyed_doors(&mut self) {
+        self.features.retain(|f| f.id != 6382);
     }
 
     pub(crate) fn without_item_use(&mut self) {
         self.features.retain(|f| f.id != ITEM_USE);
+    }
+
+    pub(crate) fn without_feature(&mut self, id: u32) {
+        self.features.retain(|f| f.id != id);
     }
 
     pub(crate) fn bump_revision(&mut self, id: u32) {
@@ -115,6 +138,24 @@ impl Offer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codemod_sync_requires_both_peers() {
+        let current = Offer::default();
+        let mut older = current.clone();
+        older.features.retain(|f| f.id != 6661);
+        assert_eq!(current.select(&older), Err(Mismatch::Required(6661)));
+        assert_eq!(older.select(&current), Err(Mismatch::Required(6661)));
+    }
+
+    #[test]
+    fn shared_faction_standing_requires_both_peers() {
+        let current = Offer::default();
+        let mut older = current.clone();
+        older.features.retain(|f| f.id != 7447);
+        assert_eq!(current.select(&older), Err(Mismatch::Required(7447)));
+        assert_eq!(older.select(&current), Err(Mismatch::Required(7447)));
+    }
 
     #[test]
     fn independent_rules_compose_in_either_order() {

@@ -11,7 +11,7 @@ order = [[
   { re = 'console: GetReputation >> 0\.00', label = "no infamy before the theft" },
   { re = 'crime: the player took .* \(0x00106D34\) x1, owned by someone else', label = "the carton is taken" },
   { re = 'crime: karma -5 for stealing', label = "the theft costs karma" },
-  { re = 'crime: theft against GSChet .*turned on the player: \[GSChetRef 0x00104C79\]', label = "Chet sees the theft and turns" },
+  { re = 'crime: theft against GSChet .*turned on the player: \[\]', label = "Chet sees the theft (and first tries to take the carton back, #5551)" },
   { re = 'crime: infamy with Goodsprings 0 -> 2$', label = "the seen theft adds 2 infamy" },
   { re = 'console: GetReputation >> 2\.00', label = "infamy reads 2 after the theft" },
 ]]

@@ -29,6 +29,9 @@
 //!   the game's hold-POV camera; design: the owner 2026-10-19, replacing playtest list 5
 //!   item 23's return to first person].
 //!   The mouse wheel zooms the third-person camera.
+//!   On a controller, Toggle POV held with the right stick pushed forward or back zooms it
+//!   instead, on to first person at the near end, and letting go switches nothing
+//!   ([`stick_zoom`]; docs/design/controller.md, #8014).
 //! - Detached camera (the settings page's Gameplay › Camera switch, off by default): 360-degree
 //!   movement in third person. The mouse turns the camera around the player, not the player,
 //!   and the player turns to run the way they are pushed, seen from the camera, playing the
@@ -94,6 +97,10 @@ pub struct Orbit {
     /// The camera is detached ([`detach_camera`]): `yaw` is where it looks off the
     /// player's heading, and it does not swing back.
     pub free: bool,
+    /// On a controller, this hold's right stick zooms the third-person camera instead of
+    /// circling it ([`stick_zoom`]), so letting go does not switch the view either
+    /// [design: #8014].
+    pub zooming: bool,
 }
 
 impl Orbit {
@@ -107,7 +114,7 @@ impl Orbit {
     /// playtest list 5 item 23's return to first person) [design: the original's hold-POV
     /// camera is not captured].
     pub fn released(self) -> Orbit {
-        Orbit { held: false, look_after: None, ..self }
+        Orbit { held: false, look_after: None, zooming: false, ..self }
     }
 
     pub(crate) fn looks_around_player(&self) -> bool {
@@ -1085,9 +1092,36 @@ pub fn read_controls(
     if c.orbit.look_after.is_some_and(|deadline| now >= deadline) {
         c.orbit.look_after = None;
     }
+    // On a controller, Toggle View held with the right stick pushed forward or back zooms
+    // the third-person camera as the mouse wheel does (#8014); a push to the side still
+    // circles it. Only on Toggle View's own hold (not Orbit Camera's split binding, where
+    // Toggle View switches the view as it is pressed).
+    if c.orbit.held && !orbit_split && input.controller() && !c.orbit.moved {
+        let v = crate::pad::stick(&input.pads, false);
+        let allowed = switches.as_ref().is_none_or(|s| s.vanity_wheel)
+            && !input.suppressed()
+            && !input.hold.as_deref().is_some_and(|h| h.glance)
+            && !crate::quick_loot::holds_input()
+            && !vats.as_deref().is_some_and(|v| v.holds_view());
+        if !c.orbit.zooming && allowed && stick_picks_zoom(v) {
+            c.orbit.zooming = true;
+            info!("Toggle View held: the right stick zooms the camera");
+        }
+        if c.orbit.zooming && allowed {
+            // On the game clock, as the right stick's look turns (`crate::player::mouse_look`).
+            let before = c.pov;
+            (c.pov, c.distance) = stick_zoom(c.pov, c.distance, v.y, time.delta_secs());
+            if c.pov != before {
+                info!("view: {:?} (Toggle View held, the right stick zoomed)", c.pov);
+            }
+        }
+    }
     if c.orbit.held && input.just_released(orbit_key) {
+        let zoomed = c.orbit.zooming;
         c.orbit = c.orbit.released();
-        if c.orbit.moved {
+        if zoomed {
+            // The stick zoomed: the view stays as the zoom left it.
+        } else if c.orbit.moved {
             // The player's tweak puts a first-person view back [design: docs/design/tweaks.md].
             c.pov = crate::vanity::end_view(c.pov == Pov::First, tweaks.as_ref().is_some_and(|t| t.vanity_returns_first));
         } else if !orbit_split {
@@ -1123,6 +1157,36 @@ pub fn read_controls(
 /// Third-person distance after a wheel motion (+ towards the player).
 pub fn zoom(distance: f32, wheel: f32) -> f32 {
     (distance * 0.9f32.powf(wheel)).clamp(MIN_DISTANCE, MAX_DISTANCE)
+}
+
+/// The right stick's full push zooms as fast as this many mouse-wheel lines a second, so it
+/// crosses from the farthest to the nearest third-person distance in about 2.4 s
+/// [engineering choice: #8014 asks only for the wheel's zoom on the stick].
+pub const STICK_ZOOM_LINES: f32 = 8.0;
+/// How far the right stick must be pushed (past its dead zone, 0 to 1) before a Toggle View
+/// hold decides whether it zooms or circles the camera [engineering choice: a stick at rest
+/// can drift a little either way].
+pub const STICK_PICK: f32 = 0.25;
+
+/// Whether this right-stick push, Toggle View held on a controller, zooms (mostly forward or
+/// back) rather than circles the camera (mostly to the side) [design: #8014].
+pub fn stick_picks_zoom(stick: Vec2) -> bool {
+    stick.length() >= STICK_PICK && stick.y.abs() > stick.x.abs()
+}
+
+/// One frame (`dt` seconds) of the right stick's zoom with Toggle View held: `push` forward
+/// (+) brings the camera closer as the wheel does ([`zoom`]), and once it is as close as it
+/// comes the view goes to first person; back (−) from first person comes out to the nearest
+/// third-person distance, then farther out up to [`MAX_DISTANCE`] [design: #8014, "down to
+/// first person at the end"]. Returns the view and the distance.
+pub fn stick_zoom(pov: Pov, distance: f32, push: f32, dt: f32) -> (Pov, f32) {
+    let lines = push * STICK_ZOOM_LINES * dt;
+    match pov {
+        Pov::First if lines < 0.0 => (Pov::Third, MIN_DISTANCE),
+        Pov::First => (Pov::First, distance),
+        Pov::Third if lines > 0.0 && distance <= MIN_DISTANCE => (Pov::First, MIN_DISTANCE),
+        Pov::Third => (Pov::Third, zoom(distance, lines)),
+    }
 }
 
 /// Where the third-person camera wants to be: from the pivot, offset right and up, then
@@ -2296,6 +2360,28 @@ mod tests {
         assert!(zoom(170.0, 1.0) < 170.0 && zoom(170.0, -1.0) > 170.0);
         assert_eq!(zoom(170.0, 100.0), MIN_DISTANCE);
         assert_eq!(zoom(170.0, -100.0), MAX_DISTANCE);
+    }
+
+    #[test]
+    fn stick_zoom_follows_the_wheel_and_ends_in_first_person() {
+        // Forward a second at full push: as close as 8 wheel lines bring it.
+        assert_eq!(stick_zoom(Pov::Third, 170.0, 1.0, 1.0), (Pov::Third, zoom(170.0, STICK_ZOOM_LINES)));
+        assert_eq!(stick_zoom(Pov::Third, 170.0, -0.5, 0.5).1, zoom(170.0, -0.25 * STICK_ZOOM_LINES));
+        // At the near end forward goes to first person; there it stays.
+        assert_eq!(stick_zoom(Pov::Third, MIN_DISTANCE, 0.3, 0.016), (Pov::First, MIN_DISTANCE));
+        assert_eq!(stick_zoom(Pov::First, 120.0, 1.0, 0.016), (Pov::First, 120.0));
+        // Back from first person comes out to the nearest third-person distance, then the farthest.
+        assert_eq!(stick_zoom(Pov::First, 300.0, -0.3, 0.016), (Pov::Third, MIN_DISTANCE));
+        assert_eq!(stick_zoom(Pov::Third, MAX_DISTANCE, -1.0, 1.0), (Pov::Third, MAX_DISTANCE));
+        // The stick at rest changes nothing.
+        assert_eq!(stick_zoom(Pov::Third, MIN_DISTANCE, 0.0, 1.0), (Pov::Third, MIN_DISTANCE));
+    }
+
+    #[test]
+    fn the_first_firm_push_picks_zoom_only_forward_or_back() {
+        assert!(stick_picks_zoom(Vec2::new(0.1, 1.0)) && stick_picks_zoom(Vec2::new(0.0, -0.3)));
+        assert!(!stick_picks_zoom(Vec2::new(1.0, 0.9)) && !stick_picks_zoom(Vec2::new(-0.5, 0.0)));
+        assert!(!stick_picks_zoom(Vec2::new(0.0, 0.2)), "a small drift decides nothing");
     }
 
     #[test]

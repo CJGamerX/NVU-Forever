@@ -58,7 +58,7 @@ impl Plugin for ActivatePlugin {
             .init_resource::<HudMessage>()
             .init_resource::<ActivateNext>()
             .insert_resource(AutoActivate::from_env())
-            .add_systems(Update, (shift_talks, find_target, crate::quick_loot::follow, activate).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)))
+            .add_systems(Update, (shift_talks, find_target, crate::quick_loot::follow, activate).chain().in_set(PlaySet::Activation).before(crate::combat::CombatSteps).run_if(in_state(PlayState::Playing)))
             .add_systems(Update, sync_visuals.in_set(PlaySet::Sync));
     }
 }
@@ -385,6 +385,41 @@ pub(crate) fn find_target(
                 empty: false,
                 through: None,
             });
+        }
+        // Native targets and portals always win. Check sight from the player, not a shoulder camera.
+        if new.is_none() {
+            if let (Some(loc), Some(p)) = (place.location.as_deref(), phys.as_deref_mut()) {
+                let origin = player.eye();
+                if let Some((form_id, name, verb, distance)) =
+                    bridge3b.pick_interaction(*loc, eye, dir, REACH, |at| {
+                        let delta = Vec3::from_array(at) - Vec3::from_array(origin);
+                        let mut filter = p
+                            .player
+                            .as_ref()
+                            .map_or_else(Filter::default, |c| Filter::excluding(c.key()));
+                        filter.exclude_layers.insert(layers::TRIGGER);
+                        delta.length() <= REACH
+                            && p.ray(
+                                origin,
+                                delta.normalize_or_zero().to_array(),
+                                (delta.length() - 0.1).max(0.),
+                                filter,
+                            )
+                            .is_none()
+                    })
+                {
+                    new = Some(Targeted {
+                        form_id,
+                        name,
+                        action: Action::Custom(verb),
+                        distance,
+                        source: Source::Bounds,
+                        crime: false,
+                        empty: false,
+                        through: None,
+                    });
+                }
+            }
         }
     }
     // Logged when what this pick finds changes (the reference, its action, owned, empty,
@@ -819,12 +854,13 @@ fn actor_action_in(g: &mut fnv_game::Game, creature: bool, id: u32, talkers: &mu
         return Action::Search;
     }
     let fighting_player = g.awareness.get(r).is_some_and(|a| a.state.in_combat() && a.targets.contains_key(&FormId::PLAYER_REF));
-    // On a co-op guest, the host's word too (`Game::coop_hostile`, as the compass reads
-    // it): the host's quest stages turn people hostile (VMS16 stage 70's SetEnemy) in its
-    // world, which the guest's own factions don't know [observed: buckallobill, in game,
-    // NVForever co-op: the Powder Gangers fighting in Goodsprings offered Talk on the
-    // guest]. Empty outside co-op.
-    if fighting_player || g.coop_hostile.contains(&r) || g.would_attack(r, FormId::PLAYER_REF) {
+    // On a co-op guest, the host's verdict (`Game::would_attack_player_in_view`, as the
+    // compass reads it): the host's quest stages turn people hostile (VMS16 stage 70's
+    // SetEnemy) in its world, which the guest's own factions don't know [observed:
+    // buckallobill, in game, NVForever co-op: the Powder Gangers fighting in Goodsprings
+    // offered Talk on the guest], and its scripts make factions neutral the guest's table
+    // keeps hostile (Hidden Valley's Brotherhood, #8264).
+    if fighting_player || g.would_attack_player_in_view(r) {
         return Action::Hostile;
     }
     // In a conversation with another player (co-op): no second one, "Wait for <them>"
@@ -1277,15 +1313,19 @@ pub(crate) fn activate(
                 world: 0x000D_A726,
                 interior: None,
             });
+            if let Some(p) = player.as_deref() {
+                if bridge3b.activate_interaction(t.form_id, loc, p.eye(), REACH) {
+                    return;
+                }
+            }
             let (feet, heading_deg) = player
                 .as_deref()
                 .map(|p| (p.feet, p.heading.to_degrees()))
                 .unwrap_or(([0.0; 3], 0.0));
-            if let Some((dest_travel, portal_event)) =
+            if let Some(dest_travel) =
                 bridge3b.activate_portal(t.form_id, loc, feet, heading_deg)
             {
                 travel.write(TravelRequest(dest_travel));
-                bridge3b.push_event(portal_event);
             }
             return;
         }

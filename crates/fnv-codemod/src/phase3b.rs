@@ -214,9 +214,90 @@ pub enum Phase3bAction {
     Scope(ScopeEvent),
 }
 
+#[derive(Clone, Debug)]
+pub struct Interaction {
+    pub key: String,
+    pub label: String,
+    pub action: String,
+    pub world: u32,
+    pub interior: Option<u32>,
+    pub rig: Option<HandleToken>,
+    pub position: [f32; 3],
+    pub radius: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionState {
+    Moving,
+    Arrived,
+    Cancelled,
+    Blocked,
+    NoSupport,
+}
+
+#[derive(Clone, Debug)]
+pub struct FacialVoice {
+    pub audio: String,
+    pub lip: Option<String>,
+    pub jaw: Option<String>,
+    pub channels: Vec<(String, String)>,
+    pub fade_ms: u32,
+}
+
 /// Engine bridge trait implemented by `nvf_play::codemod_p3b::Phase3bBridge`.
 pub trait Phase3bHost: Send + Sync {
     fn apply_actions(&self, actions: &[Phase3bAction]);
+    fn register_interactable(
+        &self,
+        _owner: &OwnerScope,
+        _spec: Interaction,
+    ) -> Result<u32, String> {
+        Err("interactions unavailable".into())
+    }
+    fn unregister_interactable(&self, _owner: &OwnerScope, _id: u32) -> bool {
+        false
+    }
+    /// A validated transform supersedes only motions already issued by this owner.
+    fn direct_transform(&self, _owner: &OwnerScope, _rig: HandleToken) {}
+    fn move_rig_to(
+        &self,
+        _owner: &OwnerScope,
+        _rig: HandleToken,
+        _destination: [f32; 3],
+        _speed: f32,
+        _ground: bool,
+    ) -> Result<u32, String> {
+        Err("motion unavailable".into())
+    }
+    fn motion(&self, _owner: &OwnerScope, _id: u32, _cancel: bool) -> Result<MotionState, String> {
+        Err("motion unavailable".into())
+    }
+    fn morph(
+        &self,
+        _owner: &OwnerScope,
+        _rig: HandleToken,
+        _name: String,
+        _weight: Option<f32>,
+    ) -> Result<(), String> {
+        Err("morphs unavailable".into())
+    }
+    fn prepare_voice(
+        &self,
+        _owner: &OwnerScope,
+        _rig: HandleToken,
+        _spec: &FacialVoice,
+    ) -> Result<(), String> {
+        Err("facial voice unavailable".into())
+    }
+    fn bind_voice(
+        &self,
+        _owner: &OwnerScope,
+        _rig: HandleToken,
+        _sound: HandleToken,
+        _spec: FacialVoice,
+    ) -> Result<(), String> {
+        Err("facial voice unavailable".into())
+    }
 
     /// Whether a committed interior cell with `(mod_id, cell_key)` currently exists.
     fn has_interior_cell(&self, _mod_id: &str, _cell_key: &str) -> bool {
@@ -246,6 +327,51 @@ pub trait Phase3bHost: Send + Sync {
     /// Drain handles that the engine finished asynchronously so `ScopeState` can
     /// reclaim their quota slots.
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
+        Vec::new()
+    }
+
+    /// Set explicit environment/sky policy for an owned Zero-ESP cell (`0.3.1` A4).
+    fn set_cell_environment(
+        &self,
+        _owner: &OwnerScope,
+        _cell_token: HandleToken,
+        _spec: crate::phase3_1_world::EnvironmentSpec,
+    ) -> Result<(), String> {
+        Err("world-builder-ext host is unavailable".into())
+    }
+
+    /// Queue a staged travel request (`0.3.1` A3 / C1) returning a monotonic ticket token.
+    fn request_travel(
+        &self,
+        _owner: &OwnerScope,
+        _cell_token: HandleToken,
+        _feet: Option<[f32; 3]>,
+        _heading_deg: Option<f32>,
+    ) -> Result<u64, String> {
+        Err("world-builder-ext host is unavailable".into())
+    }
+
+    /// Query the current state of an owned travel ticket.
+    fn travel_status(
+        &self,
+        _owner: &OwnerScope,
+        _ticket: u64,
+    ) -> Result<crate::phase3_1_world::TravelState, String> {
+        Err("travel ticket not found".into())
+    }
+
+    /// Cancel a pending travel ticket (`true` if cancelled while still pending).
+    fn cancel_travel(&self, _owner: &OwnerScope, _ticket: u64) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Explicitly release a terminal travel ticket early.
+    fn release_travel(&self, _owner: &OwnerScope, _ticket: u64) -> Result<(), String> {
+        Err("travel ticket not found".into())
+    }
+
+    /// Drain committed `0.3.1` travel extension events (`TravelFinished`).
+    fn drain_v031_events(&self) -> Vec<crate::phase3_1_world::ExtensionEvent> {
         Vec::new()
     }
 }

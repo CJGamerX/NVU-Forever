@@ -836,10 +836,12 @@ pub struct Game<'w> {
     world: Option<Res<'w, PlayWorld>>,
     location: Option<Res<'w, Location>>,
     player: Option<Res<'w, Player>>,
-    radio: Option<Res<'w, Radio>>,
+    radio: Option<ResMut<'w, Radio>>,
     places: Option<Res<'w, RadioPlaces>>,
     phys: Option<ResMut<'w, crate::phys::PhysState>>,
     holotape: Option<ResMut<'w, crate::holotape::Holotape>>,
+    /// The other co-op players (nvforever `coop.rs`): their heads on the maps, travelled to.
+    mates: Option<Res<'w, crate::coop_mates::SocialMates>>,
     p2c1: Option<Res<'w, crate::codemod_p2c1::Phase2c1Bridge>>,
     p2c: Option<Res<'w, crate::codemod_p2c::Phase2cBridge>>,
 }
@@ -1901,8 +1903,21 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
                 (b, s.and_then(|s| s.name.clone().or_else(|| s.edid.clone())).unwrap_or_else(|| FormId(b).to_string()))
             })
             .collect();
+        for cm in &radio.codemod_stations {
+            if let Some(id) = radio.codemod_station_id(cm.handle) {
+                out.stations.push((id, cm.name.clone()));
+            }
+        }
         let p = &g.radio.pipboy;
-        out.playing = p.station.filter(|_| p.on).and_then(|s| places.sites.get(&s.0)).map(|s| s.base);
+        out.playing = radio
+            .tuned_codemod_station
+            .and_then(|h| radio.codemod_station_id(h))
+            .or_else(|| {
+                p.station
+                    .filter(|_| p.on)
+                    .and_then(|s| places.sites.get(&s.0))
+                    .map(|s| s.base)
+            });
     }
     out
 }
@@ -2305,7 +2320,24 @@ fn use_row(st: &mut DataState, tab: usize, i: usize, l: &Lists, game: &mut Game)
             }
         }
         RADIO => {
-            let (Some((base, name)), Some(places)) = (l.stations.get(i), game.places.as_ref()) else { return };
+            let Some((base, name)) = l.stations.get(i) else { return };
+            if let Some(radio) = game.radio.as_deref_mut() {
+                if let Some(cm_handle) = radio.find_codemod_station_by_id(*base) {
+                    if l.playing == Some(*base) {
+                        radio.tune_codemod_station(None);
+                        info!("pipboy data: codemod radio off");
+                    } else {
+                        radio.tune_codemod_station(Some(cm_handle));
+                        if let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) {
+                            rt.game.radio.pipboy.on = false;
+                        }
+                        info!("pipboy data: codemod radio tuned to {name}");
+                    }
+                    return;
+                }
+                radio.tune_codemod_station(None);
+            }
+            let Some(places) = game.places.as_ref() else { return };
             let Some(&station) = places.station_ref.get(base) else { return };
             let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) else { return };
             let p = &mut rt.game.radio.pipboy;
@@ -3242,6 +3274,16 @@ fn world_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>, aiming: boo
             (r, d) => r.or(d),
         });
     }
+    // The other co-op players: outdoors in a worldspace of this map where they stand, indoors at
+    // a door outdoors into their interior, with "In <cell>" under the name.
+    for (mate, (mate_world, at), inside) in mate_spots(st, game) {
+        let Some(projection) = map_for(st, game, mate_world).filter(|p| p.root == m.root) else { continue };
+        let uv = projection.uv(at[0], at[1]);
+        marks.push(MapMark { icon: Some((HEAD_KIND, true)), custom_icon: Some(crate::coop_mates::HEAD.into()), highlighted: false, at: on_map(uv), form: mate.reference, uv: Some(uv), name: if st.tile_rows { mate.name.clone() } else { String::new() }, detail: inside.clone().filter(|_| st.tile_rows), recent: false, outside: None });
+        names.push(mate.name.clone());
+        forms.push(mate.reference);
+        details.push(inside);
+    }
     let mut quests = Vec::new();
     let mut targets = Vec::new();
     let mut target_uvs = Vec::new();
@@ -3393,7 +3435,7 @@ pub(crate) fn arrow_turn(heading: f32) -> f32 {
 /// The player's standing with reputation `rep` (its title), when the scripts' game runs.
 fn standing(game: &Game, rep: u32) -> Option<String> {
     let rt = game.script.as_ref().and_then(|s| s.rt.as_ref())?;
-    let [infamy, fame] = rt.game.player.reputation.get(&FormId(rep)).copied().unwrap_or_default();
+    let [infamy, fame] = rt.game.shown_reputation().get(&FormId(rep)).copied().unwrap_or_default();
     let scale = rt.game.data.reputations.get(&FormId(rep)).copied().unwrap_or(0.0) as f64;
     let setting = |n: &str| game.sim.as_ref().and_then(|s| crate::reputation::string_setting(&s.forms.settings, n));
     Some(crate::reputation::title_shown(fnv_game::functions::reputation_level(fame, scale), fnv_game::functions::reputation_level(infamy, scale), setting))
@@ -3743,6 +3785,18 @@ fn local_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>) -> MapShown
             }
         }
     }
+    // The other co-op players in this interior, or outdoors in this worldspace.
+    for mate in game.mates.iter().flat_map(|m| m.mates.iter()).filter(|m| !m.lost && !m.loading && m.interior == loc.interior && (m.interior.is_some() || m.world == loc.world)) {
+        let at = on_map(mate.feet[0], mate.feet[1]);
+        let uv = Some(view.local_uv(mate.feet[0], mate.feet[1]));
+        if inside(at) {
+            marks.push(MapMark { icon: Some((HEAD_KIND, true)), custom_icon: Some(crate::coop_mates::HEAD.into()), highlighted: false, at, form: mate.reference, uv, name: String::new(), detail: None, recent: false, outside: None });
+            names.push(mate.name.clone());
+        }
+        if st.tile_rows {
+            rows.push(MapMark { icon: Some((HEAD_KIND, true)), custom_icon: Some(crate::coop_mates::HEAD.into()), highlighted: false, at, form: mate.reference, uv, name: mate.name.clone(), detail: None, recent: false, outside: None });
+        }
+    }
     // Quest markers stay inside the window [documented: map_menu.xml
     // LocalMapQuestMarkerTemplate, clamped to the view rectangle].
     let targets: Vec<Target> = quest_targets(st, game).into_iter().filter(|t| t.interior == loc.interior && (t.interior.is_some() || t.world == loc.world)).collect();
@@ -3896,6 +3950,49 @@ pub(crate) fn refresh_quest_targets(time: Res<Time<Real>>, state: Option<ResMut<
     st.target_checks = checks;
 }
 
+/// A co-op player's head on a map is drawn with the map marker pictures' kind 0 (its own
+/// picture is the custom icon, [`crate::coop_mates::HEAD`]).
+const HEAD_KIND: u8 = 0;
+
+/// One co-op player's head for the World Map: the player, the worldspace and spot, the line under its name.
+type MateSpot = (crate::coop_mates::Mate, (u32, [f32; 3]), Option<String>);
+
+/// The line under a head's name for a player in an interior: "In <full name>", none for a cell
+/// with no full name (its editor ID would be shown otherwise).
+fn inside_line(full_name: Option<&str>) -> Option<String> {
+    full_name.map(str::trim).filter(|n| !n.is_empty()).map(|n| fnv_util::words::trf("In {n}", &[("n", &n)]))
+}
+
+/// The other co-op players for the World Map: each one with the worldspace and spot its head
+/// stands at, and the line under its name. Outdoors: where it stands. Indoors: at a door
+/// outdoors into its interior (`Game::doors_into`, as a quest target indoors, [`targets_of`]),
+/// "In <the cell's name>"; one whose interior has no way outdoors is not drawn [design].
+fn mate_spots(st: &mut DataState, game: &Game) -> Vec<MateSpot> {
+    let mut destroyed = None;
+    let mut out = Vec::new();
+    for mate in game.mates.iter().flat_map(|m| m.mates.iter()).filter(|m| !m.lost && !m.loading) {
+        match mate.interior {
+            None => out.push((mate.clone(), (mate.world, mate.feet), None)),
+            Some(cell) => {
+                let (Some(sim), Some(rt)) = (game.sim.as_ref(), game.script.as_ref().and_then(|s| s.rt.as_ref())) else { continue };
+                let refs = sim.refs;
+                let direct = st.doors_into.entry(cell).or_insert_with(|| rt.game.doors_into(FormId(cell)));
+                let destroyed = destroyed.get_or_insert_with(|| rt.game.destroyed_refs());
+                let door = fnv_game::quest_targets::marker_door(&sim.world, destroyed, direct, true).and_then(|d| {
+                    let pos = sim.world.peek(d).map(|s| s.pos).or_else(|| refs.get(d).map(|p| p.pos))?;
+                    let world = refs.cell_world.get(&refs.get(d)?.cell?)?.0;
+                    Some((world, pos))
+                });
+                if let Some(spot) = door {
+                    // A cell with no full name has only an editor ID, which is not shown [design].
+                    out.push((mate.clone(), spot, inside_line(rt.game.data.full_names.get(&FormId(cell)).map(String::as_str))));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The targets of the active quest's objectives shown and not done whose conditions pass
 /// (`refresh_quest_targets`), where they are now; a target indoors also at a door outdoors
 /// for the World Map (`quest_targets::outdoor_marker_door`: a door straight into its
@@ -3978,6 +4075,7 @@ fn targets_of(st: &mut DataState, game: &Game, q: u32) -> Vec<Target> {
         None => QuestPlace::World(FormId(l.world)),
     });
     let checks: Vec<_> = st.target_checks.iter().filter(|c| c.quest.0 == q && c.shown).copied().collect();
+    let destroyed = rt.game.destroyed_refs();
     let graph = st.door_graph.get_or_insert_with(|| DoorGraph::build(refs));
     // A door's place now: its interior (or `None`), its worldspace, where it stands.
     let door_at = |d: FormId| {
@@ -4005,13 +4103,13 @@ fn targets_of(st: &mut DataState, game: &Game, q: u32) -> Vec<Target> {
             None => {
                 out.push(Target { interior: Some(cell.0), world: 0, pos, form: r.0, world_map: true });
                 let direct = st.doors_into.entry(cell.0).or_insert_with(|| rt.game.doors_into(cell));
-                outdoors = fnv_game::quest_targets::outdoor_marker_door(&sim.world, graph, direct, cell, c.ignores_locks);
+                outdoors = fnv_game::quest_targets::outdoor_marker_door(&sim.world, &destroyed, graph, direct, cell, c.ignores_locks);
                 if let Some((d, (None, w, p))) = outdoors.and_then(|d| Some((d, door_at(d)?))) {
                     out.push(Target { interior: None, world: w, pos: p, form: d.0, world_map: true });
                 }
             }
         }
-        let first = here.filter(|&h| h != there).and_then(|h| graph.first_door(&sim.world, h, there, c.ignores_locks));
+        let first = here.filter(|&h| h != there).and_then(|h| graph.first_door(&sim.world, &destroyed, h, there, c.ignores_locks));
         if let Some((d, (interior, w, p))) = first.filter(|&d| Some(d) != outdoors).and_then(|d| Some((d, door_at(d)?))) {
             out.push(Target { interior, world: w, pos: p, form: d.0, world_map: false });
         }
@@ -4722,7 +4820,19 @@ fn map(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MapShown) {
             // The player's tweak draws a marker found in this run red [design: docs/design/tweaks.md].
             let colour = if mk.recent { Color::srgb(1.0, 0.25, 0.2).with_alpha(amber(brightness).alpha()) } else { amber(brightness) };
             let node = at(mk.at.x - size / 2.0, mk.at.y - size / 2.0, size, size);
-            if c.image(p, &mk.picture(), node.clone(), colour).is_none() {
+            let path = mk.picture();
+            // A co-op player's head: the face part of its picture ([`crate::coop_mates::HEAD_ART`]).
+            let drawn = if crate::coop_mates::is_head(&path) {
+                c.picture(&path).map(|(image, rect)| {
+                    // A picture that is its own file has no part: its whole texture is cut.
+                    let whole = rect.or_else(|| c.images.get(&image).map(|i| Rect::from_corners(Vec2::ZERO, i.size_f32())));
+                    let rect = whole.map(crate::coop_mates::head_part);
+                    p.spawn((node.clone(), ImageNode { rect, color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) })).id()
+                })
+            } else {
+                c.image(p, &path, node.clone(), colour)
+            };
+            if drawn.is_none() {
                 if let Some((kind, found)) = mk.icon.filter(|_| mk.custom_icon.is_some()) {
                     c.image(p, &model::marker_icon(kind, found), node, colour);
                 } else if mk.outside.is_some() {
@@ -4867,6 +4977,13 @@ pub fn report_local_map_progress_fixture(step: usize) -> DataState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_head_in_an_interior_says_where_only_with_the_cells_full_name() {
+        assert_eq!(super::inside_line(Some("Prospector Saloon")).as_deref(), Some("In Prospector Saloon"));
+        assert_eq!(super::inside_line(None), None, "an editor ID is not shown");
+        assert_eq!(super::inside_line(Some("  ")), None);
+    }
+
     use super::*;
 
     #[test]
@@ -5725,16 +5842,16 @@ mod tests {
         for tab in [LOCAL, WORLD] {
             assert_eq!(shown(tab, &all), [hint("Place Marker", false)], "tab {tab}");
         }
-        assert_eq!(shown(QUESTS, &all), [hint("Show Location [X]", false)]);
-        assert_eq!(shown(NOTES, &all), [hint("Active Notes [X]", false), hint("Challenges [R]", false)]);
-        assert_eq!(shown(NOTES, &HintFacts { notes_of_active: true, ..all }), [hint("All Notes [X]", false), hint("Challenges [R]", false)]);
-        assert_eq!(shown(NOTES, &HintFacts { challenges: true, ..all }), [hint("Next Challenge [X]", true), hint("Challenges [R]", false)]);
+        assert_eq!(shown(QUESTS, &all), [hint("Show Location X)", false)]);
+        assert_eq!(shown(NOTES, &all), [hint("Active Notes X)", false), hint("Challenges R)", false)]);
+        assert_eq!(shown(NOTES, &HintFacts { notes_of_active: true, ..all }), [hint("All Notes X)", false), hint("Challenges R)", false)]);
+        assert_eq!(shown(NOTES, &HintFacts { challenges: true, ..all }), [hint("Next Challenge X)", true), hint("Challenges R)", false)]);
         // An audio note's Play is the controller's only.
         assert_eq!(shown(NOTES, &HintFacts { audio: Some(false), ..all }), shown(NOTES, &all));
         // No quest: nothing on Quests; no note: only the challenges toggle.
         assert!(shown(QUESTS, &none).is_empty());
-        assert_eq!(shown(NOTES, &none), [hint("Challenges [R]", false)]);
-        assert_eq!(shown(NOTES, &HintFacts { challenges: true, ..none }), [hint("Challenges [R]", false)]);
+        assert_eq!(shown(NOTES, &none), [hint("Challenges R)", false)]);
+        assert_eq!(shown(NOTES, &HintFacts { challenges: true, ..none }), [hint("Challenges R)", false)]);
     }
 
     /// With a controller the original's column (#1897, the issue's screenshots): Local
@@ -5764,18 +5881,18 @@ mod tests {
         ];
         crate::pad::set_labels(crate::pad::Labels::Keys);
         let want: [Vec<(String, bool)>; 13] = [
-            vec![hint("Place Marker [X]", false)],
-            vec![hint("Travel [A]", false), hint("Place Marker [X]", false)],
-            vec![hint("Travel [A]", true), hint("Place Marker [X]", false)],
-            vec![hint("Set Active [A]", false), hint("Show Location [X]", false)],
-            vec![hint("Set Active [A]", true), hint("Show Location [X]", false)],
+            vec![hint("Place Marker X)", false)],
+            vec![hint("Travel A)", false), hint("Place Marker X)", false)],
+            vec![hint("Travel A)", true), hint("Place Marker X)", false)],
+            vec![hint("Set Active A)", false), hint("Show Location X)", false)],
+            vec![hint("Set Active A)", true), hint("Show Location X)", false)],
             vec![],
-            vec![hint("Active Notes [X]", false), hint("Challenges [Y]", false)],
-            vec![hint("Play [A]", false), hint("Active Notes [X]", false), hint("Challenges [Y]", false)],
-            vec![hint("Stop [A]", false), hint("All Notes [X]", false), hint("Challenges [Y]", false)],
-            vec![hint("Next Challenge [X]", true), hint("Challenges [Y]", false)],
-            vec![hint("Challenges [Y]", false)],
-            vec![hint("Tune In [A]", false)],
+            vec![hint("Active Notes X)", false), hint("Challenges Y)", false)],
+            vec![hint("Play A)", false), hint("Active Notes X)", false), hint("Challenges Y)", false)],
+            vec![hint("Stop A)", false), hint("All Notes X)", false), hint("Challenges Y)", false)],
+            vec![hint("Next Challenge X)", true), hint("Challenges Y)", false)],
+            vec![hint("Challenges Y)", false)],
+            vec![hint("Tune In A)", false)],
             vec![],
         ];
         for (k, (g, w)) in got.iter().zip(&want).enumerate() {
@@ -6361,15 +6478,10 @@ mod tests {
                         assert!(r.max.x < super::super::SCREEN_CROP.x, "{labels:?} {:?} ends at {}", b.hint, r.max.x);
                         assert!(r.min.x > MAIN.min.x + LIST.max.x, "{labels:?} {:?} starts at {}", b.hint, r.min.x);
                     }
-                    // The keyboard's keys and the Xbox names: the words end at the heading's
-                    // right end, or as far left of it as the widest key needs to stay in its
-                    // room (a bracketed "[Enter]", #4495; the rule of #1896).
+                    // The keyboard's keys and the Xbox names fit: the words end at the
+                    // heading's right end.
                     if labels != crate::pad::Labels::PlayStation {
-                        let face = c.kit.face(2);
-                        let keys = list.iter().map(|b| crate::pad::hint_width(face, &b.hint.text(), c.glyphs) - crate::pad::hint_width(face, b.hint.word, c.glyphs));
-                        let right = super::super::frame::hint_words_right(MAIN.max.x, MAIN.max.x + super::super::frame::HINT_KEY_ROOM, keys);
-                        assert!(right > MAIN.max.x - 10.0, "{labels:?} tab {tab}: a key moves the column {} left", MAIN.max.x - right);
-                        assert!(ends.iter().all(|e| (e - right).abs() < 1e-3), "{labels:?} tab {tab}: {ends:?}");
+                        assert!(ends.iter().all(|e| (e - MAIN.max.x).abs() < 1e-3), "{labels:?} tab {tab}: {ends:?}");
                     }
                     let boxes = button_boxes(&c, &list);
                     for w in boxes.windows(2) {

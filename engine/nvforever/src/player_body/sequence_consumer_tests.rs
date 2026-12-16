@@ -335,6 +335,7 @@ fn pose_frame_with_pipboy_seek(
                 sequence_dt,
                 pipboy_dt,
                 pipboy,
+                glance: false,
                 pipboy_seek,
                 check: None,
                 sway: SwayPose::NONE,

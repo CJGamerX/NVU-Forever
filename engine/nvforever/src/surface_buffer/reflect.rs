@@ -55,7 +55,7 @@ use bevy::render::render_resource::{
     AddressMode, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BlendComponent, BlendFactor, BlendOperation, BlendState,
     Buffer, BufferInitDescriptor, BufferUsages, CachedComputePipelineId, CachedRenderPipelineId, ColorTargetState, ColorWrites,
     ComputePassDescriptor, ComputePipelineDescriptor, Extent3d, FilterMode, FragmentState, LoadOp, MipmapFilterMode, MultisampleState,
-    Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler, SamplerBindingType,
+    Operations, Origin3d, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler, SamplerBindingType,
     SamplerDescriptor, ShaderStages, StoreOp, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
     TextureView, TextureViewDescriptor,
 };
@@ -63,7 +63,7 @@ use bevy::render::renderer::{RenderAdapter, RenderContext, RenderDevice, RenderQ
 use bevy::render::storage::{GpuShaderBuffer, ShaderBuffer};
 use bevy::render::sync_world::RenderEntity;
 use bevy::render::texture::{CachedTexture, GpuImage, TextureCache};
-use bevy::render::view::{ViewTarget, ViewUniform, ViewUniformOffset, ViewUniforms};
+use bevy::render::view::{ExtractedView, ViewTarget, ViewUniform, ViewUniformOffset, ViewUniforms};
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::shader::ShaderDefVal;
 use nvf_play::settings::Slider;
@@ -691,6 +691,58 @@ pub(crate) fn added(picture: f32, trust: f32, w: f32, hit: f32, cube: f32) -> f3
     (trust * w * (hit - cube)).max(-picture)
 }
 
+/// One axis of the odd-aware mip pyramid box filter (surface_reflections_downsample.wesl
+/// `axis_weights`): weights `(w0, w1, w2)` for source texels `2*i`, `2*i + 1`, `2*i + 2`
+/// (clamped to `src - 1`) producing destination texel `i` in `0..max(src / 2, 1)`. The CPU mirror,
+/// for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn downsample_axis_weights(src: u32, i: u32) -> [f32; 3] {
+    if src <= 1 {
+        return [1.0, 0.0, 0.0];
+    }
+    if (src & 1) == 0 {
+        return [0.5, 0.5, 0.0];
+    }
+    let n = src / 2;
+    let denom = src as f32;
+    [(n - i) as f32 / denom, n as f32 / denom, (i + 1) as f32 / denom]
+}
+
+/// One level of the odd-aware mip pyramid (surface_reflections_downsample.wesl `downsample`) from
+/// a `width` x `height` row-major source image. The CPU mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn downsample_level(width: u32, height: u32, src: &[Vec4]) -> (u32, u32, Vec<Vec4>) {
+    let dst_w = (width / 2).max(1);
+    let dst_h = (height / 2).max(1);
+    let mut dst = Vec::with_capacity((dst_w * dst_h) as usize);
+    let last_x = width.saturating_sub(1);
+    let last_y = height.saturating_sub(1);
+    for y in 0..dst_h {
+        let wy = downsample_axis_weights(height, y);
+        for x in 0..dst_w {
+            let wx = downsample_axis_weights(width, x);
+            let mut sum = Vec4::ZERO;
+            for (dy, &weight_y) in wy.iter().enumerate() {
+                if weight_y == 0.0 {
+                    continue;
+                }
+                let sy = (y * 2 + dy as u32).min(last_y);
+                let mut row = Vec4::ZERO;
+                for (dx, &weight_x) in wx.iter().enumerate() {
+                    if weight_x == 0.0 {
+                        continue;
+                    }
+                    let sx = (x * 2 + dx as u32).min(last_x);
+                    row += weight_x * src[(sy * width + sx) as usize];
+                }
+                sum += weight_y * row;
+            }
+            dst.push(sum);
+        }
+    }
+    (dst_w, dst_h, dst)
+}
+
 // ---------------------------------------------------------------------------------------------
 // The developer aids.
 
@@ -744,11 +796,40 @@ pub(crate) fn total_bytes(width: u32, height: u32, samples: u32, filtered: bool)
     super::bytes_at(width, height, samples) + copy_bytes(width, height, false) + filter_bytes(width, height, filtered)
 }
 
-/// Whether a view has a temporal filter of its own (temporal anti-aliasing, FSR or MetalFX, DLSS,
-/// SGSR 2): the reflections' change then goes straight into the picture; without one it is
-/// stratified and filtered ([`filter_line`]).
-pub(crate) fn temporal_of(taa: bool, fsr: bool, dlss: bool, sgsr2: bool) -> bool {
-    taa || fsr || dlss || sgsr2
+/// The active main-pass rectangle `(origin, size)` inside a main texture of `main_size`, matching
+/// `ExtractedView::main_pass_viewport` and clamped inside `main_size`.
+pub(crate) fn main_pass_rect(viewport: UVec4, over: Option<UVec2>, main_size: UVec2) -> (UVec2, UVec2) {
+    let main_size = main_size.max(UVec2::ONE);
+    let origin = viewport.xy().min(main_size - UVec2::ONE);
+    let rect = over.unwrap_or(viewport.zw()).min(main_size - origin).max(UVec2::ONE);
+    (origin, rect)
+}
+
+/// The colour copy's source origin in the main texture and its own size: on a single-sample view,
+/// the active main-pass rectangle alone (so upscalers and render scale build the mip pyramid over
+/// the rendered pixels with no black padding); on a multisampled view, `take_picture` resolves the
+/// whole multisampled attachment into level 0, so the copy stays at `main_size` from the origin.
+pub(crate) fn copy_rect(viewport: UVec4, over: Option<UVec2>, main_size: UVec2, samples: u32) -> (UVec2, UVec2) {
+    if samples > 1 {
+        (UVec2::ZERO, main_size.max(UVec2::ONE))
+    } else {
+        main_pass_rect(viewport, over, main_size)
+    }
+}
+
+/// Whether a view has a temporal filter of its own (temporal anti-aliasing, or an active temporal
+/// upscaler: FSR / MetalFX, DLSS, SGSR 2 — not Bilinear, plain render scale, or an upscaler that
+/// fell back to native): the reflections' change then goes straight into the picture; without one
+/// it is stratified and filtered ([`filter_line`]).
+pub(crate) fn temporal_of(taa: bool, upscale: Option<crate::upscaler::prep::UpscaleSettings>) -> bool {
+    taa || matches!(
+        upscale,
+        Some(
+            crate::upscaler::prep::UpscaleSettings::Fsr(_)
+                | crate::upscaler::prep::UpscaleSettings::Dlss(_)
+                | crate::upscaler::prep::UpscaleSettings::Sgsr2(_)
+        )
+    )
 }
 
 /// The line said the first frame the pass draws on a view and again when its case changes: the
@@ -857,9 +938,17 @@ pub(crate) fn add_row_rules(app: &mut App, group: &'static str) {
 #[allow(clippy::type_complexity)]
 fn follow_facts(
     cameras: Query<
-        (&Camera, &Msaa, Has<crate::taa::TemporalAa>, Has<crate::fsr::FsrUpscaling>, Has<crate::upscaler::DlssUpscaling>, Has<crate::upscaler::sgsr2::Sgsr2Upscaling>),
+        (
+            &Camera,
+            &Msaa,
+            Has<crate::taa::TemporalAa>,
+            Option<&crate::fsr::FsrUpscaling>,
+            Option<&crate::upscaler::DlssUpscaling>,
+            Option<&crate::upscaler::sgsr2::Sgsr2Upscaling>,
+        ),
         With<FlyCam>,
     >,
+    fsr_support: Option<Res<crate::fsr::FsrSupport>>,
     adapter: Option<Res<RenderAdapter>>,
     mut facts: ResMut<RowFacts>,
     mut answers: Local<HashMap<u32, bool>>,
@@ -868,7 +957,8 @@ fn follow_facts(
     let samples = msaa.samples();
     let supported =
         adapter.map(|a| *answers.entry(samples).or_insert_with(|| super::samples_supported(samples, |format| a.get_texture_format_features(format))));
-    let now = RowFacts { size: camera.physical_target_size(), samples, supported, temporal: temporal_of(taa, fsr, dlss, sgsr2) };
+    let upscale = (samples == 1).then(|| crate::upscaler::prep::camera_settings(fsr, dlss, sgsr2, fsr_support.is_some_and(|s| s.0))).flatten();
+    let now = RowFacts { size: camera.physical_target_size(), samples, supported, temporal: temporal_of(taa, upscale) };
     if *facts != now {
         *facts = now;
     }
@@ -935,8 +1025,9 @@ struct ReflectCube {
     diffuse: AssetId<Image>,
     intensity: f32,
     rotation: Quat,
-    /// The camera has a temporal filter of its own ([`temporal_of`]).
-    temporal: bool,
+    /// The camera has temporal anti-aliasing (`TemporalAa`); combined with `PreparedUpscale` in
+    /// [`prepare`] via [`temporal_of`].
+    taa: bool,
 }
 
 /// The view's textures for this frame and its uniform, kept from frame to frame ([`prepare`]).
@@ -1247,7 +1338,7 @@ fn init(mut commands: Commands, settings: Res<PassSettings>, cache: Res<Pipeline
                 texture_2d(unfiltered),
                 texture_2d(unfiltered),
                 texture_2d(unfiltered),
-                uniform_buffer_sized(false, NonZeroU64::new(16)),
+                uniform_buffer_sized(false, NonZeroU64::new(32)),
                 storage_buffer_sized(false, NonZeroU64::new(16)),
             ),
         ),
@@ -1382,22 +1473,10 @@ fn kinds(filtered: bool) -> &'static [TraceKind] {
 #[allow(clippy::type_complexity)]
 fn extract_cube(
     mut commands: Commands,
-    cameras: Extract<
-        Query<
-            (
-                RenderEntity,
-                Option<&EnvironmentMapLight>,
-                Has<crate::taa::TemporalAa>,
-                Has<crate::fsr::FsrUpscaling>,
-                Has<crate::upscaler::DlssUpscaling>,
-                Has<crate::upscaler::sgsr2::Sgsr2Upscaling>,
-            ),
-            With<FlyCam>,
-        >,
-    >,
+    cameras: Extract<Query<(RenderEntity, Option<&EnvironmentMapLight>, Has<crate::taa::TemporalAa>), With<FlyCam>>>,
     with: Query<Entity, With<ReflectCube>>,
 ) {
-    for (entity, light, taa, fsr, dlss, sgsr2) in &cameras {
+    for (entity, light, taa) in &cameras {
         match light {
             Some(light) => {
                 commands.entity(entity).try_insert(ReflectCube {
@@ -1405,7 +1484,7 @@ fn extract_cube(
                     diffuse: light.diffuse_map.id(),
                     intensity: light.intensity,
                     rotation: light.rotation,
-                    temporal: temporal_of(taa, fsr, dlss, sgsr2),
+                    taa,
                 });
             }
             None if with.contains(entity) => {
@@ -1416,24 +1495,37 @@ fn extract_cube(
     }
 }
 
-/// The copy with its pyramid (the main texture's size and format, a render attachment to resolve
-/// and downsample into and a copy destination), the self-test's second one, the uniform, and the
-/// pipeline of the view's samples. A view without an extracted camera this frame (the world
-/// camera off, the window minimised; Bevy keeps its `ViewTarget`) loses its [`ReflectView`], so
-/// the texture cache frees the copy; the pipelines stay. So does a view whose cube went (no
-/// [`ReflectCube`]) while the buffer stays (until S3's fifth fix round it kept its textures), and
-/// one that lost its `ViewTarget` while the buffer and the cube stay (vendored bevy_render
-/// `prepare_view_targets` takes it away from a camera still extracted whose output has no
-/// attachment this frame, a window's swap-chain texture not acquired, when the camera clears;
-/// until the review of S3's fifth fix round it kept its textures until the `ViewTarget` came
-/// back). That one is let go without a line (the lines speak of the camera, which is still on) and
-/// made again without one when the `ViewTarget` is back. Nothing is carried from one frame to the
-/// next (the copy and its pyramid are taken afresh each frame from the picture of that frame, and
-/// no history is kept), so the first frame after the camera is back is as any other.
+/// The copy with its pyramid (the active main-pass rectangle on single-sample views, or the main
+/// texture's size on multisampled views, a render attachment to resolve and downsample into and a
+/// copy destination), the self-test's second one, the uniform, and the pipeline of the view's
+/// samples. A view without an extracted camera this frame (the world camera off, the window
+/// minimised; Bevy keeps its `ViewTarget`) loses its [`ReflectView`], so the texture cache frees
+/// the copy; the pipelines stay. So does a view whose cube went (no [`ReflectCube`]) while the
+/// buffer stays (until S3's fifth fix round it kept its textures), and one that lost its
+/// `ViewTarget` while the buffer and the cube stay (vendored bevy_render `prepare_view_targets`
+/// takes it away from a camera still extracted whose output has no attachment this frame, a
+/// window's swap-chain texture not acquired, when the camera clears; until the review of S3's
+/// fifth fix round it kept its textures until the `ViewTarget` came back). That one is let go
+/// without a line (the lines speak of the camera, which is still on) and made again without one
+/// when the `ViewTarget` is back. Nothing is carried from one frame to the next (the copy and its
+/// pyramid are taken afresh each frame from the picture of that frame, and no history is kept), so
+/// the first frame after the camera is back is as any other.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn prepare(
     mut commands: Commands,
-    mut views: Query<(Entity, &ViewTarget, &ReflectCube, Has<ExtractedCamera>, Option<&mut ReflectView>), With<NvfSurfaceBuffer>>,
+    mut views: Query<
+        (
+            Entity,
+            &ViewTarget,
+            Option<&ExtractedView>,
+            Option<&MainPassResolutionOverride>,
+            Option<&crate::upscaler::prep::PreparedUpscale>,
+            &ReflectCube,
+            Has<ExtractedCamera>,
+            Option<&mut ReflectView>,
+        ),
+        With<NvfSurfaceBuffer>,
+    >,
     stale: Query<Entity, (With<ReflectView>, Or<(Without<NvfSurfaceBuffer>, Without<ReflectCube>, Without<ViewTarget>)>)>,
     (settings, reach): (Res<PassSettings>, Option<Res<ReflectionReach>>),
     mut pipelines: ResMut<ReflectPipelines>,
@@ -1448,20 +1540,21 @@ fn prepare(
         commands.entity(entity).remove::<ReflectView>();
     }
     let cut = cut_now(Some(&*settings), reach.as_deref());
-    for (entity, target, cube, camera, held) in &mut views {
+    for (entity, target, extracted_view, over, prepared, cube, camera, held) in &mut views {
         let holds = held.is_some();
-        if let Some(change) = super::held_change(holds, *released, camera) {
+        let active = camera && extracted_view.is_some();
+        if let Some(change) = super::held_change(holds, *released, active) {
             info!("{}", change.line("screen-space reflections"));
             *released = change == super::Held::Released;
         }
-        if !camera {
+        let Some(extracted_view) = extracted_view.filter(|_| camera) else {
             if holds {
                 commands.entity(entity).remove::<ReflectView>();
             }
             continue;
-        }
+        };
         let samples = target.sampled_main_texture().map_or(1, |t| t.sample_count());
-        let filtered = !cube.temporal;
+        let filtered = !temporal_of(cube.taa, prepared.map(|p| p.camera.settings));
         for &kind in kinds(filtered).iter().chain(settings.view.then_some(if filtered { &TraceKind::ViewFiltered } else { &TraceKind::View })) {
             if !pipelines.trace.contains_key(&(samples, kind)) {
                 let id = cache.queue_render_pipeline(trace_descriptor(&pipelines, &fullscreen, samples, kind));
@@ -1472,8 +1565,10 @@ fn prepare(
             commands.entity(entity).remove::<ReflectView>();
             continue;
         };
-        let size = target.main_texture().size();
-        let descriptor = |label: &'static str, mip_level_count: u32| TextureDescriptor {
+        let main_size = target.main_texture().size();
+        let (_, copy_size_2d) = copy_rect(extracted_view.viewport, over.map(|o| o.0), UVec2::new(main_size.width, main_size.height), samples);
+        let copy_size = Extent3d { width: copy_size_2d.x, height: copy_size_2d.y, depth_or_array_layers: 1 };
+        let descriptor = |label: &'static str, size: Extent3d, mip_level_count: u32| TextureDescriptor {
             label: Some(label),
             size,
             mip_level_count,
@@ -1483,10 +1578,10 @@ fn prepare(
             usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
             view_formats: &[],
         };
-        let copy = textures.get(&device, descriptor("nvf_surface_reflections_copy", pyramid_levels(size.width, size.height)));
-        let after = settings.self_test.then(|| textures.get(&device, descriptor("nvf_surface_reflections_after", 1)));
-        let changes = filtered.then(|| textures.get(&device, descriptor("nvf_surface_reflections_changes", 1)));
-        let shown = settings.view.then(|| textures.get(&device, descriptor("nvf_surface_reflections_view", 1)));
+        let copy = textures.get(&device, descriptor("nvf_surface_reflections_copy", copy_size, pyramid_levels(copy_size.width, copy_size.height)));
+        let after = settings.self_test.then(|| textures.get(&device, descriptor("nvf_surface_reflections_after", copy_size, 1)));
+        let changes = filtered.then(|| textures.get(&device, descriptor("nvf_surface_reflections_changes", main_size, 1)));
+        let shown = settings.view.then(|| textures.get(&device, descriptor("nvf_surface_reflections_view", main_size, 1)));
         let smallest_mip = specular.texture_descriptor.mip_level_count.saturating_sub(1);
         let bytes = uniform_bytes(cut, settings.self_test, cube.intensity, cube.rotation, smallest_mip, filtered);
         // The uniform is the view's own from frame to frame, written where it is there already
@@ -1527,10 +1622,10 @@ fn level_view(texture: &CachedTexture, level: u32) -> TextureView {
 }
 
 /// The main texture as it stands into level 0 of `into` (`level0`, its view): copied on a
-/// single-sample view (the main pass's rectangle), on a multisampled one its samples resolved by a
-/// pass that draws nothing (the samples kept, as bevy_pbr's transmission node resolves them into
-/// its texture).
-fn take_picture(ctx: &mut RenderContext, target: &ViewTarget, into: &CachedTexture, level0: &TextureView, rect: UVec2) {
+/// single-sample view (the main pass's active rectangle at `origin` of size `rect` into the
+/// destination's origin), on a multisampled one its samples resolved by a pass that draws nothing
+/// (the samples kept, as bevy_pbr's transmission node resolves them into its texture).
+fn take_picture(ctx: &mut RenderContext, target: &ViewTarget, into: &CachedTexture, level0: &TextureView, origin: UVec2, rect: UVec2) {
     match target.sampled_main_texture_view() {
         Some(samples) => {
             drop(ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
@@ -1547,11 +1642,15 @@ fn take_picture(ctx: &mut RenderContext, target: &ViewTarget, into: &CachedTextu
                 multiview_mask: None,
             }));
         }
-        None => ctx.command_encoder().copy_texture_to_texture(
-            target.main_texture().as_image_copy(),
-            into.texture.as_image_copy(),
-            Extent3d { width: rect.x, height: rect.y, depth_or_array_layers: 1 },
-        ),
+        None => {
+            let mut src = target.main_texture().as_image_copy();
+            src.origin = Origin3d { x: origin.x, y: origin.y, z: 0 };
+            ctx.command_encoder().copy_texture_to_texture(
+                src,
+                into.texture.as_image_copy(),
+                Extent3d { width: rect.x, height: rect.y, depth_or_array_layers: 1 },
+            );
+        }
     }
 }
 
@@ -1587,6 +1686,7 @@ fn build_pyramid(ctx: &mut RenderContext, device: &RenderDevice, pipelines: &Ref
 fn surface_reflections(
     view: ViewQuery<(
         &ViewTarget,
+        &ExtractedView,
         &ViewPrepassTextures,
         &NvfSurfaceBuffer,
         &ReflectView,
@@ -1605,7 +1705,7 @@ fn surface_reflections(
     mut ctx: RenderContext,
     (mut said, mut said_filter): (Local<Option<(u32, UVec2)>>, Local<Option<(bool, UVec2)>>),
 ) {
-    let (target, prepass, buffer, reflect, cube, offset, over) = view.into_inner();
+    let (target, extracted_view, prepass, buffer, reflect, cube, offset, over) = view.into_inner();
     // Checked against this frame's textures: in the frame the anti-aliasing or the size changes,
     // the view's settings and its textures may disagree (ssao.rs `depth_multisampled`).
     if target.main_texture_format() != HDR_FORMAT {
@@ -1613,8 +1713,12 @@ fn surface_reflections(
     }
     let samples = target.sampled_main_texture().map_or(1, |t| t.sample_count());
     let main_size = target.main_texture().size();
+    let size = UVec2::new(main_size.width, main_size.height);
+    let (mp_origin, mp_rect) = main_pass_rect(extracted_view.viewport, over.map(|o| o.0), size);
+    let (copy_origin, copy_size_2d) = copy_rect(extracted_view.viewport, over.map(|o| o.0), size, samples);
+    let copy_size = Extent3d { width: copy_size_2d.x, height: copy_size_2d.y, depth_or_array_layers: 1 };
     let Some(depth) = prepass.depth.as_ref() else { return };
-    if depth.texture.texture.sample_count() != samples || depth.texture.texture.size() != main_size || reflect.copy.texture.size() != main_size {
+    if depth.texture.texture.sample_count() != samples || depth.texture.texture.size() != main_size || reflect.copy.texture.size() != copy_size {
         return;
     }
     // The buffer drawn this frame with the view's size and samples: the same test as the opaque
@@ -1656,8 +1760,6 @@ fn surface_reflections(
         },
         None => None,
     };
-    let size = UVec2::new(main_size.width, main_size.height);
-    let rect = over.map_or(size, |o| o.0.min(size)).max(UVec2::ONE);
     if *said != Some((samples, size)) {
         info!("{}", active_line(samples, size, settings.self_test));
         *said = Some((samples, size));
@@ -1671,7 +1773,7 @@ fn surface_reflections(
     let diagnostics = diagnostics.as_deref();
     let span = diagnostics.time_span(ctx.command_encoder(), "nvf_surface_reflections");
     let level0 = level_view(&reflect.copy, 0);
-    take_picture(&mut ctx, target, &reflect.copy, &level0, rect);
+    take_picture(&mut ctx, target, &reflect.copy, &level0, copy_origin, copy_size_2d);
     build_pyramid(&mut ctx, &device, &pipelines, &cache, downsample, &reflect.copy);
     let multisampled = surface_0_samples.filter(|_| samples > 1);
     let group = match multisampled {
@@ -1759,6 +1861,7 @@ fn surface_reflections(
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        pass.set_scissor_rect(mp_origin.x, mp_origin.y, mp_rect.x, mp_rect.y);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, group, &[offset.offset]);
         pass.draw(0..3, 0..1);
@@ -1773,6 +1876,7 @@ fn surface_reflections(
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        pass.set_scissor_rect(mp_origin.x, mp_origin.y, mp_rect.x, mp_rect.y);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, group, &[offset.offset]);
         pass.draw(0..3, 0..1);
@@ -1798,7 +1902,7 @@ fn surface_reflections(
     ) {
         into_texture(&mut ctx, "nvf_surface_reflections_view", shown, trace_view, filter_group.as_ref().unwrap_or(&group));
         reflect.shown_drawn.store(true, Ordering::Relaxed);
-        let bytes: Vec<u8> = [rect.x, rect.y, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes: Vec<u8> = [mp_rect.x, mp_rect.y, mp_origin.x, mp_origin.y].iter().flat_map(|v| v.to_le_bytes()).collect();
         let uniform = device.create_buffer_with_data(&BufferInitDescriptor { label: Some("nvf_surface_reflections_view_rect"), contents: &bytes, usage: BufferUsages::UNIFORM });
         let group = device.create_bind_group(
             "nvf_surface_reflections_view_count_group",
@@ -1808,17 +1912,22 @@ fn surface_reflections(
         let mut pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor { label: Some("nvf_surface_reflections_view_count"), timestamp_writes: None });
         pass.set_pipeline(count);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(rect.x.div_ceil(8), rect.y.div_ceil(8), 1);
+        pass.dispatch_workgroups(mp_rect.x.div_ceil(8), mp_rect.y.div_ceil(8), 1);
     }
     // The self-test: the picture after, against level 0 of the copy before.
     if let (Some(after), Some(check), Some(gpu)) = (
-        reflect.after.as_ref(),
+        reflect.after.as_ref().filter(|t| t.texture.size() == copy_size),
         pipelines.check.and_then(|id| cache.get_compute_pipeline(id)),
         counts.and_then(|c| buffers.get(c.0.id())),
     ) {
         let after_view = level_view(after, 0);
-        take_picture(&mut ctx, target, after, &after_view, rect);
-        let bytes: Vec<u8> = [rect.x as f32, rect.y as f32, reflect.cut.1, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        take_picture(&mut ctx, target, after, &after_view, copy_origin, copy_size_2d);
+        let copy_check_origin = if samples > 1 { mp_origin } else { UVec2::ZERO };
+        let bytes: Vec<u8> = [mp_rect.x as f32, mp_rect.y as f32, reflect.cut.1, 0.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .chain([copy_check_origin.x, copy_check_origin.y, mp_origin.x, mp_origin.y].iter().flat_map(|v| v.to_le_bytes()))
+            .collect();
         let uniform = device.create_buffer_with_data(&BufferInitDescriptor { label: Some("nvf_surface_reflections_check_rect"), contents: &bytes, usage: BufferUsages::UNIFORM });
         let layout = cache.get_bind_group_layout(&pipelines.check_layout);
         let group = device.create_bind_group(
@@ -1829,7 +1938,7 @@ fn surface_reflections(
         let mut pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor { label: Some("nvf_surface_reflections_check"), timestamp_writes: None });
         pass.set_pipeline(check);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(rect.x.div_ceil(8), rect.y.div_ceil(8), 1);
+        pass.dispatch_workgroups(mp_rect.x.div_ceil(8), mp_rect.y.div_ceil(8), 1);
     }
     span.end(ctx.command_encoder());
 }
@@ -1838,13 +1947,13 @@ fn surface_reflections(
 /// post-processing, the main pass's rectangle stretched over it (as the surface buffer's view,
 /// view.rs `draw`). Every pixel is drawn, so the main texture is cleared rather than loaded.
 fn draw_view(
-    view: ViewQuery<(&ViewTarget, &ReflectView, Option<&MainPassResolutionOverride>)>,
+    view: ViewQuery<(&ViewTarget, &ExtractedView, &ReflectView, Option<&MainPassResolutionOverride>)>,
     pipelines: Res<ReflectPipelines>,
     cache: Res<PipelineCache>,
     device: Res<RenderDevice>,
     mut ctx: RenderContext,
 ) {
-    let (target, reflect, over) = view.into_inner();
+    let (target, extracted_view, reflect, over) = view.into_inner();
     if target.main_texture_format() != HDR_FORMAT {
         return;
     }
@@ -1852,8 +1961,8 @@ fn draw_view(
     let Some(shown) = reflect.shown.as_ref().filter(|_| reflect.shown_drawn.load(Ordering::Relaxed)) else { return };
     let Some(pipeline) = pipelines.view.and_then(|(id, _)| cache.get_render_pipeline(id)) else { return };
     let size = UVec2::new(shown.texture.width(), shown.texture.height());
-    let rect = over.map_or(size, |o| o.0.min(size)).max(UVec2::ONE);
-    let bytes: Vec<u8> = [rect.x, rect.y, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let (mp_origin, mp_rect) = main_pass_rect(extracted_view.viewport, over.map(|o| o.0), size);
+    let bytes: Vec<u8> = [mp_rect.x, mp_rect.y, mp_origin.x, mp_origin.y].iter().flat_map(|v| v.to_le_bytes()).collect();
     let uniform = device.create_buffer_with_data(&BufferInitDescriptor { label: Some("nvf_surface_reflections_view_draw_rect"), contents: &bytes, usage: BufferUsages::UNIFORM });
     let group = device.create_bind_group(
         "nvf_surface_reflections_view_group",
@@ -2570,7 +2679,11 @@ mod tests {
             "screen-space reflections: filtered (no temporal anti-aliasing on this view: the march's start stratified over 3 x 3 pixels, the change smoothed by an edge-aware 3 x 3 filter; its texture 16.6 MB at 1920x1080)"
         );
         assert_eq!(filter_line(false, UVec2::new(1920, 1080)), "screen-space reflections: not filtered (the view's temporal anti-aliasing or upscaler smooths it)");
-        assert!(temporal_of(true, false, false, false) && temporal_of(false, false, true, false) && !temporal_of(false, false, false, false));
+        assert!(
+            temporal_of(true, None)
+                && temporal_of(false, Some(crate::upscaler::prep::UpscaleSettings::Dlss(crate::upscaler::UpscaleQuality::Quality)))
+                && !temporal_of(false, None)
+        );
         let line = active_line(4, UVec2::new(1920, 1080), false);
         assert_eq!(line, "screen-space reflections: active (MSAA 4x, the samples resolved into the copy; the buffer 82.9 MB and the colour pyramid (8 levels) 22.1 MB at 1920x1080)");
         let line = active_line(1, UVec2::new(1280, 720), true);
@@ -2614,6 +2727,181 @@ mod tests {
         }
         assert_eq!(switch_asked(VIEW_AID, Some("1")), Ok(true));
         let shader = include_str!("../surface_reflections.wesl");
-        assert!(shader.contains("let clamped = any(change < -textureLoad(opaque, pixel, 0).rgb);"), "the view's guard is the pass's: change below -picture");
+        assert!(shader.contains("let clamped = any(change < -opaque_picture(pixel));"), "the view's guard is the pass's: change below -picture");
+    }
+
+    /// On single-sample views the copy and its pyramid are sized to the active main-pass rectangle
+    /// (avoiding black padding under upscalers and render scale, and respecting non-zero viewport
+    /// origins); on MSAA views `take_picture` resolves the whole attachment into level 0, so the
+    /// copy stays at `main_size`.
+    #[test]
+    fn copy_rect_matches_active_rect_on_single_sample_and_main_size_on_msaa() {
+        let main = UVec2::new(1920, 1080);
+        let full = UVec4::new(0, 0, 1920, 1080);
+        assert_eq!(copy_rect(full, None, main, 1), (UVec2::ZERO, main));
+        // Upscaled / render-scaled single-sample view: copy equals the active render rect.
+        let scaled = UVec2::new(1280, 720);
+        assert_eq!(copy_rect(full, Some(scaled), main, 1), (UVec2::ZERO, scaled));
+        assert_eq!(pyramid_levels(scaled.x, scaled.y), 8);
+        assert_eq!(pyramid_levels(64, 32), 7);
+        // Non-zero viewport origin on single-sample view, with and without override.
+        let offset_vp = UVec4::new(100, 50, 800, 600);
+        assert_eq!(copy_rect(offset_vp, None, main, 1), (UVec2::new(100, 50), UVec2::new(800, 600)));
+        assert_eq!(copy_rect(offset_vp, Some(UVec2::new(640, 480)), main, 1), (UVec2::new(100, 50), UVec2::new(640, 480)));
+        // Clamping keeps origin + rect inside main_size and at least 1x1, even when origin >=
+        // main_size or main_size is zero (no unsigned underflow).
+        assert_eq!(copy_rect(UVec4::new(1900, 1070, 500, 500), None, main, 1), (UVec2::new(1900, 1070), UVec2::new(20, 10)));
+        assert_eq!(copy_rect(UVec4::new(0, 0, 0, 0), Some(UVec2::ZERO), main, 1), (UVec2::ZERO, UVec2::ONE));
+        for (vp, over, size) in [
+            (UVec4::new(1920, 1080, 500, 500), None, main),
+            (UVec4::new(3000, 2000, 800, 600), Some(UVec2::new(640, 480)), main),
+            (UVec4::new(10, 20, 800, 600), None, UVec2::ZERO),
+            (UVec4::ZERO, Some(UVec2::new(100, 100)), UVec2::ZERO),
+        ] {
+            let bound = size.max(UVec2::ONE);
+            let (origin, rect) = main_pass_rect(vp, over, size);
+            assert!(rect.x >= 1 && rect.y >= 1 && origin.x + rect.x <= bound.x && origin.y + rect.y <= bound.y, "{vp:?} {over:?} {size:?} -> ({origin:?}, {rect:?})");
+            let (c_origin, c_rect) = copy_rect(vp, over, size, 1);
+            assert_eq!((c_origin, c_rect), (origin, rect));
+            assert_eq!(copy_rect(vp, over, size, 4), (UVec2::ZERO, bound));
+        }
+        // MSAA views keep the copy at main_size from (0, 0), while main_pass_rect still gives the
+        // active scissor rectangle.
+        assert_eq!(copy_rect(full, Some(scaled), main, 4), (UVec2::ZERO, main));
+        assert_eq!(copy_rect(offset_vp, None, main, 4), (UVec2::ZERO, main));
+        assert_eq!(main_pass_rect(offset_vp, None, main), (UVec2::new(100, 50), UVec2::new(800, 600)));
+        let shader = include_str!("../surface_reflections.wesl");
+        assert!(shader.contains("@if(!MULTISAMPLED) let texel = hit.uv;"));
+        assert!(shader.contains("@if(MULTISAMPLED) let texel = (view.main_pass_viewport.xy + hit.uv * view.main_pass_viewport.zw) / vec2<f32>(textureDimensions(opaque));"));
+        assert!(shader.contains("@if(!MULTISAMPLED) return textureLoad(opaque, pixel - vec2<i32>(view.main_pass_viewport.xy), 0).rgb;"));
+        assert!(shader.contains("@if(MULTISAMPLED) return textureLoad(opaque, pixel, 0).rgb;"));
+    }
+
+    /// Odd-aware mip pyramid box filter: weights sum to 1, every source texel receives equal total
+    /// weight, uniform colours stay exact, `src == 1` is safe, and 1920x1080 / 1366x768 mip 7
+    /// centroid drift is eliminated (was ~50-80 px under the old 2x2 filter that dropped odd tails).
+    #[test]
+    fn odd_aware_downsample_conserves_weights_and_eliminates_mip_drift() {
+        for src in [1u32, 2, 3, 4, 5, 6, 7, 16, 17, 33, 67, 135, 683, 1080, 1366, 1920] {
+            let dst = (src / 2).max(1);
+            let mut coverage = vec![0.0f32; src as usize];
+            for i in 0..dst {
+                let w = downsample_axis_weights(src, i);
+                assert!((w[0] + w[1] + w[2] - 1.0).abs() < 1e-6, "src={src} i={i}: {w:?}");
+                for (d, &weight) in w.iter().enumerate() {
+                    if weight > 0.0 {
+                        let s = (2 * i + d as u32) as usize;
+                        assert!(s < src as usize, "src={src} i={i} d={d} out of bounds");
+                        coverage[s] += weight;
+                    }
+                }
+            }
+            let expected_coverage = dst as f32 / src as f32;
+            for (s, &c) in coverage.iter().enumerate() {
+                assert!((c - expected_coverage).abs() < 1e-5, "src={src} texel={s}: coverage {c} != {expected_coverage}");
+            }
+        }
+        // Uniform colours stay exact across odd, even, and 1-texel-wide levels.
+        let colour = Vec4::new(0.25, 0.75, 1.5, 1.0);
+        for (mut w, mut h) in [(17u32, 13u32), (1, 5), (5, 1), (1, 1), (3, 1)] {
+            let mut img = vec![colour; (w * h) as usize];
+            for _ in 1..pyramid_levels(w, h) {
+                (w, h, img) = downsample_level(w, h, &img);
+                assert_eq!(img.len(), (w * h) as usize);
+                for &px in &img {
+                    assert!((px - colour).abs().max_element() < 1e-5, "{w}x{h}: {px}");
+                }
+            }
+        }
+        // Mip 7 centroid drift for 1920x1080 and 1366x768 (1D ramp along each axis exercises the
+        // separable filter and `src == 1` on the orthogonal axis simultaneously).
+        for (dim, horizontal, old_drift_min) in [(1920u32, true, 0.0f32), (1080, false, 50.0), (1366, true, 80.0), (768, false, 0.0)] {
+            let (mut w, mut h) = if horizontal { (dim, 1) } else { (1, dim) };
+            let mut img: Vec<Vec4> = (0..dim).map(|k| Vec4::splat(k as f32 + 0.5)).collect();
+            for _ in 1..MAX_LEVELS {
+                (w, h, img) = downsample_level(w, h, &img);
+            }
+            let n7 = img.len();
+            assert_eq!(n7, (w * h) as usize);
+            let mean: f32 = img.iter().map(|v| v.x).sum::<f32>() / n7 as f32;
+            assert!((mean - 0.5 * dim as f32).abs() < 0.01, "dim={dim}: global centroid drifted to {mean} (expected {})", 0.5 * dim as f32);
+            // Center texels have near-zero error; worst edge texel is < 1.5 px (vs > 50-80 px old).
+            let mid = n7 / 2;
+            let expected_mid = (mid as f32 + 0.5) * dim as f32 / n7 as f32;
+            assert!((img[mid].x - expected_mid).abs() < 0.5, "dim={dim} mid={mid}: {} vs {expected_mid}", img[mid].x);
+            let max_err = img
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (v.x - (i as f32 + 0.5) * dim as f32 / n7 as f32).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 1.5, "dim={dim}: max per-texel mip 7 error {max_err} px");
+            if old_drift_min > 0.0 {
+                let mut old: Vec<f32> = (0..dim).map(|k| k as f32 + 0.5).collect();
+                for _ in 1..MAX_LEVELS {
+                    let n = (old.len() / 2).max(1);
+                    old = (0..n).map(|i| 0.5 * (old[2 * i] + old[2 * i + 1])).collect();
+                }
+                let old_max = old
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (v - (i as f32 + 0.5) * dim as f32 / old.len() as f32).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(old_max > old_drift_min, "dim={dim}: old 2x2 filter drifted by {old_max} px");
+            }
+        }
+        // 2D non-uniform ramps on odd x even (135x136) and odd x odd (135x135) sizes: verify both
+        // axes and their product across the entire pyramid down to 1x1.
+        for (w0, h0) in [(135u32, 136u32), (135, 135)] {
+            let (mut w, mut h) = (w0, h0);
+            let mut img = Vec::with_capacity((w0 * h0) as usize);
+            for y in 0..h0 {
+                for x in 0..w0 {
+                    let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+                    img.push(Vec4::new(cx, cy, cx * cy, 1.0));
+                }
+            }
+            for _ in 1..pyramid_levels(w0, h0) {
+                (w, h, img) = downsample_level(w, h, &img);
+                assert_eq!(img.len(), (w * h) as usize);
+                let count = img.len() as f32;
+                let mean = img.iter().copied().sum::<Vec4>() / count;
+                assert!((mean.x - 0.5 * w0 as f32).abs() < 1e-2, "{w0}x{h0} -> {w}x{h}: mean.x {}", mean.x);
+                assert!((mean.y - 0.5 * h0 as f32).abs() < 1e-2, "{w0}x{h0} -> {w}x{h}: mean.y {}", mean.y);
+                assert!((mean.z - 0.25 * w0 as f32 * h0 as f32).abs() < 0.05, "{w0}x{h0} -> {w}x{h}: mean.z {}", mean.z);
+                for y in 0..h {
+                    let ey = (y as f32 + 0.5) * h0 as f32 / h as f32;
+                    for x in 0..w {
+                        let ex = (x as f32 + 0.5) * w0 as f32 / w as f32;
+                        let px = img[(y * w + x) as usize];
+                        assert!((px.x - ex).abs() < 0.25, "{w0}x{h0} -> {w}x{h} ({x},{y}): {} vs {ex}", px.x);
+                        assert!((px.y - ey).abs() < 0.25, "{w0}x{h0} -> {w}x{h} ({x},{y}): {} vs {ey}", px.y);
+                    }
+                }
+            }
+            assert_eq!((w, h), (1, 1));
+        }
+        let downsample = include_str!("../surface_reflections_downsample.wesl");
+        assert!(downsample.contains("fn axis_weights(src: u32, i: u32) -> vec3<f32>"));
+        assert!(downsample.contains("if (src.x & 1u) == 0u && (src.y & 1u) == 0u {"));
+        assert!(downsample.contains("return vec3(f32(n - i), f32(n), f32(i + 1u)) / denom;"));
+    }
+
+    /// `temporal_of` returns true only for TAA or an active temporal upscaler (FSR, DLSS, SGSR 2);
+    /// false when `PreparedUpscale` is absent (including native fallback) or for non-temporal
+    /// Bilinear / plain render scale.
+    #[test]
+    fn temporal_tracks_taa_and_active_temporal_upscalers_only() {
+        use crate::upscaler::prep::UpscaleSettings;
+        use crate::upscaler::UpscaleQuality;
+
+        assert!(!temporal_of(false, None), "no TAA and no PreparedUpscale (native fallback)");
+        assert!(temporal_of(true, None), "TAA alone");
+        assert!(temporal_of(false, Some(UpscaleSettings::Fsr(crate::fsr::FsrUpscaling::default()))));
+        assert!(temporal_of(false, Some(UpscaleSettings::Dlss(UpscaleQuality::Quality))));
+        assert!(temporal_of(false, Some(UpscaleSettings::Sgsr2(UpscaleQuality::Quality))));
+        assert!(!temporal_of(false, Some(UpscaleSettings::Bilinear(UpscaleQuality::Quality))), "Bilinear has no temporal filter");
+        assert!(!temporal_of(false, Some(UpscaleSettings::Scale(UVec2::new(1280, 720)))), "plain render scale has no temporal filter");
+        assert!(temporal_of(true, Some(UpscaleSettings::Bilinear(UpscaleQuality::Quality))), "TAA + Bilinear");
+        assert!(temporal_of(true, Some(UpscaleSettings::Scale(UVec2::new(1280, 720)))), "TAA + plain render scale");
     }
 }

@@ -349,6 +349,36 @@ fn detects_missing_inactive_or_wrong_version_requirements_and_plugins() {
 }
 
 #[test]
+fn a_mod_put_there_by_hand_counts_even_when_the_launcher_cannot_install_it() {
+    let home = Home::new();
+    let toml = fixture_toml("1.0.0");
+    let repo = Repo("Community/CodeMods".into());
+    let (release, _) = fixture_release(&repo, &toml, &fixture_zip(&toml));
+    let folder = home.0.root.join("codemods/missing-mod");
+    fs::create_dir_all(&folder).unwrap();
+    // A script mod (no component, a runtime and scripts), with a field this build doesn't know.
+    fs::write(
+        folder.join("codemod.toml"),
+        "id = \"missing-mod\"\nname = \"Scripts\"\nversion = \"1.5.0\"\napi = \"0.3.1\"\n\
+         runtime = \"luau\"\nscripts = [\"main.luau\"]\npermissions = [\"visual.bones\"]\n\
+         script-permissions = [\"visual.bones\"]\nfuture-field = 1\n",
+    )
+    .unwrap();
+    assert!(read_manifest(&folder).is_err());
+    let read = || Local::read(&home.0, active_plugins(&home.0, None).unwrap(), None).unwrap();
+    assert!(read().warnings(&release)[0].contains("disabled"));
+    fs::write(
+        home.switches(),
+        "[CodeMods]\nmissing-mod=1\n[CodeModPermissions]\nmissing-mod=visual.bones\n",
+    )
+    .unwrap();
+    assert!(read().warnings(&release).iter().all(|w| !w.contains("missing-mod")));
+    // An API this build doesn't know isn't one the game of this build runs, so it doesn't count.
+    fs::write(folder.join("codemod.toml"), fs::read_to_string(folder.join("codemod.toml")).unwrap().replace("0.3.1", "9.9")).unwrap();
+    assert!(read().warnings(&release)[0].contains("missing"));
+}
+
+#[test]
 fn a_mod_is_on_only_with_its_present_permissions_accepted() {
     let set = |list: &[&str]| list.iter().map(|p| p.to_string()).collect::<BTreeSet<_>>();
     // As the game writes them (nvf-play's codemods/preferences.rs), nothing to accept included.
@@ -396,7 +426,136 @@ fn installs_a_compiled_mod_with_the_games_other_manifest_fields() {
 
     let script = toml.replace("runtime = \"wasm\"", "runtime = \"luau\"");
     fs::write(home.0.root.join("codemods/test-mod/codemod.toml"), script).unwrap();
-    assert!(read_manifest(&home.0.root.join("codemods/test-mod")).is_err());
+    assert!(read_manifest(&home.0.root.join("codemods/test-mod")).is_ok(), "a script manifest reads");
+}
+
+#[test]
+fn installs_a_script_mod_from_a_source() {
+    let repo = Repo("Community/CodeMods".into());
+    let toml = fixture_toml("1.0.0")
+        .replace("component = \"mod.wasm\"\n", "")
+        .replace(
+            "[load]",
+            "runtime = \"luau\"\nscripts = [\"main.luau\"]\nscript-permissions = [\"visual.bones\"]\n[load]",
+        );
+    let bytes = zip_with_component(&toml, "main.luau", SimpleFileOptions::default(), |archive| {
+        archive.write_all(b"print('hello')\n").unwrap();
+    });
+    let (release, sums) = fixture_release(&repo, &toml, &bytes);
+    let home = Home::new();
+    install_bytes(
+        &home.0,
+        &repo,
+        "test-mod",
+        &release,
+        None,
+        false,
+        sums.as_bytes(),
+        &bytes,
+    )
+    .unwrap();
+    let installed = home.0.root.join("codemods/test-mod");
+    assert_eq!(
+        fs::read_to_string(installed.join("main.luau")).unwrap(),
+        "print('hello')\n"
+    );
+    assert!(receipt(&installed).unwrap().is_some(), "the receipt is stored");
+
+    // A declared script missing from the archive is refused.
+    let missing = zip(|archive| {
+        archive
+            .start_file("codemod.toml", SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(toml.as_bytes()).unwrap();
+    });
+    let (release, sums) = fixture_release(&repo, &toml, &missing);
+    let home = Home::new();
+    assert!(install_bytes(
+        &home.0,
+        &repo,
+        "test-mod",
+        &release,
+        None,
+        false,
+        sums.as_bytes(),
+        &missing,
+    )
+    .is_err());
+}
+
+/// The template leaves `runtime` out of compiled entries, and a package may spell it out.
+#[test]
+fn an_absent_runtime_and_wasm_are_the_same() {
+    let repo = Repo("Community/CodeMods".into());
+    let toml = fixture_toml("1.0.0").replace("component = ", "runtime = \"wasm\"\ncomponent = ");
+    let bytes = fixture_zip(&toml);
+    let (mut release, sums) = fixture_release(&repo, &toml, &bytes);
+    release.info.runtime = None;
+    let home = Home::new();
+    install_bytes(
+        &home.0,
+        &repo,
+        "test-mod",
+        &release,
+        None,
+        false,
+        sums.as_bytes(),
+        &bytes,
+    )
+    .unwrap();
+}
+
+#[test]
+fn script_files_are_held_to_the_games_sizes_and_encoding() {
+    let repo = Repo("Community/CodeMods".into());
+    let install = |files: &[(String, Vec<u8>)]| {
+        let names = files
+            .iter()
+            .map(|(name, _)| format!("{name:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let toml = fixture_toml("1.0.0")
+            .replace("component = \"mod.wasm\"\n", "")
+            .replace("[load]", &format!("runtime = \"luau\"\nscripts = [{names}]\n[load]"));
+        let bytes = zip(|archive| {
+            archive
+                .start_file("codemod.toml", SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(toml.as_bytes()).unwrap();
+            for (name, data) in files {
+                archive
+                    .start_file(name.as_str(), SimpleFileOptions::default())
+                    .unwrap();
+                archive.write_all(data).unwrap();
+            }
+        });
+        let (release, sums) = fixture_release(&repo, &toml, &bytes);
+        let home = Home::new();
+        install_bytes(
+            &home.0,
+            &repo,
+            "test-mod",
+            &release,
+            None,
+            false,
+            sums.as_bytes(),
+            &bytes,
+        )
+    };
+    let script = |i: usize, size: usize| (format!("s{i}.lua"), vec![b' '; size]);
+    let full: Vec<_> = (0..4).map(|i| script(i, 128 * 1024)).collect();
+    install(&full).unwrap();
+
+    let error = install(&[script(0, 128 * 1024 + 1)]).unwrap_err();
+    assert!(error.contains("s0.lua exceeds 131072 bytes"), "{error}");
+
+    let mut over = full.clone();
+    over.push(script(4, 1));
+    let error = install(&over).unwrap_err();
+    assert!(error.contains("together exceed 524288 bytes"), "{error}");
+
+    let error = install(&[("bad.lua".to_string(), vec![0xff, 0xfe])]).unwrap_err();
+    assert!(error.contains("bad.lua is not valid UTF-8"), "{error}");
 }
 
 #[test]
