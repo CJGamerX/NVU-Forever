@@ -173,7 +173,9 @@ pbr_input.material.uv_transform = uv_transform;
 // lost the device seconds after a room loaded with the bounce light on, in 15 of 15 runs of
 // builds with the rebuild in those shaders (frames of about 1 s, then DeviceLost), in 0 of 6
 // runs of builds without it, and in 0 of 4 with this case. [hypothesis] the driver's compiler
-// fails on the material shader that holds both the rebuild and the ray queries; which part
+// fails on the material shader that holds both the rebuild and the ray-traced lighting's code
+// (the runs' shaders read the traced visibility and contact textures and the bounce light's
+// volume; with the Pronounced look's half-resolution contact they held no ray query); which part
 // is not known. The cost: with those rows on, the relief far from the origin has the
 // serration of #8233 again. The rebuild must not come back into these shaders without a run
 // on that driver.

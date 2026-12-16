@@ -1014,7 +1014,7 @@ fn the_parallax_jacobian_takes_camera_relative_derivatives() {
         assert!(!rebuild.contains(needle), "{why}: the rebuild takes no absolute position and reads the render size ({needle})");
     }
     // Every pass takes the rebuild but a forward decal, a depth-clamping pass and (#8437: the
-    // Radeon 780M's driver lost the device with the rebuild beside the ray queries) a shader with
+    // Radeon 780M's driver lost the device with the rebuild beside the ray-traced lighting's code) a shader with
     // the ray-traced lighting compiled in.
     let lines: Vec<&str> = frag.lines().map(str::trim).collect();
     let gate_of = |statement: &str| {

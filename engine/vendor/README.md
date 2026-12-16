@@ -1491,7 +1491,7 @@ Jacobian derivatives`:
   the transformed `uv` in uniform control flow before the `DEPTH_MAP_BIT` branch. The position
   (#8261, `parallax_camera_relative_position`, marked `NVForever parallax Jacobian precision`; not
   in a shader with `NVF_RT_SHADOWS` or `NVF_RTGI_VOLUME`, which keeps `in.world_position`, #8437:
-  a Radeon 780M lost the device with the rebuild beside the ray queries) is
+  [observed] a Radeon 780M lost the device with the rebuild beside the ray-traced lighting's code) is
   rebuilt from the frag coord (against `main_pass_viewport`) and its depth through
   `view_from_clip`, then turned to world axes by the linear part of `world_from_view` (w = 0, no
   translation: a rotation for an ordinary camera, a reflection for the mirrored water reflection
