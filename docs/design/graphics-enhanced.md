@@ -5486,7 +5486,7 @@ The display-value lighting sum (world.md §8) is replaced by linear lighting:
   shared with sky.wesl as one texture), and the aerial perspective a 32 × 16 × 32 froxel
   table filled each frame (physical_aerial.rs, view bindings 53-55) [documented: Hillaire
   2020 for the method; sizes and constants in the table below, [design] unless marked].
-  Within about 6 degrees of sunset and sunrise a twilight glow is added to it (a horizon
+  Within a few degrees of sunset and sunrise a twilight glow is added to it (a horizon
   band, brighter on the sun's side, and a broad arch above), whose colours are the weather's
   own at its sunset (or sunrise) key times the sky's display scale, the Horizon colour in
   the band and the Fog colour in the arch (`SkyState::twilight_colours`; NVWastelandClear's
@@ -5499,6 +5499,139 @@ The display-value lighting sum (world.md §8) is replaced by linear lighting:
   clouds' daylight, the horizon colour of the fog and the image-based light all add the
   same glow; the physical aerial perspective leans the air toward that horizon colour at
   twilight (`physical_aerial_lut.wesl` `TWILIGHT_AIR_SHARE`).
+  *The glow's timing at dawn and dusk (#5857, #8403).* Morning and evening here are the two
+  halves of the climate's sun path (sky.rs `sun_climbing`): the morning from the path's lowest
+  point in the night to its highest at midday (01:00 to 13:00 in the Mojave), the evening the
+  rest. At both ends the climate's sun is 81 degrees from the horizon for every climate, so
+  the glow's gate is 0 there and nothing switches visibly for the climate's own sun [design,
+  #8403; until #8403 the split was at 00:00 and 12:00, inside the gate for a climate whose
+  sunrise is near noon]. Known limit: a code mod that sets the sun's direction moves the
+  gate's sun but not the halves, so a sun it pins between heights −0.15 and −0.11 sees the
+  gate step at the turning points (13:00 and 01:00 in the Mojave), where it was 0 before
+  #8403 (before #8403 such a sun's glow stepped at 00:00 and 12:00 already, through the hold).
+
+  In the morning, before the climate's sunrise begins, the glow is held at 0 (sky.rs
+  `dawn_glow_share`, #5857: at 05:53 the gate alone drew a bright sunrise band along the whole
+  horizon while the climate still said night; the evening is not held, so the dusk sky keeps
+  its light after sunset end). After sunrise begins the hold rises with the sun's height on
+  the climate's own path (a code mod that sets the sun's direction does not move it), a
+  smoothstep over a sun elevation sine of `DAWN_GLOW_RISE_Y` (0.06, about 3.4 degrees: 06:00
+  to 06:16 in the Mojave) from the sun's height at sunrise begin, which is 0 for every climate
+  (fnv_world `sun_direction`: the path's angle is 0 there) [design, #8403]. The hold is 1 at
+  the top of the path, so it never steps where the evening begins. Until #8403 the hold rose
+  on the clock over 06:00-06:03, while the gate was already fully open, so the whole glow came
+  in a sixth at a time, its slope switching on at 06:00 and off at 06:03.
+  **The trade-off:** the sunrise glow is weaker, the price of no step [design, #8403]. With the
+  gate's own fall, gate times hold now peaks at 0.647 of the full glow near 06:12:45, where
+  before #8403 the full glow showed from 06:03 to about 06:06, and its time integral over
+  05:30-07:00 falls from 0.257 to 0.152 gate-hours, 41 % less (the curves' arithmetic in the
+  Mojave's climate, sampled every 1/1200 h; the largest changes from samples half a game
+  minute apart). Smaller rises keep more of it at the cost of a steeper rise: 0.05 gives a
+  peak of 0.749 and 0.172 gate-hours (0.051 of the glow per half game minute at most), 0.04
+  0.851 and 0.193 (0.067), 0.03 0.938 and 0.215 (0.092), against 0.040 per half minute at 0.06
+  and 0.167 before #8403 (the test `sky_steps_table_8403` prints these from the code, at the
+  same steps). The developer aid below sets another rise for a run. For timing, the
+  original's red overtakes its blue only between 06:10 and 06:30 [observed in the original,
+  #8279, observer job o45x3_dawn_horizon_5857].
+
+  In the evening the gate's lower edge is a sun elevation sine of −0.15 (about −8.6 degrees,
+  `TWILIGHT_GATE[0]`; −0.11 until #8403), so the glow ends near 20:29 instead of 20:21, a
+  quarter of it is left at 20:20, and its steepest change is about 0.028 of it per half game
+  minute instead of 0.039 [design, #8403; the original still has western light at 20:20 and
+  is near night by 20:30: observed in the original, #8279, observer job
+  o45x3_dawn_horizon_5857]. In the morning the edge stays −0.11 as before #8403
+  (`TWILIGHT_GATE_LOW_DAWN`), because the aerial perspective's lean toward the horizon colour
+  has no dawn hold: with −0.15 it began about 8 minutes earlier before sunrise and stronger
+  (0.21 against 0.001 at 05:39, 0.53 against 0.25 at 05:45), and dimmed far land more,
+  against the early cool dawn the issue asks to keep. So the morning's gate of the air's lean
+  is the same as before #8403, bit for bit [design, #8403]. The dawn air as a whole is not:
+  the colour it leans toward and the far air floor's light are the horizon colour
+  (`physical_horizon_color`), which takes the night floor's blend over 05:44-05:54 (at 05:50
+  the floor is 0.40 of its full where it was all of it before #8403, with the lean's gate at
+  0.62 there) and, from 06:00, the dawn hold's smaller glow. The half of the day's edge
+  reaches the dome, the aerial perspective, the image-based light (which also rebuilds when
+  the edge changes), the clouds' sky light and the log alike (sky.rs
+  `SkyState::twilight_gate_low`, carried in the glow's colours `TwilightColours::gate_low`, and
+  to the shaders in `SkyLight` `twilight_upper.w` and the aerial uniform's `preset.z`). The
+  aerial table runs only under Physical lighting (physical_aerial.rs adds its systems only
+  then; the test aid `NVF_TONEMAP=tony`, which keeps the Tony McMapface curve without
+  Physical lighting, does not start it), so these changes reach no other look.
+
+  Three more terms were smoothed with it. The archetype clouds' light, which turns from the
+  sun's side to the moon's at a sun height of −0.085 with nothing shown there
+  (`cloud_archetypes.rs` `cloud_turn_fade`), brings the moonlight in over 0.06 of height
+  instead of 0.03 (to −0.145: 20:16.5-20:28.1 instead of to 20:22.3, about 6 % of it per half
+  game minute instead of 13 % at 20:19; at dawn the moonlight leaves over 05:31.9-05:43.5)
+  [design, #8403]. The march's graze (`sunset_graze`, read from the light direction's height:
+  0.38 on the sun's side, 0.54 on the moon's at the turn), which eases the optical depth
+  toward the light and also sets the march's `night_soft` and `sunup_amb`, is faded with the
+  turn (the uniform's `wind.w`, `cloud_graze_fade`), so it is 0 at the turn from both sides
+  and those terms move with it near the turn [design, #8403]. The horizon colour's night floor
+  (`physical_horizon_color` keeps at least the weather's Fog colour at night), which switched
+  in one sky step at a sun height of −0.05 (05:50 and 20:10), comes in over −0.03 to −0.08
+  (`HORIZON_NIGHT_FLOOR_Y`, about 05:44-05:54 and 20:06-20:16) with continuous value and slope
+  [design, #8403].
+
+  Known limit: the clouds' light direction still flips by 180 degrees at the turn
+  (`cloud_light_dir`). The direct light is 0 there, but the clouds' sky light is shaded by
+  terms that follow the direction: chiefly the optical depth toward the light, from the local
+  taps along it and the shadow field marched along it, which dims the march's horizon ring of
+  sky light (and cloud_ibl.wesl's ring and overcast occlusion take the same field); their
+  bearing turns by 180 degrees at once. In clear weather with volumetric clouds the sky light
+  steps in one sample there (below). A swing of the direction round the horizon while the
+  clouds' light was 0 was tried and set aside: at the game's half-minute cadence it turned the
+  direction 46 degrees a step, it needed the clouds' sun to end about three game minutes
+  earlier in cloudy weather, and in clear weather it replaced the step by a hump over three
+  samples (largest change 4.4); under overcast and broken cloud the flip and the swing
+  measured the same in every sample [observed, a developer build of this change (16 December
+  2026)]. A later fix belongs in the shader, in what the sky light takes from the direction.
+
+  Why, and what changed [observed: time-lapses on developer builds of this change (16 December
+  2026), exposure locked, half a game minute per sample, mean display luma of the upper sky rows
+  on 0..255, the issue's cameras (dawn heading 97 pitch 9, dusk heading 278 pitch 10); "before"
+  is the developer aid's `old`, the behaviour until #8403]. The first measurement, on a
+  developer build from before #8403 with open cloud and air work (clouds raised to 2.5 times
+  their height), found the dawn step starting at exactly 06:00 (10.2 at the 06:00:30 sample, 7.3
+  without clouds) and the dusk fall stopping dead at 20:21, the gate's old end. Dawn without
+  clouds: before, the largest change per sample was 7.3 at 06:01 (52 at 05:58, 66 at 06:01, 91
+  at 06:04, 94 at 06:07); after, 52, 60, 70, 81, 90, 95 at 05:58, 06:01, 06:04, 06:07, 06:10,
+  06:13 (with a rise of 0.04: 52, 60, 74, 88, 95). Dawn with volumetric clouds: before, about 10
+  at 06:01; after, no step there (41, 52, 64, 78, 88, 93 from 05:58 to 06:13). Dusk without
+  clouds: before, 79, 66, 50, 32, 19, 18 at 20:10, 20:13, 20:16, 20:19, 20:22, 20:25 (largest
+  3.3), dark by 20:22; after, 85, 77, 69, 58, 46, 32, 19 at 20:10 to 20:28 (largest 2.6). Dusk
+  under overcast (NVHooverBattleWeather) with volumetric clouds: before, the sky falls to 5 at
+  20:19 and creeps back to 8; after, 20, 15, 11, 8 at 20:19, 20:22, 20:25, 20:28. Broken cloud
+  (NVBlackMountainWeather) looking east: before, 17 at 20:19, then back up to 27; after, 41, 35,
+  31, 28. Clear weather with volumetric clouds: the step at the clouds' turn (20:17, the known
+  limit above) is 4.5 before and 5.7 after, larger because the evening's glow lasts longer.
+  Still owed: a run at the normal clock speed (the issue's last "done when" item). Two apparent
+  steps at 06:18-06:23 in runs longer than about two minutes of real time were the view turning
+  (the compass in the frames moves from S to SW-W late in those runs with no input); shorter
+  runs over the same clock times show none, so they are not about the sky. Among the candidates
+  examined for them, the clearness' blueness switch at a sun height of 0.08 (sky.rs
+  `physical_sky_clearness`, 06:21.7 and 19:38.3) was measured not to step in clear Mojave
+  weather, and is left as it is. With the runs started at 05:15 instead of 05:30, the bump near
+  the start of every run moved with the start (to 05:20) in every arm, so it follows the start
+  of the run [observed]; that it is the run settling is a hypothesis.
+
+  Developer aid (not in release builds, §3.23): `NVF_PLAY_DEBUG_SKY_STEPS=old` puts every
+  #8403 term back as it was before #8403, every CPU term bit for bit (the hold on the clock
+  and the morning from 00:00 to 12:00, the gate's edge −0.11 all day, the clouds' moonlight
+  over 0.03 and the full graze, the night floor's switch), for a before and after on one
+  executable; `NVF_PLAY_DEBUG_SKY_STEPS=rise=<y>` keeps the #8403 terms with the dawn rise set
+  to `<y>` (0.005 to 0.3, e.g. `rise=0.04`), for comparison stills without a rebuild; anything
+  else warns and keeps the defaults.
+
+  Left as they are, with the reason: the multi-scatter table's slope kinks (its 32 columns
+  over the sun's cosine are read linearly, so its share of the sky bends every 3.7 degrees of
+  sun: 05:53.8 and 20:18.7 among them; whether that shows is for the CPU table the test
+  `sky_steps_table_8403` prints, before widening the table or interpolating it on a log
+  scale); the image-based light's rebuild threshold (it rebuilds on a colour, clearness or sun
+  turn past a threshold and holds between, so far land's sky light steps every half to two
+  game minutes near the horizon [hypothesis]; rebuilding more often is a cost question to
+  measure first); the sun path's rate kink at 06:00 and 20:00 (the path is fitted to the
+  original by day and its night half is unobserved); and the Earth's shadow band's seam at the
+  terminator (minor, and moving the band changes the dusk shading).
 - *Fog*: the game's fog (fog.rs), with the Desert haze and Aerial perspective rows over it
   as in the display-value look, and with Volumetric light its air [design: agreed with the
   volumetric work, 2026-11-26]; outdoors its colour is the physical dome's horizon
@@ -5719,7 +5852,11 @@ The display-value lighting sum (world.md §8) is replaced by linear lighting:
 | `LIMB_SHADOW_BELOW_KM`, `LIMB_SHADOW_ABOVE_KM` | 18, 4 km | [design, #6073] the Earth's shadow on the sun's transmittance softened, not a physical penumbra |
 | `SKY_MARCH_STEPS` | 32 | [design, #6073] |
 | `MOJAVE_GROUND_ALBEDO` | (0.32, 0.24, 0.16) | [design, #6073] the ground bounce of the multi-scattering table and the night ground of the image-based light |
-| `TWILIGHT_GATE`, `TWILIGHT_HORIZON_GAIN`, `TWILIGHT_ARCH_GAIN` (atmo_luts.rs, sky.wesl) | sun elevation sines −0.11, −0.01, 0.015, 0.11; 2.4; 0.5 | [design, #6073] look choices |
+| `TWILIGHT_GATE`, `TWILIGHT_HORIZON_GAIN`, `TWILIGHT_ARCH_GAIN` (atmo_luts.rs, sky.wesl) | sun elevation sines −0.15, −0.01, 0.015, 0.11; 2.4; 0.5 | [design, #6073] look choices; the evening's lower edge [design, #8403] (−0.11 before) |
+| `TWILIGHT_GATE_LOW_DAWN` (atmo_luts.rs) | −0.11 | [design, #8403] the morning's lower edge, as before #8403, so the gate of the air's lean before sunrise is unchanged (its colour still takes the night floor's blend and the dawn hold's glow) |
+| `DAWN_GLOW_RISE_Y` (sky.rs) | a sun elevation sine of 0.06 from sunrise begin | [design, #8403] in place of 0.05 game hours on the clock (`DAWN_GLOW_RAMP_HOURS`, kept for the developer aid); a weaker sunrise glow than before for no step (peak 0.647, 41 % less over the dawn) |
+| `CLOUD_TURN_Y`, `CLOUD_TURN_SUN_RANGE`, `CLOUD_TURN_MOON_RANGE` (cloud_archetypes.rs) | −0.085; 0.03; 0.06 | [design]; the moon's range [design, #8403] (0.03 before) |
+| `HORIZON_NIGHT_FLOOR_Y` (sky.rs) | −0.03 to −0.08 | [design, #8403] in place of a switch at −0.05 |
 | aerial perspective LUT (physical_aerial.rs `AERIAL_LUT_X/Y/Z`, `AERIAL_MAX_DISTANCE`, `AERIAL_KM_PER_UNIT`) | 32 × 16 × 32, filled each frame by one compute pass; to 360,000 units; 1/6,000 km a unit | [design, #6073] cost and look |
 | `AIR_FLOOR_SHARE`, `AIR_FLOOR_START`, `AIR_FLOOR_FULL`, `AIR_FLOOR_RISE_START`, `AIR_FLOOR_RISE_END` (physical_aerial_lut.wesl) | 0.6; 30,000, 80,000; 8,000, 20,000 units | [design, #6073] |
 | `TWILIGHT_AIR_SHARE`, `TWILIGHT_AIR_DIM` (physical_aerial_lut.wesl) | 0.8, 0.9 | [design, #6073] |
