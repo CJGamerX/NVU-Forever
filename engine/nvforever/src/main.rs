@@ -1624,6 +1624,33 @@ pub fn run_android() {
     }
 }
 
+fn register_codemod_asset_consumers(app: &mut App) {
+    app.add_systems(
+        Update,
+        codemod_vfx::drive_vfx
+            .after(nvf_play::PlaySet::Scripts)
+            .after(codemod_devtools::CodemodHotReloadEvictSet)
+            .before(imagespace::update_grade)
+            .run_if(nvf_play::codemods::host_active),
+    )
+    .add_systems(
+        Update,
+        (
+            codemod_hud::drive_codemod_hud,
+            (
+                codemod_projectiles::drive_codemod_projectiles,
+                codemod_projectiles::attach_form_models.run_if(resource_exists::<GameData>),
+            )
+                .chain()
+                .after(codemod_devtools::CodemodHotReloadEvictSet),
+            codemod_content::drive_codemod_content.after(codemod_devtools::CodemodHotReloadEvictSet),
+            codemod_vehicles::drive_vehicles.after(codemod_devtools::CodemodHotReloadEvictSet),
+        )
+            .after(nvf_play::PlaySet::Scripts)
+            .run_if(nvf_play::codemods::host_active),
+    );
+}
+
 fn register_codemod_devtools(app: &mut App, dev_cfg: codemod_devtools::CodemodDevToolsConfig) {
     let bridge3g = app
         .world()
@@ -2906,24 +2933,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .before(sky::update_sky)
             .run_if(nvf_play::codemods::host_active),
     )
-    .add_systems(
-        Update,
-        codemod_vfx::drive_vfx
-            .after(nvf_play::PlaySet::Scripts)
-            .before(imagespace::update_grade)
-            .run_if(nvf_play::codemods::host_active),
-    )
-    .add_systems(
-        Update,
-        (
-            codemod_hud::drive_codemod_hud,
-            (codemod_projectiles::drive_codemod_projectiles, codemod_projectiles::attach_form_models.run_if(resource_exists::<GameData>)).chain(),
-            codemod_content::drive_codemod_content,
-            codemod_vehicles::drive_vehicles,
-        )
-            .after(nvf_play::PlaySet::Scripts)
-            .run_if(nvf_play::codemods::host_active),
-    )
+    .add_plugins(register_codemod_asset_consumers)
     .add_systems(
         PostUpdate,
         (

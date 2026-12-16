@@ -1061,6 +1061,7 @@ impl Session {
                 status.version = package.manifest.version;
                 status.state = PlannedState::Enabled;
                 if let Some(p3g) = &self.phase3g {
+                    p3g.note_reload(id);
                     p3g.push_log(
                         fnv_codemod::phase3g::DevLogLevel::Reload,
                         id,
