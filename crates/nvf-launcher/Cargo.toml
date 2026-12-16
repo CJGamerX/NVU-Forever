@@ -17,7 +17,7 @@ desktop = [
     "dep:egui_commonmark", "dep:ureq", "dep:sha2", "dep:zip", "dep:tar", "dep:flate2",
     "dep:rfd", "dep:windows-sys", "dep:winresource", "dep:trash", "dep:bytemuck",
 ]
-mobile = []
+mobile = ["dep:zip", "dep:tar", "dep:flate2"]
 
 # #4592: unsafe code only where the launcher calls Win32 (display.rs `monitors`, dlss.rs
 # `gpu_names`, gpu.rs `adapters`, each allowed there), and every unsafe block says why it is sound.
@@ -83,7 +83,7 @@ rfd = { version = "0.15", default-features = false, features = ["common-controls
 # EnumDisplayDevicesW / EnumDisplaySettingsW; OpenProcess for the leftover temporary folders
 # (src/fomod.rs `process_alive`, #5395). The version winit already brings. MIT/Apache-2.0.
 # Win32_Devices_DeviceAndDriverInstallation: the display adapters for the GPU row (src/gpu.rs, #6636).
-windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Threading"], optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Threading"], optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1", optional = true }

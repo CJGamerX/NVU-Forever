@@ -28,6 +28,10 @@ pub const HOST_TALK_HOLD: f64 = 60.0;
 /// ShowBarterMenu and ShowCaravanMenu (`crate::functions`).
 const SHOW_BARTER_MENU: u16 = 0x1173;
 const SHOW_CARAVAN_MENU: u16 = 0x125A;
+/// ShowRepairMenu and ShowRecipeMenu (`crate::functions`): the repair and crafting
+/// services a vendor's line opens.
+const SHOW_REPAIR_MENU: u16 = 0x117A;
+const SHOW_RECIPE_MENU: u16 = 0x1250;
 /// AddItem and RemoveItem (`crate::functions`).
 const ADD_ITEM: u16 = 0x1002;
 const REMOVE_ITEM: u16 = 0x1052;
@@ -69,9 +73,23 @@ fn only_takes_leave(data: &GameData, d: &InfoDef) -> bool {
     d.has(crate::data::info_flag::GOODBYE) && d.choices.is_empty() && d.begin.into_iter().chain(d.end).all(calls_nothing)
 }
 
-/// [`Game::guest_lines`]: the lines that trade, deal Caravan or exchange a casino's
-/// chips, then ([`lines_leading_to`]) the lines that lead to one.
-fn guest_lines(data: &GameData) -> BTreeSet<FormId> {
+/// A line the guest set may follow through the topics it offers or adds (TCLT, NAME): its own scripts call
+/// nothing but the trade menus and name no quest. A line that moves a story quest and also adds a shop's
+/// topic stays the host's, whatever it adds [design].
+fn follows_topics(data: &GameData, d: &InfoDef) -> bool {
+    let menus_only = |u: crate::data::UnitId| {
+        let mut n = BTreeMap::new();
+        crate::intro::calls(&data.unit(u).program, &mut n);
+        // No quest named either: setting a quest's variable moves its story too.
+        n.keys().all(|o| [SHOW_BARTER_MENU, SHOW_CARAVAN_MENU, SHOW_REPAIR_MENU, SHOW_RECIPE_MENU].contains(o)) && crate::coop_services::quests_named(data, u).is_empty()
+    };
+    d.begin.into_iter().chain(d.end).all(menus_only)
+}
+
+/// [`Game::guest_lines`]: the lines that trade, deal Caravan, open the repair or crafting
+/// menu or exchange a casino's chips, and `services` (a doctor's heal, cure and rad
+/// removal, `crate::coop_services`), then ([`lines_leading_to`]) the lines that lead to one.
+fn guest_lines(data: &GameData, services: &BTreeSet<FormId>) -> BTreeSet<FormId> {
     let names = |u: crate::data::UnitId| {
         let mut n = BTreeMap::new();
         crate::intro::calls(&data.unit(u).program, &mut n);
@@ -79,15 +97,17 @@ fn guest_lines(data: &GameData) -> BTreeSet<FormId> {
     };
     let calls = |u: crate::data::UnitId| {
         let n = names(u);
-        [SHOW_BARTER_MENU, SHOW_CARAVAN_MENU].iter().any(|o| n.contains_key(o)) || exchanges_chips(data, data.unit(u))
+        [SHOW_BARTER_MENU, SHOW_CARAVAN_MENU, SHOW_REPAIR_MENU, SHOW_RECIPE_MENU].iter().any(|o| n.contains_key(o)) || exchanges_chips(data, data.unit(u))
     };
-    let seeds: BTreeSet<FormId> = data.infos.iter().filter(|(_, d)| d.begin.into_iter().chain(d.end).any(calls)).map(|(i, _)| *i).collect();
+    let mut seeds: BTreeSet<FormId> = data.infos.iter().filter(|(_, d)| d.begin.into_iter().chain(d.end).any(calls)).map(|(i, _)| *i).collect();
+    seeds.extend(services.iter().copied());
     let links = data.infos.iter().map(|(i, d)| GuestLink {
         info: *i,
         topic: d.topic,
         choices: &d.choices,
         adds: &d.add_topics,
-        quiet: d.begin.into_iter().chain(d.end).all(|u| says_nothing(data.unit(u))),
+        quiet: d.begin.into_iter().chain(d.end).all(|u| says_nothing(data.unit(u))) || follows_topics(data, d),
+        story: d.begin.into_iter().chain(d.end).any(|u| !crate::coop_services::quests_named(data, u).is_empty()),
     });
     lines_leading_to(seeds, links.collect())
 }
@@ -100,10 +120,14 @@ struct GuestLink<'a> {
     choices: &'a [FormId],
     /// The topics it adds to those the player knows (NAME, AddTopic).
     adds: &'a [FormId],
-    /// It has no result script, or its scripts hold no statement: saying it changes no
-    /// story. A script that only sets variables is not quiet: a quest's variable can move
-    /// its story as a stage does.
+    /// It has no result script, or its scripts hold no statement, or they call nothing but
+    /// the trade menus and name no quest ([`follows_topics`]): saying it changes no story.
+    /// A script that names a quest is not quiet: a quest's variable can move its story as a
+    /// stage does.
     quiet: bool,
+    /// Its scripts name a quest (a stage set, a quest variable read or set): saying it can
+    /// move a story, so it is the host's even when it offers a trade as a choice.
+    story: bool,
 }
 
 /// A compiled result script with no statement in it (an empty begin or end script).
@@ -113,7 +137,12 @@ fn says_nothing(c: &crate::data::Compiled) -> bool {
 
 /// The `seeds` (a guest's trade, game and chip lines) and, until nothing more is added,
 /// the lines that lead to a topic with one of them:
-/// - by their choices (TCLT): a vendor whose greeting offers its trade;
+/// - by their choices (TCLT), when their scripts name no quest: a vendor whose greeting
+///   offers its trade. A greeting whose script moves a story stays the host's: Old Lady Gibson's
+///   greeting offers her store and repairs but sets vDialogueEDE stage 10 and shows the
+///   HELIOS One marker [observed: FalloutNV.esm INFO 0x000841E7 (TCLT to INFO 0x001424BC
+///   ShowBarterMenu and 0x001424C2 ShowRepairMenu)]; the guest still reaches her trade
+///   through its own lines;
 /// - by the topics they add (AddTopic), when they run no script: a vendor whose
 ///   trade topic is no top-level topic and is learned only by asking first. Cliff Briscoe's
 ///   store opens on CliffBriscoeOpenStore, which only his top-level question about what he
@@ -128,7 +157,7 @@ fn lines_leading_to(seeds: BTreeSet<FormId>, links: Vec<GuestLink>) -> BTreeSet<
     let mut out = seeds;
     loop {
         let topics: BTreeSet<FormId> = links.iter().filter(|l| out.contains(&l.info)).filter_map(|l| l.topic).collect();
-        let leads = |l: &GuestLink| l.choices.iter().any(|t| topics.contains(t)) || (l.quiet && l.adds.iter().any(|t| topics.contains(t)));
+        let leads = |l: &GuestLink| (!l.story && l.choices.iter().any(|t| topics.contains(t))) || (l.quiet && l.adds.iter().any(|t| topics.contains(t)));
         let more: Vec<FormId> = links.iter().filter(|l| !out.contains(&l.info) && leads(l)).map(|l| l.info).collect();
         if more.is_empty() {
             return out;
@@ -924,13 +953,14 @@ impl Game<'_> {
     }
 
     /// The lines a co-op guest may choose ([`Game::coop_guest`]), found once: those whose
-    /// result scripts open the barter menu, deal a game of Caravan or exchange a casino's
-    /// chips (a cashier, `exchanges_chips`), and those whose choices, or added topics,
-    /// lead to one (`lines_leading_to`) [design:
-    /// a guest trades, plays and buys or cashes in chips, and leaves the quests to the
-    /// host].
+    /// result scripts open the barter, repair or crafting menu, deal a game of Caravan or
+    /// exchange a casino's chips (a cashier, `exchanges_chips`), a doctor's service lines
+    /// ([`Game::coop_services`]), and those whose choices, or added topics, lead to one
+    /// (`lines_leading_to`) [design: a guest trades, plays, repairs, crafts, is healed and
+    /// buys or cashes in chips, and leaves the quests to the host]. Each runs in the guest's
+    /// own game, on the guest's own inventory and character.
     pub fn guest_lines(&self) -> &BTreeSet<FormId> {
-        self.guest_lines.get_or_init(|| guest_lines(self.data))
+        self.guest_lines.get_or_init(|| guest_lines(self.data, &self.coop_services().lines))
     }
 
     /// A replication guest's own script started (`started`) or stopped quest `q`: a story
@@ -1379,7 +1409,8 @@ impl Game<'_> {
     /// guests were too far; story NPCs, within sight]: true while one is not, with the
     /// wait put in [`Game::coop_story_wait`] for the host's screen and the far players'
     /// prompts. Asked when the host's player starts a conversation and when an NPC's
-    /// Dialogue package would force-greet it (`fnv_ai`); a script's StartConversation is
+    /// Dialogue package or Find would greet it (`fnv_ai`: with Party mode on, any NPC's
+    /// greet, [`Game::story_gate_npc`]); a script's StartConversation is
     /// not held (its scene goes on). No gate for a guest's game or a game alone; never a
     /// choice for the host [design: the host never has to choose to
     /// wait].
@@ -1405,7 +1436,13 @@ impl Game<'_> {
         }
         let (actor, _) = self.talker(actor);
         let far = self.players_far_from(actor);
-        if far.is_empty() || !self.story_npc(actor) {
+        // Party mode: every quest is the party's, so an NPC's own greet of the host (a
+        // scripted scene: Vulpes's at Nipton, Ramos's in Hidden Valley) waits for every
+        // player too, not only a main quest NPC's [design, 2026-12-11: with Party
+        // mode on, guests must be part of scripted conversations]. The host's own try to
+        // talk still waits only for a story NPC.
+        let held_for = (by_npc && self.party.on) || self.story_npc(actor);
+        if far.is_empty() || !held_for {
             if self.coop_story_wait.as_ref().is_some_and(|w| w.actor == actor) {
                 self.coop_story_wait = None;
             }
@@ -1531,9 +1568,9 @@ fn story_speakers(data: &GameData) -> std::collections::HashMap<FormId, Vec<Form
 /// `RemoveAllItems player`) [observed: FalloutNV.esm INFO 0x0012793B / 0x0012793F and
 /// the Gomorrah door script SCPT 0x00127959, script records]. The Fort's gate takes
 /// them by several such calls (types 40 and 47, each with its own list) and gives them
-/// back by the container's `RemoveAllTypedItems player` [observed: SCPT 0x00164763]
-///. A guest's own game runs
-/// neither, so it hands over and takes back its own as the host's player does.
+/// back with RemoveAllTypedItems [observed: SCPT 0x00164763].
+/// Guests follow the host's checkpoints and can also run a local weapon check
+/// (the Tops, SCPT 0x001287E2), using the same per-container store.
 impl Game<'_> {
     /// Hand over this player's items of form type `code` (-1: all), but those in
     /// `except` (a form list), to checkpoint `container`; what it took, counted.
@@ -1678,7 +1715,7 @@ mod tests {
         use fnv_sim::FormId;
         let (ask, guns, store, other) = (FormId(0x10), FormId(0x11), FormId(0x12), FormId(0x13));
         let (ask_line, guns_line, store_line, scripted, idle, picked) = (FormId(0x20), FormId(0x21), FormId(0x22), FormId(0x23), FormId(0x24), FormId(0x25));
-        let link = |info, topic, choices: &'static [FormId], adds: &'static [FormId], quiet| GuestLink { info, topic: Some(topic), choices, adds, quiet };
+        let link = |info, topic, choices: &'static [FormId], adds: &'static [FormId], quiet| GuestLink { info, topic: Some(topic), choices, adds, quiet, story: false };
         const STORE: &[FormId] = &[FormId(0x12)];
         const GUNS: &[FormId] = &[FormId(0x11)];
         let links = vec![
@@ -1691,6 +1728,9 @@ mod tests {
             link(idle, other, &[], &[], true),
             // Offers the trade as a choice: a guest's, script or not (as before).
             link(picked, other, STORE, &[], false),
+            // Offers the trade as a choice, but its script names a quest (Old Lady Gibson's
+            // greeting sets vDialogueEDE stage 10): the host's.
+            GuestLink { story: true, ..link(FormId(0x26), other, STORE, &[], false) },
         ];
         let out = lines_leading_to([store_line].into_iter().collect(), links);
         assert_eq!(out, [ask_line, guns_line, store_line, picked].into_iter().collect());

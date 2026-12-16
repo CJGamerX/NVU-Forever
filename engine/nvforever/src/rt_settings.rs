@@ -43,11 +43,12 @@ use nvf_play::settings::{add_choice_list, add_setting, set_disabled_status, set_
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
-/// The rows' keys.
-pub(crate) const BOUNCE_KEY: &str = "rt-bounce-light";
-pub(crate) const OUTDOORS_KEY: &str = "rt-bounce-light-outdoors";
-pub(crate) const LOOK_KEY: &str = "rt-bounce-look";
-pub(crate) const LAMP_SHADOWS_KEY: &str = "rt-lamp-shadows";
+/// The rows' keys: the four the known-crash rule refuses, from the list the launcher reads
+/// too (nvf_settings_layout `known_crash::ROWS`, #8367).
+pub(crate) const BOUNCE_KEY: &str = nvf_play::settings_layout::known_crash::ROWS[0];
+pub(crate) const OUTDOORS_KEY: &str = nvf_play::settings_layout::known_crash::ROWS[1];
+pub(crate) const LOOK_KEY: &str = nvf_play::settings_layout::known_crash::ROWS[2];
+pub(crate) const LAMP_SHADOWS_KEY: &str = nvf_play::settings_layout::known_crash::ROWS[3];
 /// The command-line switch every row weighs against the INI at the start.
 pub(crate) const SWITCHES: &str = "--graphics-only";
 
@@ -779,6 +780,17 @@ mod tests {
             }
             assert_eq!(physical_with(p, |_, d, r| if r.contains(&d) { d } else { f32::NAN }), p);
         }
+    }
+
+    /// #8367: the rows the known-crash rule greys and its key are the ones the launcher hints on
+    /// (nvf_settings_layout `known_crash`), so neither can drift from the other.
+    #[test]
+    fn the_known_crash_rows_are_the_launchers() {
+        use nvf_play::settings_layout::known_crash;
+        assert_eq!([BOUNCE_KEY, OUTDOORS_KEY, LOOK_KEY, LAMP_SHADOWS_KEY], known_crash::ROWS);
+        assert_eq!(crate::rtgi_volume::KNOWN_CRASH_KEY, known_crash::KEY);
+        // The rule's answer greys a row while it is off.
+        assert!(refused_status(Answer::KnownCrash, false).is_some());
     }
 
     /// The table's two columns, every look in it once, in the row's order.

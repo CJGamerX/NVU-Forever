@@ -807,6 +807,12 @@ impl PhotoMode {
         self.typing.is_some() || self.picking.is_some()
     }
 
+    /// A picker can finish after photo mode closes. Other requests wait until it is on.
+    fn folder_work_pending(&self, picker_finished: bool) -> bool {
+        picker_finished
+            || (self.on && (self.folder_ask.is_some() || self.folder_aid.is_some() || self.typing.is_some()))
+    }
+
     /// Take a folder chosen (`None`: back to the default) over the one in use: kept in
     /// NVForever's settings at `ini`, or refused with a message (#6639).
     fn take_folder(&mut self, picked: Option<&Path>, default: &Path, ini: Option<&Path>) {
@@ -2291,12 +2297,22 @@ fn open_picker(_window: &PickerWindow, _start: PathBuf) -> Option<std::thread::J
 /// typed path where none is built; Default Folder; Open Folder), the picker's answer, and
 /// the keys typed into a path.
 fn folder_work(mut photo: ResMut<PhotoMode>, window: PickerWindow, mut typed: MessageReader<KeyboardInput>) {
+    // [design] Resolving the home folder can touch the filesystem. Keep idle frames
+    // out of that path while still discarding keys typed outside the path editor.
+    let picker_finished = photo.picking.as_ref().is_some_and(|job| job.is_finished());
+    if !photo.folder_work_pending(picker_finished) {
+        if photo.typing.is_some() {
+            photo.typing = None;
+        }
+        typed.clear();
+        return;
+    }
     let f = &mut *photo;
     let home = fnv_install::EngineHome::user();
     let ini = home.as_ref().map(|h| h.config_file());
     let default = home.as_ref().map(|h| photos_dir(&h.root));
     // The picker's answer (it may come after photo mode closed: it is kept all the same).
-    if f.picking.as_ref().is_some_and(|j| j.is_finished()) {
+    if picker_finished {
         let picked = f.picking.take().and_then(|j| j.join().ok()).flatten();
         match (picked, &default) {
             (Some(dir), Some(default)) => f.take_folder(Some(&dir), default, ini.as_deref()),
@@ -2999,6 +3015,25 @@ fn spawn_panel(commands: &mut Commands, c: &mut Ctx, f: &PhotoMode, controller: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn folder_work_waits_for_a_request_or_a_finished_picker() {
+        let mut photo = PhotoMode::default();
+        assert!(!photo.folder_work_pending(false));
+        photo.on = true;
+        assert!(!photo.folder_work_pending(false));
+        photo.folder_ask = Some(FolderRow::Default);
+        assert!(photo.folder_work_pending(false));
+        photo.folder_ask = None;
+        photo.folder_aid = Some(PathBuf::from("test"));
+        assert!(photo.folder_work_pending(false));
+        photo.folder_aid = None;
+        photo.typing = Some(Typing::from(Path::new("test")));
+        assert!(photo.folder_work_pending(false));
+        photo.on = false;
+        assert!(!photo.folder_work_pending(false));
+        assert!(photo.folder_work_pending(true));
+    }
+
     /// #6642: a saved photo's notice names the file in full, below "Photo saved".
     #[test]
     fn saved_notice_names_the_file() {

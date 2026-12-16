@@ -327,6 +327,50 @@ pub enum PlayState {
     Loading,
 }
 
+/// The steps of [`PlaySet::Scripts`], in this order (#7899). Every system of the set that
+/// touches the script runtime (`script::ScriptState`) is in one, so no two of them run in
+/// whichever order Bevy's executor picks; the test `tests/play_schedule.rs` checks it.
+/// `script::ScriptPlugin` chains them.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScriptStep {
+    /// The player's state the scripts read, handed over (`script_input`).
+    Handover,
+    /// A new game taken over, then the keys of the scripts' own screens (the script HUD's
+    /// menus, the tutorial and book menus): they take the frame's keys first.
+    Keys,
+    /// The Pip-Boy's lowering, which scripts read this frame (`pipboy`).
+    PipBoy,
+    /// Character creation's Vigor Tester screen (`chargen::vigor`).
+    Chargen,
+    /// The code mods' world changes, before scripts see the world: forms, references and
+    /// their dialogue (Phase 2C), then recipes, vendors and notes (2C.1), then the
+    /// vehicles' telemetry after physics (2D) [design].
+    CodeModForms,
+    CodeModWorld,
+    CodeModVehicles,
+    /// The dialogue screen's input (touch first) and what it publishes to the menu tiles.
+    Dialogue,
+    /// The tutorial menu's tiles, after its keys.
+    Tutorial,
+    /// The player's heading handed to the simulation, the scripts' frame
+    /// (`script::run_scripts`) and the heading they set handed back.
+    Run,
+    /// The code mods' hooks on what the scripts did this frame (Phase 2B).
+    CodeModHooks,
+    /// What follows from the scripts' frame: world aids, control locks, the player walked or
+    /// held, the clock's rate, exits.
+    After,
+}
+
+impl ScriptStep {
+    /// Puts this step in [`PlaySet::Scripts`]: done by each plugin that adds a system to
+    /// it, so the system stays in the set in apps built without `script::ScriptPlugin`
+    /// (tests), which chains the steps.
+    pub(crate) fn configure(self, app: &mut App) {
+        app.configure_sets(Update, self.in_set(PlaySet::Scripts));
+    }
+}
+
 /// Order of the play systems within `Update`.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaySet {

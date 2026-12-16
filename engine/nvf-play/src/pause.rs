@@ -47,7 +47,8 @@
 //! Tweaks and Debug. Code Mods follows Debug when packages are discovered
 //! (`crate::settings_layout` says each row's tab and category; a row it does
 //! not name stays under the group it registered with) [design: #1953, the menu overhaul].
-//! Left of the column, from the rows' top, the rail lists Search, Changed and the tabs; the
+//! Left of the column, from the rows' top, the rail lists Changed and the tabs; the search's
+//! box is over the rows on every tab ([design: #6625]); the
 //! chosen tab's rows are in the middle over the darkened band (from near the view's top, as
 //! wide as the room left of the rail allows up to 1300 units and centred in it, the band
 //! clear of the rail: [`ListBox::of`], #1210, #2377), under bright category headings in the
@@ -75,8 +76,9 @@
 //! closes it, Left closes, Right opens); Page Up/Page Down the category before or after, its
 //! first row while open, else its heading (a controller's LB/RB; "Previous Category" and
 //! "Next Category" under the note take a click too); Tab the next tab, Shift+Tab or F1 the one before (a controller's RT and LT); F6
-//! (Y) puts the keys on the rail, where Up/Down choose among Search, Changed, the tabs,
-//! Defaults and Back, Enter (A) takes one and F6 gives the keys back to the rows; a click
+//! (Y) puts the keys on the rail, where Up/Down choose among Changed, the tabs, Defaults
+//! and Back (Up from its first line puts them in the search's box), Enter (A) takes one
+//! and F6 gives the keys back to the rows; a click
 //! on a tab shows it. Enter, Space, Left or Right flip a switch, as does a click on it; a
 //! flip acts at once and is kept in `NVForever.ini` (`crate::settings`). A colour's red,
 //! green and blue rows show only while the colour's list has Custom (`crate::ui_colour`);
@@ -93,30 +95,36 @@
 //! to the rail (on the tab's line), and from the rail to the column (`pause menu: back to
 //! the rail (<line>)`) [design].
 //!
-//! **The search** [design: #1953 point 5]: the rail's Search line (a click, or Enter on it
-//! with the keys on the rail) or Ctrl+F anywhere on the page (not while a key is awaited,
-//! a dropdown is open or the keep question is up: those have the keys) opens it. Its line
-//! over the rows shows "Search:" and the text typed, the keys in it; what is typed (the
-//! window's text, `KeyboardInput`, read every frame in `PreUpdate` so nothing typed before
-//! comes in late) goes into it, Backspace takes the last letter off, and while it is open
-//! the letters are its own: N, L, S, Q, W/S, A/D and Space do nothing else, and the game's
-//! controls read no key (`crate::bindings::KeyboardCapture`; nvforever's hand-report form
-//! holds the keys the same way while it is over the menu, [`FormOver`]). It finds every row of every
+//! **The search** [design: #1953 point 5; #6625]: its box is over the rows on every tab,
+//! the Changed list and the results alike, "Search:" and the text typed. Ctrl+F anywhere on
+//! the page (not while a key is awaited, a dropdown is open or the keep question is up:
+//! those have the keys), a click on the box, or Up from the rail's first line (a
+//! controller's Y, then D-pad Up) put the keys in it; what is listed stays until a letter
+//! is typed. What is typed (the window's text, `KeyboardInput`, read every frame in
+//! `PreUpdate` so nothing typed before comes in late) goes into it and lists the results
+//! at once, Backspace takes the last letter off, and taking the last one off shows again
+//! what was listed before (the tab, its row and first line), the keys still in the box.
+//! While the keys are in the box, or the results are listed, the letters are its own: N, L,
+//! S, Q, W/S, A/D and Space do nothing else, and the game's controls read no key
+//! (`crate::bindings::KeyboardCapture`; nvforever's hand-report form holds the keys the
+//! same way while it is over the menu, [`FormOver`]). It finds every row of every
 //! tab whose label or note (in the language shown or in English) or INI key holds each
 //! word typed, any case (`crate::settings_view::search`), the Controls tab's own rows too
-//! by their label, note and INI name; an empty text lists every row. The results are in
+//! by their label, note and INI name. The results are in
 //! the page's order, under crumbs saying where each lives ("Gameplay > Dialogue"), which
 //! open and close as headings do, for the run only;
 //! a hidden row is listed as the row that stands for it (a colour's channel as its colour;
 //! a controller's row, a binding or sensitivity of the device not in use, as Input Device,
 //! so it is never edited through the device in use), its note naming what it stands for.
-//! Down or Enter put the keys on the results, where they act as on the row's own tab
+//! Down or Enter (D-pad Down, A) put the keys on the results (or on an empty box, on the
+//! tab's rows), where they act as on the row's own tab
 //! (Enter, Left/Right, a click; Page Up/Down from place to place) and the search stays
-//! open; typing again goes back to the text. A frame's keys go in the order typed. Esc,
-//! Back or the rail's Back closes it and shows what was listed before, the same row
-//! chosen, and goes no further.
-//! With a controller the rail's keys pass over Search, which says "Keyboard search": a
-//! controller types nothing yet, but works the results a keyboard found.
+//! open; typing again goes back to the text; F6 (Y) puts the keys on the rail. A frame's
+//! keys go in the order typed. Esc (B), Back or the rail's Back clears the text and shows
+//! what was listed before, the same row chosen, the keys on its rows, and goes no further;
+//! from an empty box Esc (B) only gives the keys back to the rows.
+//! A controller reaches and leaves the box but types nothing of its own (a keyboard, the
+//! phone's soft keyboard or the system's on-screen one types), and works the results.
 //!
 //! **The Changed list** [design: #1953 point 6]: every row of every tab set away from
 //! what Defaults puts back (`crate::settings::changed_rows`: a switch by its state, a
@@ -242,11 +250,11 @@
 //! Down`: the key the controller's button presses on this menu, `crate::pad::menu_key_at`)
 //! and `inspect` (logs the tab, the chosen row, the lines shown, every shown row's key and
 //! the words drawn) [design: #1953]. These press the keys they stand for, so they go the
-//! keys' way. `search` (the rail's Search), `settings` (the column's Settings, as S: the
+//! keys' way. `search` (the keys in the search's box, as Ctrl+F), `settings` (the column's Settings, as S: the
 //! page where it was left), and as real input the next frame, through the
 //! window's messages: `type:<text>` (each character's key pressed with its text, so the
 //! keys' state has them too), `backspace`, `ctrl-f`; `point:<target>` (the pointer onto the
-//! middle of what is drawn: `search`, `search-field`, `changed`, `defaults`, `back`,
+//! middle of what is drawn: `search` or `search-field` (the search's box), `changed`, `defaults`, `back`,
 //! `heading-up`, `heading-down`, `tab:<name>`, `row:<key>`, `choice:<n>`), `press` and
 //! `release` (the left mouse button) [design: #1953].
 
@@ -262,6 +270,7 @@ use crate::settings_view::{ControlRow, Folding, Found, RailItem, RowId, Settings
 use fnv_util::words::{tr, tr_str, trf};
 
 mod fos_import;
+pub mod restart_prompt;
 use crate::start_menu::{color, highlight_colors, text as sm_text, Faces, Shade, BASE, COLUMN, ITEM, LINE, RIGHT, SUB_RIGHT, SUB_WIDTH};
 use crate::{PlaySet, PlayState};
 use bevy::ecs::system::SystemParam;
@@ -764,7 +773,7 @@ pub struct ReportEntry {
 /// The report entry's words [design: NVForever's own].
 const REPORT_LABEL: &str = "Report a Bug";
 
-fn no_form(form: Option<Res<FormOver>>) -> bool {
+pub(crate) fn no_form(form: Option<Res<FormOver>>) -> bool {
     !form.is_some_and(|f| f.0)
 }
 
@@ -1066,9 +1075,9 @@ struct PauseRoot;
 enum PauseButton {
     /// An entry of the column at the right (its index).
     Column(usize),
-    /// A line of the settings page's rail: Search, Changed or a tab.
+    /// A line of the settings page's rail: Changed or a tab.
     Rail(RailItem),
-    /// The search's line over its results: a click puts the keys in its text.
+    /// The search's box over the rows: a click puts the keys in it.
     SearchField,
     /// A row of the settings page.
     Row(RowId),
@@ -1202,11 +1211,14 @@ impl Entry {
     }
 }
 
-/// The quit question and its choices [design: NVForever's own words, #2984; the title is
-/// the Quit entry's own word].
-const WARNING_TITLE: &str = "Quit";
-const WARNING: &str = "Progress since your last save will not be kept.";
-const QUESTION: &str = "Leave the game?";
+/// The quit question and its choices [observed: screen-strings-observed.md,
+/// `o40a_probe.059.quit_click`: "WARNING:  Any unsaved progress will be lost." over "Are you
+/// sure you want to quit?", beside Main Menu, Exit Game and Cancel]. The original writes
+/// the warning word and its sentence on one line; here the word is the bold title line of
+/// the owner's layout [design: owner 2026-11-15].
+const WARNING_TITLE: &str = "Warning";
+const WARNING: &str = "Any unsaved progress will be lost.";
+const QUESTION: &str = "Are you sure you want to quit?";
 const CONFIRM: [&str; 3] = ["Main Menu", "Exit Game", "Cancel"];
 /// The keep question's answers [design].
 const KEEP_ANSWERS: [&str; 2] = ["Keep", "Revert"];
@@ -1216,9 +1228,6 @@ const KEEP_ANSWERS: [&str; 2] = ["Keep", "Revert"];
 const NO_ROWS: &str = "No settings here.";
 const NO_RESULTS: &str = "No results.";
 const NO_CHANGED: &str = "No changed settings.";
-/// The rail's Search line while a controller works the controls: the search is typed, and
-/// the controller's keys pass over it [design: #1953].
-const KEYBOARD_SEARCH: &str = "Keyboard search";
 /// The mark after the search's text while it has the keys [design].
 const CARET: &str = "_";
 /// The links under the note to the category before and after [design: #1953; the menu
@@ -2064,7 +2073,7 @@ struct Drawn {
     /// The language's count of changes (`fnv_util::words::generation`): a new language
     /// draws the page again in it.
     language: u32,
-    /// On the search: its text and whether the keys are in it.
+    /// On the settings page (every tab): the search's text and whether the keys are in it.
     search: Option<(String, bool)>,
     /// On the search and the Changed list: the rows listed as another row, by that row,
     /// their names as the page shows them (`crate::settings_view::stands_for`).
@@ -2401,6 +2410,7 @@ impl Plugin for PausePlugin {
                     .in_set(PlaySet::Ui),
             )
             .add_systems(OnExit(PlayState::Menu), close);
+        restart_prompt::add(app);
         add_setting(
             app,
             Setting {
@@ -2749,7 +2759,7 @@ fn list_box(d: &Drawn, f: &Faces) -> (ListBox, usize) {
         // menu options back to their original place in advanced mode"].
         ListBox::columns(d.view_w as f32, PAUSE_COLUMN_W, ADVANCED_COLUMNS)
     } else {
-        (ListBox::of(d.view_w as f32, rail_width(f, &d.rail, d.device.1)), 1)
+        (ListBox::of(d.view_w as f32, rail_width(f, &d.rail)), 1)
     }
 }
 
@@ -2785,8 +2795,8 @@ fn keep_question(root: &mut ChildSpawnerCommands, f: &Faces, label: &str, left: 
 #[derive(Component)]
 struct KeepLine;
 
-/// The settings page (module notes): the rail left of the column, the search's line over the
-/// rows while it is open, the listed lines (headings, crumbs and rows) in a window of
+/// The settings page (module notes): the rail left of the column, the search's box over the
+/// rows on every tab, the listed lines (headings, crumbs and rows) in a window of
 /// [`Drawn::lines`] round the chosen line, the chosen line's note under them and the heading
 /// links under the note.
 fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: &[Setting], selected: Option<RowId>, lb: ListBox, glyphs: &crate::pad::PadGlyphs) {
@@ -2811,7 +2821,7 @@ fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, l
     if entries.is_empty() {
         root.spawn(from_middle(left, top, lb.width, OPTION_ROW)).with_children(|t| sm_text(t, &f.entry, tr(empty_words(d.scope)), 10.0, BASE, color(Shade::Dim)));
     }
-    // The search's line over the rows, their whole width [design: #1953].
+    // The search's box over the rows, their whole width, on every tab [design: #1953, #6625].
     if let Some((query, typing)) = &d.search {
         // In Advanced the rail's row has the search's place: the line goes over it.
         let at = if d.advanced { RAIL_ROW_TOP - ITEM - 8.0 } else { SEARCH_TOP };
@@ -2992,9 +3002,10 @@ fn empty_words(scope: SettingsScope) -> &'static str {
     }
 }
 
-/// The search's line over its results, from the rows' left edge, `width` wide: "Search:"
-/// and its text (its start left out when it does not fit), the mark after it and the box
-/// round it while the keys are in it; a click puts them there [design: #1953].
+/// The search's box over the rows, from the rows' left edge, `width` wide, on every tab:
+/// "Search:" and its text (its start left out when it does not fit), the mark after it and
+/// the box filled while the keys are in it, outlined otherwise; a click puts them there
+/// [design: #1953, #6625].
 fn search_line(root: &mut ChildSpawnerCommands, f: &Faces, query: &str, typing: bool, left: f32, width: f32, top: f32) {
     let width = width.max(160.0);
     let caret = if typing { CARET } else { "" };
@@ -3005,7 +3016,16 @@ fn search_line(root: &mut ChildSpawnerCommands, f: &Faces, query: &str, typing: 
     }
     let words = line(&shown);
     root.spawn((SearchText, Text::new(words.clone()), Node { display: Display::None, ..default() }));
-    root.spawn((Button, PauseButton::SearchField, boxed(from_middle(left, top, width, ITEM), typing))).with_children(|t| sm_text(t, &f.entry, &words, 10.0, BASE, color(Shade::Bright)));
+    // Always there, so it reads as a box to type in: outlined while the keys are elsewhere,
+    // its words dim while it is empty [design: #6625].
+    let shade = if typing || !query.is_empty() { Shade::Bright } else { Shade::Dim };
+    root.spawn((Button, PauseButton::SearchField, boxed(from_middle(left, top, width, ITEM), typing))).with_children(|t| {
+        if !typing {
+            let (line, _) = highlight_colors();
+            t.spawn((crate::menu_shapes::filling(), Pickable::IGNORE)).with_children(|c| crate::menu_shapes::framed(c, line, Color::NONE, LINE));
+        }
+        sm_text(t, &f.entry, &words, 10.0, BASE, color(shade));
+    });
 }
 
 /// The search's line, kept as text too (tests read it).
@@ -3020,9 +3040,10 @@ fn heading_links(root: &mut ChildSpawnerCommands, f: &Faces, lb: ListBox, glyphs
     // box, the box 20 wider than the words.
     let mut left = lb.left + 10.0 - (20.0 - ENTRY_BOX_PAD);
     for (k, key) in [(0, KeyCode::PageUp), (1, KeyCode::PageDown)] {
-        // The keyboard's keys by their short names ("[PgUp]") [design: the menu overhaul].
+        // The keyboard's keys by their short names ("PgUp)"): the original's "R)" shape
+        // reads broken after two words [design: the menu overhaul].
         let hint = match crate::pad::labels() {
-            crate::pad::Labels::Keys => format!("[{}]", if key == KeyCode::PageUp { "PgUp" } else { "PgDn" }),
+            crate::pad::Labels::Keys => format!("{})", if key == KeyCode::PageUp { "PgUp" } else { "PgDn" }),
             _ => crate::pad::hint(&[key], crate::pad::PAUSE_AT),
         };
         let label = format!("{}  {hint}", tr(HEADING_LINKS[k]));
@@ -3268,13 +3289,13 @@ const RAIL_ROW_TOP: f32 = SEARCH_TOP;
 /// The room between the rail row's lines.
 const RAIL_ROW_GAP: f32 = 16.0;
 
-/// The rail of the Advanced view (#7674): Search, Changed and the tabs in a
+/// The rail of the Advanced view (#7674): Changed and the tabs in a
 /// row just over the rows, from their left edge to the scroll bar's right, in the title face, or the small one
 /// where the title face's would run past the list; framed buttons ([`row_button`])
 /// [design: owner 2026-12-13, "move the side options ... into a button row across the top"].
 fn rail_row(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, lb: ListBox, glyphs: &crate::pad::PadGlyphs) {
     let lines: Vec<RailItem> = d.rail.iter().copied().filter(|r| on_rail(*r)).collect();
-    let widths = |face: &Face| -> Vec<f32> { lines.iter().map(|r| crate::pad::hint_width(face, rail_label(*r, d.device.1), glyphs) + 2.0 * ENTRY_BOX_PAD).collect() };
+    let widths = |face: &Face| -> Vec<f32> { lines.iter().map(|r| crate::pad::hint_width(face, rail_label(*r), glyphs) + 2.0 * ENTRY_BOX_PAD).collect() };
     // From the list's left edge to the scroll bar's right one [design: owner 2026-12-13, a
     // box drawn over the screenshot from the rows' left to the bar's right, just over them].
     let room = lb.width + BAR_GAP + BAR_W;
@@ -3288,8 +3309,8 @@ fn rail_row(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, lb: ListBox, 
     let mut x = lb.left;
     for (item, w) in lines.iter().zip(w.into_iter().map(|w| w + spare)) {
         let hovered = d.rail_hover == Some(*item);
-        let state = RowButton { shown: RailItem::of(d.scope) == *item, hovered, focused: d.focus == SettingsFocus::Rail(*item) };
-        row_button(root, face, rail_label(*item, d.device.1), from_middle(x, RAIL_ROW_TOP, w, ITEM), w, state, PauseButton::Rail(*item), glyphs);
+        let state = RowButton { shown: RailItem::of(d.scope) == Some(*item), hovered, focused: d.focus == SettingsFocus::Rail(*item) };
+        row_button(root, face, rail_label(*item), from_middle(x, RAIL_ROW_TOP, w, ITEM), w, state, PauseButton::Rail(*item), glyphs);
         x += w + RAIL_ROW_GAP;
     }
 }
@@ -3309,9 +3330,9 @@ fn on_rail(item: RailItem) -> bool {
 fn view_button(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, glyphs: &crate::pad::PadGlyphs) {
     let Some(item) = d.rail.iter().copied().find(|r| matches!(r, RailItem::View(_))) else { return };
     let face = &f.title;
-    let w = [true, false].map(|simple| crate::pad::hint_width(face, rail_label(RailItem::View(simple), d.device.1), glyphs)).into_iter().fold(0.0, f32::max) + 2.0 * ENTRY_BOX_PAD;
+    let w = [true, false].map(|simple| crate::pad::hint_width(face, rail_label(RailItem::View(simple)), glyphs)).into_iter().fold(0.0, f32::max) + 2.0 * ENTRY_BOX_PAD;
     let state = RowButton { shown: false, hovered: d.rail_hover == Some(item), focused: d.focus == SettingsFocus::Rail(item) };
-    row_button(root, face, rail_label(item, d.device.1), from_right(RIGHT, VIEW_BUTTON_TOP, w, ITEM), w, state, PauseButton::Rail(item), glyphs);
+    row_button(root, face, rail_label(item), from_right(RIGHT, VIEW_BUTTON_TOP, w, ITEM), w, state, PauseButton::Rail(item), glyphs);
 }
 
 /// The View switch's top: the rail row's, in both views.
@@ -3355,7 +3376,7 @@ fn row_button(p: &mut ChildSpawnerCommands, face: &Face, label: &str, node: Node
     });
 }
 
-/// The rail left of the column, from the rows' top: Search, Changed and the tabs, what the
+/// The rail left of the column, from the rows' top: Changed and the tabs, what the
 /// page lists bright, the others dim, the box round the line the keys are on (F6)
 /// [design: #1953]. Defaults and Back keep their place at the bottom right.
 fn rail_column(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, glyphs: &crate::pad::PadGlyphs) {
@@ -3370,12 +3391,12 @@ fn rail_column(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, glyphs: &c
         (lifted, step)
     };
     for (i, item) in lines.iter().enumerate() {
-        let name = rail_label(*item, d.device.1);
+        let name = rail_label(*item);
         let w = SUB_WIDTH.max(f.title.font.width(name) + 20.0);
         // The line shown and the line under the pointer bright; the keys' line boxed
         // filled, the pointer's boxed unfilled [design: #1953].
         let hovered = d.rail_hover == Some(*item);
-        let shade = if RailItem::of(d.scope) == *item || hovered { Shade::Bright } else { Shade::Dim };
+        let shade = if RailItem::of(d.scope) == Some(*item) || hovered { Shade::Bright } else { Shade::Dim };
         let look = if d.focus == SettingsFocus::Rail(*item) {
             BoxLook::Filled
         } else if hovered {
@@ -3430,16 +3451,14 @@ fn note_fit(lines: usize, top: f32) -> usize {
 }
 
 /// The rail's width: its widest line's, translated ([`rail_column`]).
-fn rail_width(f: &Faces, rail: &[RailItem], controller: bool) -> f32 {
-    rail.iter().filter(|r| on_rail(**r)).map(|r| SUB_WIDTH.max(f.title.font.width(rail_label(*r, controller)) + 20.0)).fold(SUB_WIDTH, f32::max)
+fn rail_width(f: &Faces, rail: &[RailItem]) -> f32 {
+    rail.iter().filter(|r| on_rail(**r)).map(|r| SUB_WIDTH.max(f.title.font.width(rail_label(*r)) + 20.0)).fold(SUB_WIDTH, f32::max)
 }
 
-/// A rail line's words, translated: Search says "Keyboard search" while a controller works
-/// the controls (its keys pass over it) [design: #1953].
-fn rail_label(item: RailItem, controller: bool) -> &'static str {
+/// A rail line's words, translated [design: #1953].
+fn rail_label(item: RailItem) -> &'static str {
     match item {
-        RailItem::Search if controller => tr(KEYBOARD_SEARCH),
-        // The View button names the view it goes to (#7674).
+        // The View line names the view it goes to (#7674).
         RailItem::View(true) => tr("Advanced View"),
         RailItem::View(false) => tr("Simple View"),
         _ => tr(item.name()),
@@ -4480,8 +4499,26 @@ fn changed_defaults(view: &PauseView, list: &[Setting], commands: &mut Commands)
     });
 }
 
-/// Open the settings page's search with the keys in its text, noting what was listed for
-/// Esc to go back to; on the search already, the keys go back to its text [design: #1953].
+/// Put the keys in the search's box over the rows, whatever is listed: a tab or the Changed
+/// list stays listed until a letter is typed [design: #6625].
+fn focus_search(view: &mut PauseView) {
+    if view.focus != SettingsFocus::SearchText {
+        view.focus = SettingsFocus::SearchText;
+        info!("pause menu: the keys in the search box");
+    }
+}
+
+/// The rail's line for what is listed; on the search's results, the line of what the
+/// search came from [design: #6625].
+fn rail_line(view: &PauseView) -> RailItem {
+    RailItem::of(view.scope)
+        .or_else(|| view.search.from.and_then(|(scope, _, _)| RailItem::of(scope)))
+        .unwrap_or(RailItem::Tab(crate::settings_layout::TAB_ORDER[0]))
+}
+
+/// List the search's results with the keys in its text, noting what was listed for Esc
+/// (or the last letter taken off) to go back to; on the search already, the keys go back
+/// to its text [design: #1953, #6625].
 fn open_search(view: &mut PauseView, selected: Option<RowId>) {
     if view.search.from.is_none() {
         view.search = SearchState { from: Some((view.scope, selected, view.scroll)), ..default() };
@@ -4609,12 +4646,31 @@ fn read_settings_tab(file: Option<Res<crate::settings::SettingsFile>>, mut store
 /// it opened shown again, its first line too, the keys on its rows; the row chosen then.
 fn leave_search(view: &mut PauseView, sounds: &mut MessageWriter<crate::ui_sounds::UiSound>) -> Option<RowId> {
     use crate::ui_sounds::{UiEvent, UiMenu, UiSound};
-    let (scope, sel, scroll) = close_search(view).unwrap_or((SettingsScope::default(), None, 0));
-    view.scope = scope;
-    view.scroll = scroll;
+    let sel = back_from_search(view);
     view.focus = SettingsFocus::Rows;
     sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Back });
     sel
+}
+
+/// The search closed and what was listed when it opened shown again, its first line too;
+/// the keys stay where they are (the last letter taken off leaves them in the box)
+/// [design: #6625]. The row chosen then.
+fn back_from_search(view: &mut PauseView) -> Option<RowId> {
+    match close_search(view) {
+        Some((scope, sel, scroll)) => {
+            view.scope = scope;
+            view.scroll = scroll;
+            sel
+        }
+        // Only the keys in an empty box: what is listed stays.
+        None => {
+            if view.scope == SettingsScope::Search {
+                view.scope = SettingsScope::default();
+                view.scroll = 0;
+            }
+            None
+        }
+    }
 }
 
 /// Close the search, its text cleared; what was listed when it opened (`None`: it was not
@@ -4707,7 +4763,7 @@ fn collect_search_keys(
     let keys = keys.snapshot();
     let events: Vec<KeyboardInput> = typed.read().filter(|e| switching.as_ref().is_none_or(|s| s.allows(e))).cloned().collect();
     let open = paused.is_some_and(|p| p.0) && page.is_some_and(|p| matches!(*p, Page::Settings { .. })) && view.is_some_and(|v|
-        v.scope == SettingsScope::Search || (v.scope == codemod_settings::SCOPE && v.code_mods.editing())
+        v.scope == SettingsScope::Search || v.focus == SettingsFocus::SearchText || (v.scope == codemod_settings::SCOPE && v.code_mods.editing())
     );
     let modifiers = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight, KeyCode::AltLeft, KeyCode::AltRight, KeyCode::SuperLeft, KeyCode::SuperRight]);
     out.0 = if open { search_keys(&events, modifiers) } else { Vec::new() };
@@ -4778,8 +4834,7 @@ fn points_at(at: &PointAt, b: PauseButton, list: &[Setting]) -> bool {
 fn parse_point(t: &str) -> Option<PointAt> {
     let t = t.trim();
     Some(match t {
-        "search" => PointAt::Button(PauseButton::Rail(RailItem::Search)),
-        "search-field" => PointAt::Button(PauseButton::SearchField),
+        "search" | "search-field" => PointAt::Button(PauseButton::SearchField),
         "changed" => PointAt::Button(PauseButton::Rail(RailItem::Changed)),
         "defaults" => PointAt::Button(PauseButton::Defaults),
         "back" => PointAt::Button(PauseButton::Back),
@@ -4842,7 +4897,7 @@ fn log_layout(list: &[Setting], layout: &ResolvedLayout) {
 }
 
 /// `inspect`: what the settings page lists and shows (module notes).
-fn log_inspect(list: &[Setting], view: &PauseView, selected: Option<RowId>, entries: &[ViewEntry], rail: &[RailItem], controller: bool) {
+fn log_inspect(list: &[Setting], view: &PauseView, selected: Option<RowId>, entries: &[ViewEntry], rail: &[RailItem]) {
     let lines = view.lines();
     let first = view.scroll.min(view.window_last(entries.len()));
     let drawn = crate::settings_view::drawn_slots(entries, first, lines);
@@ -4862,12 +4917,10 @@ fn log_inspect(list: &[Setting], view: &PauseView, selected: Option<RowId>, entr
     info!("pause menu: inspect: shown {}", entries[drawn].iter().map(line).collect::<Vec<_>>().join(", "));
     let rows: Vec<String> = entries.iter().filter(|e| matches!(e, ViewEntry::Row(_))).map(line).collect();
     info!("pause menu: inspect: rows {}", rows.join(","));
-    // The words drawn: the rail's, the search's line and the headings' (translated), or
-    // the empty list's.
-    let mut words: Vec<String> = rail.iter().filter(|r| !matches!(r, RailItem::Defaults | RailItem::Back)).map(|r| rail_label(*r, controller).to_string()).collect();
-    if view.scope == SettingsScope::Search {
-        words.push(format!("{}: {}", tr(SEARCH), view.search.query));
-    }
+    // The words drawn: the rail's, the search's box (on every tab) and the headings'
+    // (translated), or the empty list's.
+    let mut words: Vec<String> = rail.iter().filter(|r| !matches!(r, RailItem::Defaults | RailItem::Back)).map(|r| rail_label(*r).to_string()).collect();
+    words.push(format!("{}: {}", tr(SEARCH), view.search.query));
     let crumbs = !matches!(view.scope, SettingsScope::Tab(_));
     words.extend(entries.iter().filter_map(|e| match e {
         ViewEntry::Heading(p) | ViewEntry::Crumb(p) => Some(heading_words(*p, crumbs)),
@@ -5213,6 +5266,11 @@ fn choose(
                     None
                 }
             };
+            // An empty text: the keys in the box, what is listed staying [design: #6625].
+            if q.trim().is_empty() {
+                focus_search(&mut view);
+                continue;
+            }
             open_search(&mut view, selected);
             view.search.query = q.trim().to_string();
             view.focus = SettingsFocus::Rows;
@@ -5669,7 +5727,7 @@ fn choose(
     // other page [design: #1953].
     // Only a click that leaves the page closes it: on the main menu, an entry the column
     // does nothing with (New Game, a greyed one) leaves the search as it is.
-    let search_open = matches!(*page, Page::Settings { .. }) && view.search.from.is_some();
+    let search_open = matches!(*page, Page::Settings { .. }) && (view.search.from.is_some() || view.focus == SettingsFocus::SearchText);
     let column_exit = match clicked {
         Some(PauseButton::Column(_)) if !under_main => *page != Page::Main,
         Some(PauseButton::Column(i)) => main_menu.as_ref().and_then(|m| m.column().get(i).map(|c| c.0)).is_some_and(|l| page.opened_by(l) || l.starts_with("Load") || l.starts_with("Settings")),
@@ -5979,38 +6037,58 @@ fn choose(
             }
             // The frame's typing, in its order: text and Backspace into the text, Enter from
             // the text to the results, Esc closes (what came after it is dropped). An Enter
-            // alone on the results is the results' own (it acts on the row).
+            // alone on the results is the results' own (it acts on the row). The box is over
+            // every tab: the first letter typed lists the results, the last one taken off
+            // shows again what was listed before, the keys still in the box [design: #6625].
             let typing = view.focus == SettingsFocus::SearchText;
-            if in_search && clicked.is_none() && (typing || typed.iter().any(|k| *k != SearchKey::Enter)) && !typed.is_empty() {
+            let to_rows = |view: &mut PauseView, sounds: &mut MessageWriter<UiSound>| {
+                view.focus = SettingsFocus::Rows;
+                info!("pause menu: the keys on the {}", if view.scope == SettingsScope::Search { "results" } else { "rows" });
+                sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Focus });
+            };
+            if (in_search || typing) && clicked.is_none() && (typing || typed.iter().any(|k| *k != SearchKey::Enter)) && !typed.is_empty() {
                 let mut edited = false;
                 for k in typed {
                     match k {
                         SearchKey::Text(t) => {
+                            if view.scope != SettingsScope::Search {
+                                open_search(&mut view, sel);
+                            }
                             view.search.query.push_str(t);
                             view.focus = SettingsFocus::SearchText;
                             edited = true;
                         }
-                        SearchKey::Backspace => {
+                        SearchKey::Backspace if view.scope == SettingsScope::Search => {
                             view.search.query.pop();
                             view.focus = SettingsFocus::SearchText;
                             edited = true;
+                            if view.search.query.is_empty() {
+                                // Cleared: back to the tab it came from, the keys in the box.
+                                sel = back_from_search(&mut view);
+                                log_tab = true;
+                                edited = false;
+                            }
                         }
+                        // An empty box on a tab: nothing to take off.
+                        SearchKey::Backspace => {}
                         SearchKey::Enter => {
                             if view.focus == SettingsFocus::SearchText {
-                                view.focus = SettingsFocus::Rows;
-                                info!("pause menu: the keys on the results");
-                                sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Focus });
+                                to_rows(&mut view, &mut sounds);
                             }
                         }
                         SearchKey::Escape => {
-                            sel = leave_search(&mut view, &mut sounds);
-                            log_tab = true;
+                            if view.scope == SettingsScope::Search {
+                                sel = leave_search(&mut view, &mut sounds);
+                                log_tab = true;
+                            } else {
+                                to_rows(&mut view, &mut sounds);
+                            }
                             edited = false;
                             break;
                         }
                     }
                 }
-                if edited {
+                if edited && view.scope == SettingsScope::Search {
                     view.scroll = 0;
                     sel = None;
                 }
@@ -6019,32 +6097,33 @@ fn choose(
                 // B (Esc) and A (Enter) and D-pad Down, the aids' `back`, `pick` and `down`.
                 // A key the window typed was taken in its place above.
                 let typed_has = |k: SearchKey| typed.contains(&k);
-                if view.scope == SettingsScope::Search {
-                    if (pressed.just(KeyCode::Escape) && !typed_has(SearchKey::Escape)) || act("back") {
-                        sel = leave_search(&mut view, &mut sounds);
-                        log_tab = true;
-                    } else if view.focus == SettingsFocus::SearchText
-                        && ((pressed.any([KeyCode::Enter, KeyCode::NumpadEnter]) && !typed_has(SearchKey::Enter)) || pressed.just(KeyCode::ArrowDown) || act("down") || act("pick"))
-                    {
-                        view.focus = SettingsFocus::Rows;
-                        info!("pause menu: the keys on the results");
-                        sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Focus });
-                    }
+                let esc = (pressed.just(KeyCode::Escape) && !typed_has(SearchKey::Escape)) || act("back");
+                let enter = (pressed.any([KeyCode::Enter, KeyCode::NumpadEnter]) && !typed_has(SearchKey::Enter)) || pressed.just(KeyCode::ArrowDown) || act("down") || act("pick");
+                if view.scope == SettingsScope::Search && esc {
+                    sel = leave_search(&mut view, &mut sounds);
+                    log_tab = true;
+                } else if view.focus == SettingsFocus::SearchText && (esc || enter) {
+                    to_rows(&mut view, &mut sounds);
                 }
             } else if in_search && (pressed.just(KeyCode::Escape) || act("back") || clicked == Some(PauseButton::Back)) {
                 sel = leave_search(&mut view, &mut sounds);
                 log_tab = true;
                 handled = true;
-            } else if in_search && clicked.is_none() && view.focus == SettingsFocus::SearchText {
-                if pressed.any([KeyCode::ArrowDown, KeyCode::Enter, KeyCode::NumpadEnter]) || act("down") || act("pick") {
-                    view.focus = SettingsFocus::Rows;
-                    info!("pause menu: the keys on the results");
+            } else if typing && clicked.is_none() {
+                // The keys in the box (on a tab, or on the results with nothing typed this
+                // frame): Down, Enter (D-pad Down, A) or Esc (B) give them to the rows, F6 (Y)
+                // to the rail; every other key is the box's [design: #6625].
+                if pressed.any([KeyCode::ArrowDown, KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Escape]) || act("down") || act("pick") || act("back") {
+                    to_rows(&mut view, &mut sounds);
+                } else if pressed.just(KeyCode::F6) {
+                    let r = rail_line(&view);
+                    view.focus = SettingsFocus::Rail(r);
+                    info!("pause menu: the keys on the rail ({})", r.name());
                     sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Focus });
                 }
                 handled = true;
             } else if find && clicked.is_none() {
-                open_search(&mut view, sel);
-                sel = None;
+                focus_search(&mut view);
                 sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Focus });
                 handled = true;
             }
@@ -6056,7 +6135,7 @@ fn choose(
             let to_rail = back && controller && clicked.is_none() && matches!(view.focus, SettingsFocus::Rows);
             if !handled { match clicked {
                 _ if to_rail => {
-                    let r = RailItem::of(view.scope);
+                    let r = rail_line(&view);
                     view.focus = SettingsFocus::Rail(r);
                     info!("pause menu: back to the rail ({})", r.name());
                     sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Back });
@@ -6073,7 +6152,10 @@ fn choose(
                     row_act = Some((id, RowAction::Step(step)));
                 }
                 Some(PauseButton::Rail(item)) => rail_take = Some(item),
-                Some(PauseButton::SearchField) => rail_take = Some(RailItem::Search),
+                Some(PauseButton::SearchField) => {
+                    focus_search(&mut view);
+                    sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Picked });
+                }
                 Some(PauseButton::HeadingStep(step)) => {
                     view.focus = SettingsFocus::Rows;
                     heading = Some(step);
@@ -6084,7 +6166,7 @@ fn choose(
                 _ if pressed.just(KeyCode::F2) => rail_take = Some(RailItem::View(view.simple())),
                 _ if pressed.just(KeyCode::F6) => {
                     view.focus = match view.focus {
-                        SettingsFocus::Rows | SettingsFocus::SearchText => SettingsFocus::Rail(RailItem::of(view.scope)),
+                        SettingsFocus::Rows | SettingsFocus::SearchText => SettingsFocus::Rail(rail_line(&view)),
                         SettingsFocus::Rail(_) => SettingsFocus::Rows,
                     };
                     match view.focus {
@@ -6095,8 +6177,7 @@ fn choose(
                 }
                 _ => match view.focus {
                     SettingsFocus::Rail(item) => {
-                        // A controller's keys pass over Search: it is typed [design: #1953].
-                        let items: Vec<RailItem> = settings_rail(layout, view.simple(), view.scope).into_iter().filter(|r| !(controller && *r == RailItem::Search)).collect();
+                        let items: Vec<RailItem> = settings_rail(layout, view.simple(), view.scope);
                         let at = items.iter().position(|r| *r == item).unwrap_or(0);
                         // Advanced's rail is a row (#7674): Left and Right step along it too.
                         let across = !view.simple();
@@ -6107,7 +6188,13 @@ fn choose(
                         } else {
                             0
                         };
-                        if step != 0 {
+                        if step < 0 && at == 0 && (pressed.any(up.iter().copied()) || act("up")) {
+                            // Up from the rail's first line: the search's box over the rows,
+                            // the keyboard's and a controller's way to it [design: #6625];
+                            // Left there steps along Advanced's row as before (#7674).
+                            focus_search(&mut view);
+                            sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Focus });
+                        } else if step != 0 {
                             let to = items[step_row(at, step, items.len())];
                             view.focus = SettingsFocus::Rail(to);
                             info!("pause menu: rail {}", to.name());
@@ -6141,11 +6228,6 @@ fn choose(
             } }
             match rail_take {
                 Some(RailItem::Tab(t)) => to_scope = Some(SettingsScope::Tab(t)),
-                Some(RailItem::Search) => {
-                    open_search(&mut view, sel);
-                    sel = None;
-                    sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Picked });
-                }
                 Some(RailItem::Changed) => to_scope = Some(SettingsScope::Changed),
                 Some(RailItem::View(simple)) => {
                     view.advanced_view = simple;
@@ -6179,7 +6261,7 @@ fn choose(
                     rows = sv::project(layout, list, scope, &vis, &view.found, &view.folding);
                     // On the rail the keys stay there, on the tab's line; a tab taken with
                     // rows to choose gives them to the rows (a click, Enter on the rail).
-                    view.focus = if on_rail && (rail_take.is_none() || rows.is_empty()) { SettingsFocus::Rail(RailItem::of(scope)) } else { SettingsFocus::Rows };
+                    view.focus = if on_rail && (rail_take.is_none() || rows.is_empty()) { SettingsFocus::Rail(rail_line(&view)) } else { SettingsFocus::Rows };
                     log_tab = true;
                     sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Picked });
                 }
@@ -6540,7 +6622,7 @@ fn choose(
             view.search.logged = Some(q);
         }
         if inspect {
-            log_inspect(list, &view, selected, &rows, &settings_rail(layout, view.simple(), view.scope), device == InputDevice::Controller);
+            log_inspect(list, &view, selected, &rows, &settings_rail(layout, view.simple(), view.scope));
         }
     }
     if let Page::Save { selected } = *page {
@@ -6990,7 +7072,7 @@ fn drawn_now(world: &mut World) -> Drawn {
         new_save_name: matches!(page, Page::Save { .. }).then(|| world.resource::<LoadList>().next_name.clone()),
         view_w,
         language: fnv_util::words::generation(),
-        search: (matches!(page, Page::Settings { .. }) && view.scope == SettingsScope::Search).then(|| (view.search.query.clone(), view.focus == SettingsFocus::SearchText)),
+        search: matches!(page, Page::Settings { .. }).then(|| (view.search.query.clone(), view.focus == SettingsFocus::SearchText)),
         stand_ins,
         report: report_shown.then_some(view.report_hover),
         headings,
@@ -7115,7 +7197,7 @@ fn check_page_text(world: &mut World, f: &Faces) {
         world.init_resource::<SettingsLayout>();
     }
     let rail = world.resource_scope(|_, mut layout: Mut<SettingsLayout>| crate::settings_view::rail(layout.refresh(&list)));
-    let lb = ListBox::of(VIEW_W, rail_width(f, &rail, false));
+    let lb = ListBox::of(VIEW_W, rail_width(f, &rail));
     let x = lb.row();
     let width = |t: &str| f.entry.font.width(t);
     let settings = world.resource::<Settings>();
@@ -7395,8 +7477,8 @@ mod tests {
     fn back_names_its_key_and_button() {
         use crate::pad::Labels;
         assert_eq!(back_label_as(Labels::Keys), tr("Back"), "the keyboard's Back alone (owner, third test)");
-        assert_eq!(back_label_as(Labels::Xbox), format!("{}  [B]", tr("Back")));
-        assert_eq!(back_label_as(Labels::PlayStation), format!("{}  [Circle]", tr("Back")));
+        assert_eq!(back_label_as(Labels::Xbox), format!("{}  B)", tr("Back")));
+        assert_eq!(back_label_as(Labels::PlayStation), format!("{}  Circle)", tr("Back")));
     }
 
     fn resume_app() -> App {
@@ -8057,13 +8139,17 @@ mod tests {
         assert_eq!(rows_drawn.len(), 5, "{rows_drawn:?}");
         assert_eq!(rows_drawn.iter().filter(|r| matches!(r, RowId::Heading(_))).count(), 2);
         assert!(!rows_drawn.contains(&RowId::Setting(3)));
-        // The rail: the View button (#7674, drawn at the top right), Search, Changed, the tabs; the heading links.
+        // The rail: the View button (#7674, drawn at the top right), Changed, the tabs (no
+        // Search line: its box is over the rows, #6625); the heading links.
         let rail: Vec<RailItem> = buttons.iter().filter_map(|b| if let PauseButton::Rail(r) = b { Some(*r) } else { None }).collect();
         let standard_tabs = crate::settings_layout::TAB_ORDER
             .into_iter()
             .filter(|tab| *tab != codemod_settings::TAB)
             .map(RailItem::Tab);
-        assert_eq!(rail, [RailItem::View(true), RailItem::Search, RailItem::Changed].into_iter().chain(standard_tabs).collect::<Vec<_>>());
+        assert_eq!(rail, [RailItem::View(true), RailItem::Changed].into_iter().chain(standard_tabs).collect::<Vec<_>>());
+        // The search's box over the rows, on a tab, with nothing typed.
+        assert!(buttons.contains(&PauseButton::SearchField));
+        assert_eq!(world.resource::<PauseView>().drawn.as_ref().unwrap().search, Some((String::new(), false)));
         assert!(buttons.contains(&PauseButton::HeadingStep(-1)) && buttons.contains(&PauseButton::HeadingStep(1)));
         // Three rows, two headings and the empty line after the open Game: six lines.
         assert_eq!(world.resource::<PauseView>().drawn.as_ref().unwrap().entries.len(), 6);
@@ -8492,6 +8578,159 @@ mod tests {
         assert!(app.world().resource::<PauseStatus>().line.is_empty(), "no save was asked: {:?}", app.world().resource::<PauseStatus>().line);
         assert_eq!(view.confirm, None);
         assert!(!app.world().resource::<ButtonInput<KeyCode>>().just_pressed(KeyCode::KeyN), "the systems after it do not see N");
+    }
+
+    /// [`search_app`] with no search: the page on Debug's god-mode, the keys `focus`.
+    fn tab_app(focus: SettingsFocus) -> App {
+        let mut app = search_app(&SEARCHED, "", focus);
+        let mut view = app.world_mut().resource_mut::<PauseView>();
+        view.scope = SettingsScope::Tab("Debug");
+        view.search = SearchState::default();
+        app.insert_resource(Page::Settings { selected: Some(RowId::Setting(2)) });
+        app
+    }
+
+    /// The view's scope, keys and text, and the row chosen.
+    fn page_state(app: &App) -> (SettingsScope, SettingsFocus, String, Page) {
+        let view = app.world().resource::<PauseView>();
+        (view.scope, view.focus, view.search.query.clone(), *app.world().resource::<Page>())
+    }
+
+    /// #6625: the box is over every tab; typing in it lists the results as each letter comes,
+    /// and taking the last letter off shows the tab again, its row chosen, the keys still in
+    /// the box.
+    #[test]
+    fn the_search_box_filters_live_from_a_tab_and_goes_back_to_it_when_cleared() {
+        let t = |s: &str| SearchKey::Text(s.to_string());
+        let mut app = tab_app(SettingsFocus::SearchText);
+        app.update();
+        // The keys in an empty box: the tab still listed.
+        assert_eq!(page_state(&app), (SettingsScope::Tab("Debug"), SettingsFocus::SearchText, String::new(), Page::Settings { selected: Some(RowId::Setting(2)) }));
+        // One letter: the results at once, from Debug's god-mode.
+        app.world_mut().resource_mut::<SearchKeys>().0 = vec![t("p")];
+        app.update();
+        let view = app.world().resource::<PauseView>();
+        assert_eq!((view.scope, view.focus, view.search.query.as_str()), (SettingsScope::Search, SettingsFocus::SearchText, "p"));
+        assert_eq!(view.search.from, Some((SettingsScope::Tab("Debug"), Some(RowId::Setting(2)), 0)));
+        // Each letter narrows it: "god" finds god-mode alone, "pause" menu-pause alone.
+        app.world_mut().resource_mut::<SearchKeys>().0 = vec![SearchKey::Backspace, t("god")];
+        app.update();
+        assert_eq!(app.world().resource::<PauseView>().found.search, [RowId::Setting(2)]);
+        app.world_mut().resource_mut::<SearchKeys>().0 = vec![SearchKey::Backspace, SearchKey::Backspace, SearchKey::Backspace, t("pause")];
+        app.update();
+        assert_eq!(app.world().resource::<PauseView>().found.search, [RowId::Setting(1)]);
+        assert_eq!(app.world().resource::<PauseView>().scope, SettingsScope::Search, "the results stay while there is text");
+        // Every letter taken off: Debug again, god-mode chosen, the keys still in the box.
+        app.world_mut().resource_mut::<SearchKeys>().0 = vec![SearchKey::Backspace; 5];
+        app.update();
+        assert_eq!(page_state(&app), (SettingsScope::Tab("Debug"), SettingsFocus::SearchText, String::new(), Page::Settings { selected: Some(RowId::Setting(2)) }));
+        assert_eq!(app.world().resource::<PauseView>().search.from, None);
+        // A Backspace more on the empty box does nothing; typing lists the results again.
+        app.world_mut().resource_mut::<SearchKeys>().0 = vec![SearchKey::Backspace, t("d")];
+        app.update();
+        assert_eq!(app.world().resource::<PauseView>().scope, SettingsScope::Search);
+        // Esc: the text cleared, Debug again with the keys on its rows.
+        app.world_mut().resource_mut::<SearchKeys>().0 = vec![SearchKey::Escape];
+        app.update();
+        back_on_debug(&app);
+    }
+
+    /// #6625: from the Changed list too, the box goes back to it when cleared.
+    #[test]
+    fn a_search_typed_from_the_changed_list_goes_back_to_it_when_cleared() {
+        let mut app = tab_app(SettingsFocus::SearchText);
+        app.world_mut().resource_mut::<PauseView>().scope = SettingsScope::Changed;
+        app.insert_resource(Page::Settings { selected: None });
+        app.world_mut().resource_mut::<SearchKeys>().0 = vec![SearchKey::Text("g".into())];
+        app.update();
+        assert_eq!(app.world().resource::<PauseView>().scope, SettingsScope::Search);
+        app.world_mut().resource_mut::<SearchKeys>().0 = vec![SearchKey::Backspace];
+        app.update();
+        let view = app.world().resource::<PauseView>();
+        assert_eq!((view.scope, view.focus), (SettingsScope::Changed, SettingsFocus::SearchText));
+    }
+
+    /// #6625: Ctrl+F and a click put the keys in the box from a tab, leaving the tab listed;
+    /// Down, Enter or Esc (a controller's D-pad Down, A, B) give them back to the rows.
+    #[test]
+    fn ctrl_f_or_a_click_reach_the_box_and_down_enter_or_esc_leave_it() {
+        for leave in [KeyCode::ArrowDown, KeyCode::Enter, KeyCode::Escape] {
+            let mut app = tab_app(SettingsFocus::Rows);
+            {
+                let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                keys.press(KeyCode::ControlLeft);
+                keys.press(KeyCode::KeyF);
+            }
+            app.update();
+            assert_eq!(page_state(&app), (SettingsScope::Tab("Debug"), SettingsFocus::SearchText, String::new(), Page::Settings { selected: Some(RowId::Setting(2)) }));
+            {
+                let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                keys.release_all();
+                keys.clear();
+                keys.press(leave);
+            }
+            app.update();
+            assert_eq!(page_state(&app), (SettingsScope::Tab("Debug"), SettingsFocus::Rows, String::new(), Page::Settings { selected: Some(RowId::Setting(2)) }), "{leave:?}");
+            assert!(!app.world().resource::<Lamp>().0, "{leave:?}: leaving the box acts on no row");
+        }
+        // A click on the box.
+        let mut app = tab_app(SettingsFocus::Rows);
+        app.world_mut().spawn((Button, PauseButton::SearchField, PointerState::Pressed));
+        app.update();
+        assert_eq!(page_state(&app).1, SettingsFocus::SearchText);
+        assert_eq!(page_state(&app).0, SettingsScope::Tab("Debug"));
+    }
+
+    /// #6625: the rail has no Search line; Up from its first line (a controller's Y, then
+    /// D-pad Up) puts the keys in the box, and F6 (Y) from the box puts them on the rail on
+    /// the tab's line.
+    #[test]
+    fn the_rails_up_from_its_first_line_reaches_the_box_and_f6_leaves_it() {
+        // The rail's first line: the Simple and Advanced views' View line (#7674), over Changed.
+        let mut app = tab_app(SettingsFocus::Rail(RailItem::View(false)));
+        app.world_mut().resource_mut::<PauseAid>().actions = vec![(0.0, "up".into())];
+        app.update();
+        assert_eq!(page_state(&app).1, SettingsFocus::SearchText);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F6);
+        app.update();
+        assert_eq!(page_state(&app).1, SettingsFocus::Rail(RailItem::Tab("Debug")));
+        // From the results, F6 goes to the line of the tab the search came from.
+        let mut app = search_app(&SEARCHED, "pa", SettingsFocus::SearchText);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F6);
+        app.update();
+        assert_eq!(page_state(&app).1, SettingsFocus::Rail(RailItem::Tab("Debug")));
+    }
+
+    /// #6625: while the keys are in the box on a tab, the page's letter keys and Space act on
+    /// nothing (they are the box's text), and the game's controls are held.
+    #[test]
+    fn keys_in_the_box_on_a_tab_are_its_own() {
+        let mut app = tab_app(SettingsFocus::SearchText);
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            for k in [KeyCode::KeyS, KeyCode::KeyW, KeyCode::KeyD, KeyCode::Space, KeyCode::Tab, KeyCode::Backspace] {
+                keys.press(k);
+            }
+        }
+        app.update();
+        assert_eq!(page_state(&app), (SettingsScope::Tab("Debug"), SettingsFocus::SearchText, String::new(), Page::Settings { selected: Some(RowId::Setting(2)) }));
+        assert!(!app.world().resource::<Lamp>().0);
+        // The search's keys are read, and the keyboard held, with the keys in the box on a tab.
+        let mut app = App::new();
+        app.add_message::<KeyboardInput>().init_resource::<ButtonInput<KeyCode>>().init_resource::<SearchKeys>().init_resource::<crate::bindings::KeyboardCapture>();
+        app.insert_resource(Paused(true)).insert_resource(Page::Settings { selected: None });
+        app.insert_resource(PauseView { scope: SettingsScope::Tab("Debug"), focus: SettingsFocus::SearchText, ..default() });
+        app.add_systems(Update, collect_search_keys);
+        app.world_mut().write_message(aid_key(KeyCode::KeyW, Key::Character("w".into()), Some("w")));
+        app.update();
+        assert_eq!(app.world().resource::<SearchKeys>().0, [SearchKey::Text("w".into())]);
+        assert!(app.world().resource::<crate::bindings::KeyboardCapture>().0);
+        // The keys on the rows: nothing typed, the keyboard the game's.
+        app.world_mut().resource_mut::<PauseView>().focus = SettingsFocus::Rows;
+        app.world_mut().write_message(aid_key(KeyCode::KeyW, Key::Character("w".into()), Some("w")));
+        app.update();
+        assert!(app.world().resource::<SearchKeys>().0.is_empty());
+        assert!(!app.world().resource::<crate::bindings::KeyboardCapture>().0);
     }
 
     #[test]
