@@ -72,11 +72,13 @@ one is broken. Read §1–§4 for how the page works.
    On/Off. Under a category, leave out what the heading already says ("Mirrored reflections"
    under Water). The note: what the row does in one or two sentences, at most 200
    characters (§10).
-8. **The Simple view** (#7674): a new row is in the Advanced view only. Add its key to
-   `nvf_settings_layout::SIMPLE` when most players would look for it (a main switch, a
-   volume, a key); a feature's detail rows stay out. The launcher lists every row either
-   way. The Settings View row (Display › Interface) decides whether the page has the two
-   views and columns (Simple and Advanced, Advanced first) or the single list (Off).
+8. **The Simple and Advanced views** (#7674, owner 2026-12-13): both list every row, so a
+   new row needs nothing for them. Simple is the single list beside the pause column;
+   Advanced lays the rows in columns beside the pause column (in its place) with the rail in
+   a row of framed buttons across the top, the rows spaced a little apart, their list boxes and
+   meters narrower so the names keep their room (two smaller lines before a name is cut). The Settings View row (Display › Interface) picks the view the page opens in; the View button,
+   at the top right apart from the tabs in the same place in both views (owner 2026-12-14),
+   or F2 switches. The launcher's page is not changed by it.
 9. **Categories** are open by default and stay as the player leaves them (`[UI]
    SettingsCategories`); the Tweaks tab's are closed by default and it shows one group at a
    time by its Category row.

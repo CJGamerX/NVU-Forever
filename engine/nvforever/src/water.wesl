@@ -87,17 +87,20 @@ struct WaterParams {
 @group(constants::MATERIAL_BIND_GROUP) @binding(4) var reflection_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(5) var ripple_texture: texture_2d<f32>;
 // Reset/tagged before the draw and copied after it (reflection.rs WaterSample).
+@if(NVF_WATER_SEEN_BUFFER)
 struct WaterVisibility {
     count: atomic<u32>,
     generation: u32,
     frame: u32,
     time_bits: u32,
 };
+@if(NVF_WATER_SEEN_BUFFER)
 @group(constants::MATERIAL_BIND_GROUP) @binding(6) var<storage, read_write> water_seen: WaterVisibility;
 
 // Whether opaque surfaces (depth prepass) lie in front of this fragment in every sample
 // of its pixel: the depth test would throw the whole pixel away. Reverse z: nearer is
 // larger. False without a prepass.
+@if(NVF_WATER_SEEN_BUFFER)
 fn hidden_by_scene(fc: vec4<f32>) -> bool {
     @if(DEPTH_PREPASS && MULTISAMPLED) if true {
         let n = textureNumSamples(depth_prepass_texture);
@@ -530,27 +533,32 @@ fn shoreline_foam(g: vec2<f32>, depth: f32, t: f32) -> f32 {
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let pos = in.world_position.xyz;
-    // The counter's writes turn off the GPU's early depth test, so water behind the
-    // scene is thrown away here, before the costly part, as the depth test would. What
-    // is left counts, at the reflected height, one pixel in 16 (#1060).
-    //
-    // Keep the texture sampling below in helper functions (layer_slope and the rest):
-    // naga checks uniform control flow per function, and a textureSample written
-    // directly in fragment() after this discard would fail validation, so water would
-    // stop drawing.
-    let hidden = hidden_by_scene(in.position);
-    if hidden {
-        discard;
-    }
-    // Keep the cost at one candidate pixel in 16 per frame. Rotate the grid so a
-    // thin strip of water cannot stay between the same four columns or rows forever.
-    let grid = vec2<u32>(in.position.xy) & vec2(3u);
-    let phase = vec2(globals.frame_count & 3u, (globals.frame_count >> 2u) & 3u);
-    if water.seen_plane.y > 0.5 && abs(pos.y - water.seen_plane.x) < 2.0 && all(grid == phase) {
-        let generation = u32(water.seen_plane.z) | (u32(water.seen_plane.w) << 16u);
-        // A material awaiting GPU preparation can still have the previous probe's uniform.
-        if generation == water_seen.generation {
-            atomicAdd(&water_seen.count, 1u);
+    var hidden = false;
+    @if(NVF_WATER_SEEN_BUFFER) if true {
+        // The counter's writes turn off the GPU's early depth test, so water behind the
+        // scene is thrown away here, before the costly part, as the depth test would. What
+        // is left counts, at the reflected height, one pixel in 16 (#1060).
+        //
+        // Keep the texture sampling below in helper functions (layer_slope and the rest):
+        // naga checks uniform control flow per function, and a textureSample written
+        // directly in fragment() after this discard would fail validation, so water would
+        // stop drawing.
+        // On Android, NVF_WATER_SEEN_BUFFER is omitted so hardware TBDR Early-Z discards
+        // occluded fragments with zero OpKill (#7983).
+        hidden = hidden_by_scene(in.position);
+        if hidden {
+            discard;
+        }
+        // Keep the cost at one candidate pixel in 16 per frame. Rotate the grid so a
+        // thin strip of water cannot stay between the same four columns or rows forever.
+        let grid = vec2<u32>(in.position.xy) & vec2(3u);
+        let phase = vec2(globals.frame_count & 3u, (globals.frame_count >> 2u) & 3u);
+        if water.seen_plane.y > 0.5 && abs(pos.y - water.seen_plane.x) < 2.0 && all(grid == phase) {
+            let generation = u32(water.seen_plane.z) | (u32(water.seen_plane.w) << 16u);
+            // A material awaiting GPU preparation can still have the previous probe's uniform.
+            if generation == water_seen.generation {
+                atomicAdd(&water_seen.count, 1u);
+            }
         }
     }
     let to_cam = view.world_position.xyz - pos;
