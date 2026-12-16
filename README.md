@@ -12,6 +12,24 @@ Every change is written up in [docs/new-vegas-uncut/LOCAL-CHANGES.md](docs/new-v
 
 As with NVForever, you need your own copy of the game. Nothing here ships Bethesda content.
 
+## What the build does
+
+The Linux build script:
+1. It checks for the tools it needs.
+2. It compiles `fnvtool`, the launcher, the game (`nvforever`) and the asset viewer in release mode.
+3. It checks NVU-F's code mod with `fnvtool codemod check`.
+4. It puts everything in one folder: the four programs, `schemas/`, `lang/`, the docs and `codemods/nvuf-core`.
+
+The Windows script does the same, cross-compiled, but leaves the code mod check to the Linux build. It also strips debug info from the programs and zips the folder.
+
+The result is NVForever with the 31 changes, for one job: running the New Vegas Uncut mod list.
+- It plays Fallout: New Vegas from your own game folder. It only reads `Data` and never writes into the game folder or `Documents\My Games\FalloutNV`.
+- Started on the list's Mod Organizer 2 instance (`--mo2`, see [docs/mod-organizer-2.md](docs/mod-organizer-2.md)), it loads all 349 loadable plugins of the list in its order; upstream stops at 255.
+- It compiles all 2,025 of the list's script units that use the script extenders from their source. Then it runs them, with the fixes below: the mounts of Um Mounts III and Illyism's rideable creatures, the giant cazador's flight, the NV Animated Portable Bed, climbing, B42 Melee Bash, the FO4 Power Armor Features menu, and the other mods named in the changes.
+- `nvuf-core` is a small Lua code mod that shows NVU-F's code mods run. After a game loads, the log says `NVU-F code mods running (build 1)`, and `NVUF_Build` in the console answers 1.
+
+To play, unpack the Windows zip, or use the Linux folder, outside the game folder, and start `nvforever-launcher`. The first time, point it at your Fallout: New Vegas folder. What has and hasn't been played yet is under [Checks](#checks-after-change-31) and [Still open](#still-open).
+
 ## The changes, by area
 
 ### Load order
