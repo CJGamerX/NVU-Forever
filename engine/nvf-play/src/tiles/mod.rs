@@ -1146,6 +1146,8 @@ pub struct TilesPlugin;
 
 impl Plugin for TilesPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::Dialogue.configure(app);
+        crate::ScriptStep::Tutorial.configure(app);
         // Writes run after physics, before activation's scripts and PlaySet::Scripts;
         // evaluation runs after PlaySet::Scripts, before the menus draw [design: ui-tile-tree.md §4.1].
         // The mod tiles draw with the menus, after evaluation [design: §4.1 step 4].
@@ -1178,8 +1180,8 @@ impl Plugin for TilesPlugin {
             .init_resource::<dialog_menu::DialogTiles>()
             .init_resource::<dialog_menu::SharedWritten>()
             // T15b: after the tutorial menu's keys, in the scripts' chain, before they run.
-            .add_systems(Update, write_tutorial.in_set(PlaySet::Scripts).after(crate::tutorial_menu::keys).before(crate::script::run_scripts))
-            .add_systems(Update, write.after(PlaySet::Physics).after(crate::compass::place).before(PlaySet::Activation))
+            .add_systems(Update, write_tutorial.in_set(crate::ScriptStep::Tutorial).after(crate::tutorial_menu::keys).before(crate::script::run_scripts))
+            .add_systems(Update, write.after(PlaySet::Physics).after(crate::compass::place).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
             // T15c: the container menu's state for this frame's input.
             .add_systems(Update, write_container.after(write).before(input::feed))
             .add_systems(Update, barter_menu::write_system.after(write).before(input::feed))
@@ -1203,7 +1205,7 @@ impl Plugin for TilesPlugin {
             // The Pip-Boy's ITEMS page, in the same three steps; its model's keys and commands
             // have run by `prepare`, the first system after them in the Pip-Boy's chain.
             .add_systems(Update, inventory_menu::feed.after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
-            .add_systems(Update, inventory_menu::write.after(inventory_menu::feed).before(PlaySet::Activation))
+            .add_systems(Update, inventory_menu::write.after(inventory_menu::feed).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
             .add_systems(Update, inventory_menu::settle.in_set(PlaySet::Ui).after(crate::pipboy::stats::prepare).before(crate::pipboy::frame::draw))
             // The Pip-Boy's DATA page, in the same three steps; its preparation (the model's keys,
             // the acts, what it shows) is `data::prepare`, before the decision and the frame.
@@ -1215,18 +1217,18 @@ impl Plugin for TilesPlugin {
             // The Pip-Boy's repair page, in the same three steps; its model's keys have run by
             // `prepare`, in the Pip-Boy's chain.
             .add_systems(Update, repair_menu::feed.after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
-            .add_systems(Update, repair_menu::write_system.after(repair_menu::feed).before(PlaySet::Activation))
+            .add_systems(Update, repair_menu::write_system.after(repair_menu::feed).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
             .add_systems(Update, repair_menu::settle.in_set(PlaySet::Ui).after(crate::pipboy::stats::prepare).before(crate::pipboy::frame::draw))
             // The Pip-Boy's weapon mod menu, in the same three steps; its model's keys have run
             // by `prepare`, in the Pip-Boy's chain.
             .add_systems(Update, item_mod_menu::feed.after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
-            .add_systems(Update, item_mod_menu::write_system.after(item_mod_menu::feed).before(PlaySet::Activation))
+            .add_systems(Update, item_mod_menu::write_system.after(item_mod_menu::feed).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
             .add_systems(Update, item_mod_menu::settle.in_set(PlaySet::Ui).after(crate::pipboy::stats::prepare).before(crate::pipboy::frame::draw))
             // The dialogue menu (`dialog_menu`): what the model says, at each of the runtime's
             // transitions and before the frame's scripts; then what they left measured and
             // placed, worked out by `update`, and what can be hit as it is then drawn.
             .add_systems(Update, dialog_menu::install_hook.after(PlaySet::Physics).before(PlaySet::Activation))
-            .add_systems(Update, dialog_menu::publish_system.in_set(PlaySet::Scripts).after(crate::dialogue::input).before(crate::script::run_scripts))
+            .add_systems(Update, dialog_menu::publish_system.in_set(crate::ScriptStep::Dialogue).after(crate::dialogue::input).before(crate::script::run_scripts))
             .add_systems(Update, dialog_menu::write_system.after(PlaySet::Scripts).before(update))
             .add_systems(Update, dialog_menu::snapshot_system.after(update).before(PlaySet::Ui))
             // The classic VATS screen (`vats_menu`): after the mode's work for the frame and

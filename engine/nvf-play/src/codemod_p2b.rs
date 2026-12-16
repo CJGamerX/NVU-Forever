@@ -2016,6 +2016,7 @@ pub struct CodemodPhase2bPlugin;
 
 impl Plugin for CodemodPhase2bPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::CodeModHooks.configure(app);
         app.insert_resource(DynamicInputRegistry::new())
             .init_resource::<ControlConsumeState>()
             .init_resource::<CameraLayerState>()
@@ -2050,7 +2051,7 @@ impl Plugin for CodemodPhase2bPlugin {
                 Update,
                 (drain_reload_hooks, drive_phase2b_play)
                     .chain()
-                    .in_set(PlaySet::Scripts)
+                    .in_set(crate::ScriptStep::CodeModHooks)
                     .after(crate::script::run_scripts)
                     .run_if(crate::codemods::host_active_or_standalone),
             )
