@@ -1,7 +1,7 @@
 use super::{
     developer,
     install::{self, Local, Receipt},
-    *,
+    UNREADABLE, *,
 };
 use crate::theme;
 use eframe::egui::{self, RichText};
@@ -546,6 +546,18 @@ impl Browser {
                                         );
                                     }
                                 });
+                                ui.separator();
+                            });
+                        }
+                        for id in catalog
+                            .unreadable
+                            .iter()
+                            .filter(|id| id.contains(&search) && self.state_filter == StatusFilter::All)
+                        {
+                            shown = true;
+                            ui.push_id((&repo.0, id, "unreadable"), |ui| {
+                                ui.add_enabled(false, egui::Label::new(id.as_str()));
+                                ui.colored_label(theme::p().weak, UNREADABLE);
                                 ui.separator();
                             });
                         }
