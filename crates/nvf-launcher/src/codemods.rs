@@ -21,6 +21,9 @@ const MAX_DOWNLOAD: u64 = 32 * 1024 * 1024;
 /// `capabilities::tokens`). The index schema lists the same ones: a test here compares these
 /// with it, and one in fnv-codemod compares it with the game.
 const APIS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1", "0.4"];
+/// The ones a script mod can use: the game's bundled script hosts stop before 0.4, which needs
+/// a compiled component (`fnv_codemod::Manifest::parse`). The same tests hold this list.
+const SCRIPT_APIS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1"];
 
 const PERMISSIONS: &[(&str, &str)] = &[
     ("game.read", "Reads the game world"),
@@ -285,7 +288,14 @@ struct ManifestInfo {
     name: String,
     version: String,
     api: String,
-    component: String,
+    /// The Wasm component, for compiled mods. Script mods have none (`scripts` instead).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    component: Option<String>,
+    /// `luau` or `script-host` for script mods; absent (compiled) or `wasm` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    scripts: Vec<String>,
     description: String,
     authors: Vec<String>,
     license: String,
@@ -293,8 +303,25 @@ struct ManifestInfo {
     function_prefix: String,
     #[serde(default)]
     permissions: BTreeSet<String>,
+    #[serde(
+        default,
+        rename = "script-permissions",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    script_permissions: BTreeSet<String>,
     #[serde(default)]
     limits: Limits,
+}
+
+impl ManifestInfo {
+    /// The form a catalog entry and a package's manifest are compared in: an absent `runtime`
+    /// and `runtime = "wasm"` mean the same (the source template leaves it out).
+    fn compared(&self) -> Self {
+        Self {
+            runtime: self.runtime.clone().filter(|r| r != "wasm"),
+            ..self.clone()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -305,7 +332,6 @@ struct Manifest {
     info: ManifestInfo,
     #[serde(default)]
     load: Load,
-    runtime: Option<String>,
     #[serde(default)]
     dependencies: BTreeMap<String, Dependency>,
 }
@@ -340,6 +366,38 @@ enum Dependency {
     },
 }
 
+/// A release is compiled (a `component`, nothing script-shaped) or a script mod (a Luau
+/// `runtime` and `scripts`, no component), checked by the game's package rules
+/// (`fnv_codemod::Manifest::parse`): script-permissions are a subset of permissions, paths are
+/// safe relative Luau paths, and duplicates are refused without regard to case. Any other
+/// runtime (`js` included) is refused. The API a script mod asks for is `unsupported`'s, so one
+/// this build can't run stops only its own release.
+fn kind_valid(info: &ManifestInfo) -> bool {
+    match info.runtime.as_deref() {
+        None | Some("wasm") => {
+            info.component
+                .as_deref()
+                .is_some_and(|c| install::component_path(c).is_some())
+                && info.scripts.is_empty()
+                && info.script_permissions.is_empty()
+        }
+        Some("luau") | Some("script-host") => {
+            info.component.is_none()
+                && (1..=32).contains(&info.scripts.len())
+                && info.scripts.iter().all(|s| install::safe_script_path(s))
+                && info
+                    .scripts
+                    .iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    == info.scripts.len()
+                && info.script_permissions.is_subset(&info.permissions)
+        }
+        Some(_) => false,
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Release {
@@ -370,6 +428,15 @@ impl Release {
                 APIS.join(", ")
             ));
         }
+        if matches!(self.info.runtime.as_deref(), Some("luau" | "script-host"))
+            && !SCRIPT_APIS.contains(&self.info.api.as_str())
+        {
+            return Some(format!(
+                "The game can't run script mods with code-mod API {}. It supports {} for scripts.",
+                self.info.api,
+                SCRIPT_APIS.join(", ")
+            ));
+        }
         let unknown: Vec<_> = self.unknown_permissions().collect();
         (!unknown.is_empty()).then(|| {
             format!(
@@ -382,7 +449,7 @@ impl Release {
     fn unknown_permissions(&self) -> impl Iterator<Item = &str> {
         self.info
             .permissions
-            .iter()
+            .union(&self.info.script_permissions)
             .map(String::as_str)
             .filter(|p| !PERMISSIONS.iter().any(|(token, _)| p == token))
     }
@@ -404,8 +471,9 @@ impl Release {
             || info.authors.is_empty()
             || info.authors.iter().any(|s| s.trim().is_empty())
             || !valid_prefix
-            || install::component_path(&info.component).is_none()
+            || !kind_valid(info)
             || !info.permissions.iter().all(|p| permission_syntax(p))
+            || !info.script_permissions.iter().all(|p| permission_syntax(p))
             || self
                 .requires
                 .iter()
@@ -466,9 +534,9 @@ struct RawCatalog {
 /// holds these to the schema.
 const ENTRY_FIELDS: &[&str] = &["id", "previous_versions"];
 const RELEASE_FIELDS: &[&str] = &[
-    "name", "version", "api", "component", "description", "authors", "license", "function-prefix",
-    "permissions", "limits", "requires", "after", "plugins", "tier", "tag", "download_url",
-    "sha256", "size_bytes", "changelog",
+    "name", "version", "api", "component", "runtime", "scripts", "description", "authors",
+    "license", "function-prefix", "permissions", "script-permissions", "limits", "requires",
+    "after", "plugins", "tier", "tag", "download_url", "sha256", "size_bytes", "changelog",
 ];
 const REQUIREMENT_FIELDS: &[&str] = &["id", "version"];
 const LIMIT_FIELDS: &[&str] = &["memory-mb", "motion-workers"];

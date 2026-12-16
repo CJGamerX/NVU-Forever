@@ -15,6 +15,10 @@ const SWITCHES: &str = "codemods.ini";
 const MAX_SWITCHES: u64 = 256 * 1024;
 // M1's component reader applies this to the extracted Wasm file.
 const MAX_COMPONENT: u64 = 32 * 1024 * 1024;
+// The game's script package rules (`fnv_codemod::MAX_SCRIPT_*`).
+const MAX_SCRIPT_FILES: usize = 32;
+const MAX_SCRIPT_BYTES: u64 = 128 * 1024;
+const MAX_TOTAL_SCRIPT_BYTES: u64 = 512 * 1024;
 const MAX_EXPANDED: u64 = 64 * 1024 * 1024;
 const MAX_FILES: usize = 1024;
 
@@ -365,7 +369,7 @@ fn install_bytes(
         unpack(bytes, &stage)?;
         let manifest = read_manifest(&stage)?;
         if manifest.id != id
-            || manifest.info != release.info
+            || manifest.info.compared() != release.info.compared()
             || manifest.requires() != release.requires
             || manifest.load.after != release.after
             || manifest.load.plugins != release.plugins
@@ -374,14 +378,59 @@ fn install_bytes(
                 "The archive manifest does not match the reviewed catalog metadata.".into(),
             );
         }
-        let path = component_path(&manifest.info.component)
-            .ok_or("Component must be a relative .wasm path inside the mod folder.")?;
-        let component = metadata(&stage.join(path))
-            .map_err(string)?
-            .filter(fs::Metadata::is_file)
-            .ok_or("Archive is missing its declared Wasm component.")?;
-        if component.len() > MAX_COMPONENT {
-            return Err(format!("Wasm component exceeds {MAX_COMPONENT} bytes."));
+        // The catalog already passed kind_valid and the manifest must equal it, so this is the
+        // package's own files against the game's limits (component size, or script sizes).
+        match manifest.info.runtime.as_deref() {
+            None | Some("wasm") => {
+                let component = manifest
+                    .info
+                    .component
+                    .as_deref()
+                    .and_then(component_path)
+                    .ok_or("Component must be a relative .wasm path inside the mod folder.")?;
+                let component = metadata(&stage.join(component))
+                    .map_err(string)?
+                    .filter(fs::Metadata::is_file)
+                    .ok_or("Archive is missing its declared Wasm component.")?;
+                if component.len() > MAX_COMPONENT {
+                    return Err(format!("Wasm component exceeds {MAX_COMPONENT} bytes."));
+                }
+            }
+            Some("luau") | Some("script-host") => {
+                if manifest.info.scripts.len() > MAX_SCRIPT_FILES {
+                    return Err(format!(
+                        "Script code mods list at most {MAX_SCRIPT_FILES} script files."
+                    ));
+                }
+                let mut total: u64 = 0;
+                for script in &manifest.info.scripts {
+                    let path = safe_script_path(script)
+                        .then(|| Path::new(script))
+                        .ok_or("Scripts must be relative .lua or .luau paths inside the mod folder.")?;
+                    let file = metadata(&stage.join(path))
+                        .map_err(string)?
+                        .filter(fs::Metadata::is_file)
+                        .ok_or("Archive is missing a declared script file.")?;
+                    if file.len() > MAX_SCRIPT_BYTES {
+                        return Err(format!(
+                            "Script file {script} exceeds {MAX_SCRIPT_BYTES} bytes."
+                        ));
+                    }
+                    total += file.len();
+                    if total > MAX_TOTAL_SCRIPT_BYTES {
+                        return Err(format!(
+                            "Script files together exceed {MAX_TOTAL_SCRIPT_BYTES} bytes."
+                        ));
+                    }
+                    // The game reads scripts as text.
+                    if std::str::from_utf8(&fs::read(stage.join(path)).map_err(string)?).is_err() {
+                        return Err(format!("Script file {script} is not valid UTF-8."));
+                    }
+                }
+            }
+            Some(other) => {
+                return Err(format!("Unsupported code-mod runtime {other:?}."));
+            }
         }
         store_receipt(
             &stage,
@@ -550,8 +599,8 @@ fn read_manifest(folder: &Path) -> Result<Manifest, String> {
         .map_err(string)?
         .ok_or("Missing codemod.toml.")?;
     let manifest: Manifest = fnv_util::parse_toml(std::str::from_utf8(&bytes).map_err(string)?)?;
-    if manifest.runtime.as_deref().is_some_and(|r| r != "wasm") {
-        return Err("Script code mods can't be installed from a source yet.".into());
+    if manifest.info.runtime.as_deref() == Some("js") {
+        return Err("Script code mods are Luau-only; runtime = \"js\" is unsupported.".into());
     }
     Ok(manifest)
 }
@@ -759,6 +808,28 @@ pub(super) fn safe_leaf(s: &str) -> bool {
 
 pub(super) fn safe_relative(s: &str) -> bool {
     s.len() <= 220 && s.split('/').all(safe_leaf)
+}
+
+/// The game's script path rule (`fnv_codemod::Manifest::parse`): a relative `.lua`/`.luau`
+/// path with forward slashes, no `.`/`..`/`target`/`.git` segments or trailing space or dot.
+pub(super) fn safe_script_path(value: &str) -> bool {
+    value.len() <= 220
+        && !value.contains([':', '\\'])
+        // `extension` is the game's test: a dot-file such as `.lua` has none.
+        && Path::new(value)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lua") || e.eq_ignore_ascii_case("luau"))
+        && value.split('/').all(|part| {
+            !part.is_empty()
+                && !matches!(part, "." | "..")
+                && !part.eq_ignore_ascii_case("target")
+                && !part.eq_ignore_ascii_case(".git")
+                && !part.ends_with([' ', '.'])
+                && !part
+                    .chars()
+                    .any(|c| c.is_control() || "<>\"|?*".contains(c))
+        })
 }
 
 pub(super) fn component_path(value: &str) -> Option<&Path> {
