@@ -128,6 +128,21 @@ pub fn archive_list_overridden() -> bool {
     ARCHIVE_LIST.get().is_some()
 }
 
+/// Whether the archive `name` (a file name, or a path whose last part is one) is one the game
+/// itself ships: an archive of [`DEFAULT_ARCHIVE_LIST`], `Update.bsa`, or one a master of
+/// [`DEFAULT_PLUGINS`] owns by the plugin-archive naming rule (`DeadMoney - Main.bsa`). Any other
+/// archive is a mod's. The base list set by [`set_archive_list`] is not consulted: a mod setup
+/// can add its own archives there (#1142). An archive a mod names after a base master
+/// (`FalloutNV - MyHud.bsa`) counts as the game's [design, #7903: the masters' own stems are
+/// all that is known without the run's load order].
+pub fn is_game_archive(name: &str) -> bool {
+    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    if file.eq_ignore_ascii_case("Update.bsa") || DEFAULT_ARCHIVE_LIST.iter().any(|a| a.eq_ignore_ascii_case(file)) {
+        return true;
+    }
+    plugin_stems(&DEFAULT_PLUGINS).iter().any(|stem| plugin_archive_piece(stem, file).is_some())
+}
+
 /// Archive names of a comma-separated list (`SArchiveList` style), trimmed, empty items
 /// dropped.
 pub fn parse_archive_list(list: &str) -> Vec<String> {
@@ -209,6 +224,17 @@ pub fn normal_map_beside(texture: &str) -> Option<String> {
     Some(format!("{}_n{}", &texture[..dot], &texture[dot..]))
 }
 
+/// What kind of source a file is read from ([`Vfs::source_kind`], [`Vfs::read_range`]): a
+/// loose file, an archive entry stored as it is, or one stored compressed (a zlib stream,
+/// which a part of the file cannot be read from without inflating the whole:
+/// docs/spec-notes/bsa.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SourceKind {
+    Loose,
+    Stored,
+    Compressed,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Location {
     Archive { archive: usize, folder: usize, file: usize },
@@ -265,6 +291,24 @@ impl MountedArchive {
         let (prefix, bytes) = read?;
         count_read(bytes as usize, got - asked, got.elapsed());
         Ok(prefix)
+    }
+
+    /// The decoded bytes `[offset, offset + len)` of `record` ([`Archive::read_range`]), read
+    /// as [`Self::read_stored`] reads; counted in [`read_stats`] by the bytes read from the
+    /// archive when it succeeds.
+    fn read_range(&self, record: &FileRecord, offset: u64, len: usize) -> Result<fnv_bsa::RangeRead, BsaError> {
+        let asked = std::time::Instant::now();
+        #[cfg(any(windows, unix))]
+        let (got, read) = (asked, self.file.read_range_at(&self.header, self.file_len, record, offset, len));
+        #[cfg(not(any(windows, unix)))]
+        let (got, read) = {
+            let mut reader = self.reader.lock().unwrap_or_else(|p| p.into_inner());
+            let got = std::time::Instant::now();
+            (got, reader.read_range(record, offset, len))
+        };
+        let read = read?;
+        count_read(read.read as usize, got - asked, got.elapsed());
+        Ok(read)
     }
 
     fn reopen(&self) -> Result<Archive, BsaError> {
@@ -904,6 +948,55 @@ impl Vfs {
         }
     }
 
+    /// What kind of source the winning copy of `path` is ([`SourceKind`]), from the index
+    /// and the archive's records: nothing is read. `None` when no source has it.
+    pub fn source_kind(&self, path: &str) -> Option<SourceKind> {
+        Some(match *self.index.get(&*normalize_cow(path))? {
+            Location::Loose => SourceKind::Loose,
+            Location::Archive { archive, folder, file } => {
+                let mounted = &self.archives[archive];
+                if fnv_bsa::entry_compressed(&mounted.header, &mounted.folders[folder].files[file]) {
+                    SourceKind::Compressed
+                } else {
+                    SourceKind::Stored
+                }
+            }
+        })
+    }
+
+    /// The decoded bytes `[offset, offset + len)` of the winning copy of `path`, and the kind
+    /// of source they came from; `None` when no source has it. A loose file is opened and
+    /// read at exactly those bytes; an archive entry as [`fnv_bsa::Archive::read_range`]
+    /// reads it (a stored one at those bytes, a compressed one read and inflated whole). A
+    /// range past the end of the file is an error of kind `InvalidInput`, never a short
+    /// read. Counted in [`read_stats`] as [`Self::read`] counts, by the bytes read: one more
+    /// file for each call.
+    pub fn read_range(&self, path: &str, offset: u64, len: usize) -> Option<io::Result<(Vec<u8>, SourceKind)>> {
+        let key = normalize_cow(path);
+        Some(match *self.index.get(&*key)? {
+            Location::Loose => self.read_loose_range(&key, offset, len).map(|b| (b, SourceKind::Loose)),
+            Location::Archive { archive, folder, file } => {
+                let mounted = &self.archives[archive];
+                let record = &mounted.folders[folder].files[file];
+                mounted
+                    .read_range(record, offset, len)
+                    .map(|r| (r.bytes, if r.compressed { SourceKind::Compressed } else { SourceKind::Stored }))
+                    .map_err(|e| match e {
+                        // The out-of-range refusal keeps its kind.
+                        BsaError::Io(e) => io::Error::new(e.kind(), format!("{key}: {e}")),
+                        e => io::Error::other(format!("{key}: {e}")),
+                    })
+            }
+        })
+    }
+
+    fn read_loose_range(&self, key: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let t = std::time::Instant::now();
+        let bytes = read_physical_range(&self.loose[key], offset, len).map_err(|e| io::Error::new(e.kind(), format!("{key}: {e}")))?;
+        count_read(bytes.len(), std::time::Duration::ZERO, t.elapsed());
+        Ok(bytes)
+    }
+
     /// [design] A worker-local reader with the same mounted source precedence as
     /// this VFS. Archive handles are opened on first use, with their own seek cursors.
     pub fn independent_reader(&self) -> IndependentReader<'_> {
@@ -1082,6 +1175,21 @@ fn take_at_most(mut from: impl std::io::Read, len: u64, most: usize) -> std::io:
         _ if room == most => Err(over(len + 1)),
         _ => Err(Error::other(format!("it grew past its {len} bytes while it was read"))),
     }
+}
+
+/// Bytes `[offset, offset + len)` of the file at `physical`: refused (`InvalidInput`) when the
+/// opened file's length does not hold them, else read at exactly them.
+fn read_physical_range(physical: &Path, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(physical)?;
+    let size = file.metadata()?.len();
+    if offset.checked_add(len as u64).is_none_or(|end| end > size) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bytes {offset}..{} asked for, the file holds {size}", offset.saturating_add(len as u64))));
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = vec![0u8; len];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn too_large(key: &str, how: std::fmt::Arguments) -> std::io::Error {
@@ -1412,6 +1520,16 @@ fn bsa_scan_roots(layers: &[PathBuf]) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_games_own_archives_are_told_from_a_mods() {
+        for n in ["Fallout - Misc.bsa", "fallout - misc.bsa", "Update.bsa", "DeadMoney - Main.bsa", "GunRunnersArsenal - Sounds.bsa", "C:\\Games\\FNV\\Data\\Fallout - Meshes.bsa", "/mods/Update.bsa"] {
+            assert!(is_game_archive(n), "{n}");
+        }
+        for n in ["DarnifiedUI.bsa", "MyHud - Main.bsa", "/home/me/mods/vui.bsa", "Fallout - Misc2.bsa.bak", "Other.bsa"] {
+            assert!(!is_game_archive(n), "{n}");
+        }
+    }
     use super::*;
 
     /// The install check (fnv-install) asks for every archive of the default list and

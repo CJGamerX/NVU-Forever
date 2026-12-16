@@ -214,14 +214,17 @@ impl Prompt {
         // Session changes share the script reader's authority; XATO below still wins
         // (docs/spec-notes/string-settings.md).
         if matches!(t.action, Action::Talk) {
+            // Without the `:` a localized install's setting ends with, as
+            // `crate::pipboy::labels::verb` (#5956).
             if let Some(fnv_sim::settings::Setting::Str(text)) = sim.world.setting_value("sTargetTypeTalk") {
-                action = text.clone();
+                let t = text.trim_end();
+                action = t.strip_suffix(':').map_or(t, str::trim_end).to_string();
             }
         }
         // An owned item is stolen, not taken [hypothesis: the game's word; owner's
         // playtest list 2 of 2026-10-12].
         if t.crime && matches!(t.action, Action::Take { .. }) {
-            action = "Steal".into();
+            action = crate::pipboy::labels::verb("sSteal", "Steal").into();
         }
         // An Activation Prompt (XATO) of the reference, else of its activator base, in
         // place of the action word; not over a lock or an inaccessible door
@@ -232,12 +235,14 @@ impl Prompt {
             }
         }
         let figures = item_figures(sim, t.form_id, &t.action);
-        let mut note = t.empty.then(|| EMPTY.to_string());
+        // A localized install's language plugin names it (`sEmpty`) [observed: a Russian
+        // install, 2026-12-05, #5956]; else ours in the language shown.
+        let mut note = t.empty.then(|| crate::pipboy::labels::word("sEmpty", EMPTY).to_string());
         // A co-op revive with nothing to revive with says so, greyed [design: as the game
         // shows a missing key].
         let grey = matches!(t.action, Action::Revive { with: None });
         if grey {
-            note = Some(NOTHING_TO_REVIVE_WITH.into());
+            note = Some(fnv_util::words::tr(NOTHING_TO_REVIVE_WITH).into());
         }
         Prompt { action, name, figures, crime: t.crime, key: String::new(), note, grey, second: None }
     }

@@ -17,9 +17,9 @@ pub use fnv_codemod;
 use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase3h::{
-    ActiveReverbInfo, Phase3hAction, Phase3hCommand, Phase3hHost, ReverbPreset, ReverbZoneShape,
-    ReverbZoneSpec, SimAgentEvent, SimAgentEventKind, SimAgentSnapshot, SimAgentSpec,
-    SimAgentState, REVERB_LAYER_TARGET_PREFIX,
+    ActiveReverbInfo, Phase3hAction, Phase3hCommand, Phase3hHost, ReverbPreset,
+    ReverbPresetParams, ReverbZoneShape, ReverbZoneSpec, SimAgentEvent, SimAgentEventKind,
+    SimAgentSnapshot, SimAgentSpec, SimAgentState, REVERB_LAYER_TARGET_PREFIX,
 };
 use fnv_codemod::ScopeEvent;
 use std::collections::BTreeMap;
@@ -107,6 +107,12 @@ impl SimAgentRuntime {
 struct Inner {
     agents: BTreeMap<(OwnerScope, HandleToken), SimAgentRuntime>,
     reverb_zones: BTreeMap<(OwnerScope, String), ReverbZoneSpec>,
+    /// Per-owner live listener reverb overrides (`set-listener-override`), auto-cleared on retire.
+    listener_overrides: BTreeMap<OwnerScope, (ReverbPresetParams, u32)>,
+    /// Owner and duration of the fade requested when the last listener override was cleared.
+    listener_clear: Option<(OwnerScope, u32)>,
+    /// Current listener world/cell + vanilla acoustic-space preset params for `preset-at`.
+    vanilla_space: (u32, Option<u32>, Option<ReverbPresetParams>),
     active_reverb: Option<ActiveReverbInfo>,
     engine_ops: Vec<Phase3hEngineOp>,
     pending_events: Vec<SimAgentEvent>,
@@ -158,9 +164,52 @@ impl Phase3hBridge {
         inner.finished_handles.push((owner, token));
     }
 
-    /// Whether any mod reverb zones are currently registered.
+    /// Whether any mod reverb zones or listener overrides are currently registered.
     pub fn has_reverb_zones(&self) -> bool {
-        !self.lock().reverb_zones.is_empty()
+        let inner = self.lock();
+        !inner.reverb_zones.is_empty() || !inner.listener_overrides.is_empty()
+    }
+
+    /// Publish the current worldspace, interior cell, and vanilla acoustic-space preset
+    /// so `world-sim.preset-at(pos)` can fall back cleanly outside custom zones.
+    pub fn publish_vanilla_preset(
+        &self,
+        world_id: u32,
+        cell_id: Option<u32>,
+        preset: Option<&crate::reverb::Preset>,
+    ) {
+        let params = preset.map(crate::codemod_audio_live::preset_to_params);
+        self.lock().vanilla_space = (world_id, cell_id, params);
+    }
+
+    /// Active listener reverb override (deterministic: highest `OwnerScope`, i.e., latest mod).
+    pub fn active_listener_override(&self) -> Option<(ReverbPresetParams, u32)> {
+        self.lock()
+            .listener_overrides
+            .values()
+            .next_back()
+            .copied()
+    }
+
+    /// Active listener reverb override alongside the fade-out duration (`fade_ms`)
+    /// requested when the override was last cleared.
+    pub fn active_listener_override_and_clear_fade(&self) -> (Option<(ReverbPresetParams, u32)>, u32) {
+        let inner = self.lock();
+        (
+            inner.listener_overrides.values().next_back().copied(),
+            inner.listener_clear.as_ref().map_or(0, |(_, duration)| *duration),
+        )
+    }
+
+    /// Clear any listener override owned by `mod_id` (e.g., on audio fault/overrun).
+    pub fn clear_listener_override_for_mod(&self, mod_id: &str) {
+        let mut inner = self.lock();
+        inner
+            .listener_overrides
+            .retain(|owner, _| owner.mod_id.as_ref() != mod_id);
+        if inner.listener_clear.as_ref().is_some_and(|(owner, _)| owner.mod_id.as_ref() == mod_id) {
+            inner.listener_clear = None;
+        }
     }
 
     /// Whether any A-Life sim agents are currently registered.
@@ -383,6 +432,26 @@ impl Phase3hBridge {
         winner
     }
 
+    /// Resolve an [`ActiveReverbInfo`] (handling both custom 12-field zone presets and named presets)
+    /// into an owned, clamped `Arc<crate::reverb::Preset>`.
+    pub fn resolve_active_reverb_preset(
+        &self,
+        info: &ActiveReverbInfo,
+    ) -> Option<Arc<crate::reverb::Preset>> {
+        let custom = self
+            .lock()
+            .reverb_zones
+            .iter()
+            .find(|((owner, layer), _)| {
+                owner.mod_id.as_ref() == info.mod_id.as_str() && layer.as_str() == info.layer.as_str()
+            })
+            .and_then(|(_, spec)| spec.custom_preset);
+        if let Some(params) = custom {
+            return Some(crate::codemod_audio_live::params_to_preset(params));
+        }
+        Self::resolve_preset(info.preset).map(crate::reverb::static_preset_arc)
+    }
+
     /// Resolve a `ReverbPreset` onto `crate::reverb::PRESETS`.
     pub fn resolve_preset(preset: ReverbPreset) -> Option<&'static crate::reverb::Preset> {
         preset
@@ -533,6 +602,19 @@ impl Phase3hHost for Phase3hBridge {
                             inner.active_reverb = None;
                         }
                     }
+                    Phase3hCommand::SetListenerOverride { preset, fade_ms } => match preset {
+                        Some(params) => {
+                            inner
+                                .listener_overrides
+                                .insert(owner.clone(), (params.clamped(), *fade_ms));
+                            inner.listener_clear = None;
+                        }
+                        None => {
+                            if inner.listener_overrides.remove(owner).is_some() && inner.listener_overrides.is_empty() {
+                                inner.listener_clear = Some((owner.clone(), *fade_ms));
+                            }
+                        }
+                    },
                 },
                 Phase3hAction::Scope(scope_event) => match scope_event {
                     ScopeEvent::HandlesReleased { owner, released } => {
@@ -582,6 +664,10 @@ impl Phase3hHost for Phase3hBridge {
                             inner.agents.remove(&(owner.clone(), tok));
                         }
                         inner.reverb_zones.retain(|(o, _), _| o != owner);
+                        inner.listener_overrides.remove(owner);
+                        if inner.listener_clear.as_ref().is_some_and(|(scope, _)| scope == owner) {
+                            inner.listener_clear = None;
+                        }
                         if inner.reverb_zones.is_empty()
                             || inner
                                 .active_reverb
@@ -625,12 +711,49 @@ impl Phase3hHost for Phase3hBridge {
         self.lock().active_reverb.clone()
     }
 
+    fn preset_at(&self, pos: [f32; 3]) -> Option<ReverbPresetParams> {
+        let inner = self.lock();
+        let (world_id, cell_id, vanilla_params) = inner.vanilla_space;
+        let mut best: Option<(i32, &str, &str, &ReverbZoneSpec)> = None;
+        for ((owner, layer), spec) in &inner.reverb_zones {
+            let space_matches = match spec.cell_id {
+                Some(target_cell) => cell_id == Some(target_cell),
+                None => cell_id.is_none() && (spec.world_id == 0 || spec.world_id == world_id),
+            };
+            if !space_matches || evaluate_zone_blend(spec, pos).is_none() {
+                continue;
+            }
+            let cand = (spec.priority, &*owner.mod_id, layer.as_str(), spec);
+            let replaces = match best {
+                None => true,
+                Some((bp, bm, bl, _)) => {
+                    cand.0 > bp || (cand.0 == bp && (cand.1, cand.2) < (bm, bl))
+                }
+            };
+            if replaces {
+                best = Some(cand);
+            }
+        }
+        if let Some((_, _, _, spec)) = best {
+            if let Some(custom) = spec.custom_preset {
+                return Some(custom.clamped());
+            }
+            return Self::resolve_preset(spec.preset)
+                .map(crate::codemod_audio_live::preset_to_params);
+        }
+        vanilla_params
+    }
+
     fn drain_events(&self) -> Vec<SimAgentEvent> {
         std::mem::take(&mut self.lock().pending_events)
     }
 
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
         std::mem::take(&mut self.lock().finished_handles)
+    }
+
+    fn clear_listener_override_for_mod(&self, mod_id: &str) {
+        Phase3hBridge::clear_listener_override_for_mod(self, mod_id);
     }
 }
 
@@ -779,6 +902,7 @@ mod tests {
                         half_extents: [100.0, 100.0, 100.0],
                         shape: ReverbZoneShape::Box,
                         preset: ReverbPreset::Canyon,
+                        custom_preset: None,
                         wet_scale: 1.25,
                         occlusion_boost: 0.4,
                         priority: 10,
@@ -797,6 +921,7 @@ mod tests {
                         half_extents: [40.0, 40.0, 40.0],
                         shape: ReverbZoneShape::Sphere,
                         preset: ReverbPreset::MetalVault,
+                        custom_preset: None,
                         wet_scale: 1.5,
                         occlusion_boost: 0.75,
                         priority: 20,
@@ -824,15 +949,16 @@ mod tests {
         // Wire into real RoomReverb + Sfx + SoundCover and verify exact vanilla restore!
         let mut room = crate::reverb::RoomReverb::default();
         let mut sfx = crate::sfx::Sfx::new(Default::default());
-        let vanilla_p = crate::reverb::preset(Some("Mountains")).unwrap();
-        room.vanilla_preset = Some(vanilla_p);
-        room.preset = Some(vanilla_p);
-        sfx.room_reverb = Some(vanilla_p);
+        let vanilla_static = crate::reverb::preset(Some("Mountains")).unwrap();
+        let vanilla_p = crate::reverb::static_preset_arc(vanilla_static);
+        room.vanilla_preset = Some(vanilla_static);
+        room.preset = Some(Arc::clone(&vanilla_p));
+        sfx.room_reverb = Some(Arc::clone(&vanilla_p));
 
-        let resolved = Phase3hBridge::resolve_preset(win.preset);
-        assert_eq!(resolved.map(|p| p.name), Some("Plate"));
+        let resolved = bridge.resolve_active_reverb_preset(&win);
+        assert_eq!(resolved.as_deref().map(|p| p.name), Some("Plate"));
         room.set_mod_override(&mut sfx, resolved, win.wet_scale * win.blend_factor);
-        assert_eq!(room.preset.map(|p| p.name), Some("Plate"));
+        assert_eq!(room.preset.as_deref().map(|p| p.name), Some("Plate"));
         assert!((sfx.room_reverb_wet_scale - 1.5).abs() < 1e-4);
 
         // Retire both owners -> no active zone -> exact vanilla XCAS restore.
@@ -852,8 +978,8 @@ mod tests {
         ]);
         assert!(bridge.evaluate_reverb(0x000DA726, None, [0.0, 0.0, 0.0]).is_none());
         room.clear_mod_override(&mut sfx);
-        assert_eq!(room.preset.map(|p| p.name), Some("Mountains"));
-        assert_eq!(sfx.room_reverb.map(|p| p.name), Some("Mountains"));
+        assert_eq!(room.preset.as_deref().map(|p| p.name), Some("Mountains"));
+        assert_eq!(sfx.room_reverb.as_deref().map(|p| p.name), Some("Mountains"));
         assert!((sfx.room_reverb_wet_scale - 1.0).abs() < 1e-6);
     }
 
@@ -873,6 +999,7 @@ mod tests {
                         half_extents: [500.0, 500.0, 500.0],
                         shape: ReverbZoneShape::Box,
                         preset: ReverbPreset::Canyon,
+                        custom_preset: None,
                         wet_scale: 1.0,
                         occlusion_boost: 0.2,
                         priority: 5,
@@ -891,6 +1018,7 @@ mod tests {
                         half_extents: [500.0, 500.0, 500.0],
                         shape: ReverbZoneShape::Box,
                         preset: ReverbPreset::Mountains,
+                        custom_preset: None,
                         wet_scale: 1.0,
                         occlusion_boost: 0.2,
                         priority: 10,
@@ -929,6 +1057,7 @@ mod tests {
                         half_extents: [200.0, 200.0, 200.0],
                         shape: ReverbZoneShape::Box,
                         preset: ReverbPreset::MetalVault,
+                        custom_preset: None,
                         wet_scale: 1.5,
                         occlusion_boost: 0.5,
                         priority: 20,
@@ -947,6 +1076,7 @@ mod tests {
                         half_extents: [200.0, 200.0, 200.0],
                         shape: ReverbZoneShape::Box,
                         preset: ReverbPreset::Cave,
+                        custom_preset: None,
                         wet_scale: 1.0,
                         occlusion_boost: 0.1,
                         priority: 10,
@@ -990,6 +1120,7 @@ mod tests {
                     half_extents: [100.0, 100.0, 100.0],
                     shape: ReverbZoneShape::Box,
                     preset: ReverbPreset::City,
+                    custom_preset: None,
                     wet_scale: 1.0,
                     occlusion_boost: 0.0,
                     priority: 1,

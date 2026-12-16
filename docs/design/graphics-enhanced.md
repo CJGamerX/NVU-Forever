@@ -885,6 +885,32 @@ its own set of the sun's cascades (Bevy's renderer needs them for every view the
 emptying their caster lists was tried and saved 0.12 ms of shadow-pass GPU time and nothing of
 the frame, so the reflected world keeps its shadows.
 
+**Placed pools (#5125).** With no cell water within two cells, a placed reflecting pool (a PWAT
+that sets "Reflects") gives the plane: drawn, its material reflecting, flat (bounds no taller
+than 1 unit, the top being its surface), below the camera, and the camera within one cell of
+its edge (`reflection.rs` `placed_reflection_height`, `POOL_REACH`). Of several, the nearest
+below the camera. Cell water keeps precedence, so lakes behave as before. The camera then runs
+only while the pool is on screen and the GPU counts its pixels, as for cell water. 17 of the
+base game's and DLC's 23 exterior references to reflecting PWATs have no visible cell water
+within two cells [observed: read-only scan of the masters, #5125], e.g. the Monticello Park
+pools (`00153C6D`).
+
+A first try in #5095 showed a flat beige sheet with dark specks and a jagged edge in the
+Monticello Park pool. The code was checked for faults that would give that picture, and none
+was found [checked in code, 2026-12-14; no game data]:
+- Lengyel's oblique near plane, worked through numerically for eye heights of 5 to 150 units
+  above the plane and pitches of -20° to +10°: with Bevy's infinite reverse-z projection it
+  clips nothing beyond its far plane that lies in the view.
+- Water is depth-tested like everything else (no depth bias).
+- The reflection camera's frustum is built from its matrix's `back()` column, which the
+  mirror keeps.
+
+[hypothesis] So the sheet is what the oblique plane keeps: scenery just above the waterline,
+such as a sandy bank rising more steeply than the view looks down, mirrored in front of the
+slope behind. A bank like that is the true reflection of a pool sunk in a bowl, not a fault.
+To be checked with game data at the Monticello Park pool (smoke `reflection-placed-pool` and
+its screenshot), together with the camera's cost there, which has not been measured yet.
+
 ### 3.8.2 Enhanced water effects (`water-effects`)
 
 [design] A nonexplosive missile crossing the surface can also disturb the reflected and
@@ -5126,12 +5152,18 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     frames it follows or sets the game clock, with the simulation world it read it from; the detector
     compares no clocks across a change of that world or from before the first note, so a load, whose
     save's globals arrive in a new world under the loading screen, is no jump [design]. A script writing
-    the date moves the clock by whole days, which counts as a jump. Readers of `days_passed * 24 + hour`
-    (or of `days_passed` with the hour) that remain, with the same noon and midnight steps: the weather
-    fade's whole-day wait (sky.rs `follow_game_clock`, a whole-day wait read every game day where
-    GameDaysPassed turns), the code mods' weather tick (codemod_anim.rs `weather_clock_quantum`, whose
-    count steps 1440 on and back), the hour index of the climate's volatility rolls (`follow_climate`) and
-    the moon phase [hypothesis: read from the code, not seen in a run]. The maps drift with the weather's own drift plus a fixed 180 and 110
+    the date moves the clock by whole days, which counts as a jump. The climate's volatility rolls
+    (`follow_climate`, whose whole hour is kept with the clock's source and compared within one source
+    only) and the code mods' weather tick (codemod_anim.rs `weather_clock_quantum`, a count of game minutes
+    on the same clock, so from the calendar's year 0 in a played game) read this clock too, and
+    `sky_follows_game` notes the calendar before the sky follows it, so a roll at a step reads that
+    frame's clock [design, #7924]. The weather fade's whole-day wait (sky.rs `follow_game_clock`, #5483)
+    measures how far GameDaysPassed itself moved since the sky's last step, not its whole part with the
+    hour, so a wait, a sleep, a fast travel or a script writing GameDaysPassed by a whole day still count
+    and a script writing the date alone still does not, while the turn of the whole part in ordinary
+    play is no wait [design, #7924; tests in sky_weather_percent_tests.rs, not seen in a run]. The moon
+    phase (sky.rs `moon_phase`) still reads `days_passed` with the hour, left as it was by #7924
+    [hypothesis: read from the code, not seen in a run]. The maps drift with the weather's own drift plus a fixed 180 and 110
     units a second (`FIXED_DRIFT_*`); the same drift feeds the ground shadows.
   - *Ground shadows* [design, #6078] (cloud_shadows.rs `override_archetype_cloud_shadows`): while the
     archetype march draws, the published cloud shadow is a 512x512 R8 map composed from the archetype
@@ -5762,7 +5794,7 @@ limit, occlusion culling, and the World and Animation rows.
 | `shadow-distance` | the cascades' reach, a share of the farthest shadow distance (0%: no sun shadows) | same | sky.rs:2520-2522, :2617-2653; no `physical_pbr()` in them |
 | `fine-shadows` | cascades reach 1.5 times as far (§3.2) | same | graphics.rs:1294-1298, :659 |
 | `cloud-shadows` | the clouds shade the sun through the sun visibility hook: the weather's layer map, or (Auto) the volumetric clouds' light volume where the refined march swept it | different while the archetype march draws the clouds (see `volumetric-clouds`): the layer slot holds a map made from the archetype cloud maps with the same drift, and Auto takes it in place of the light volume, which is not swept; otherwise same: the hook goes into the physical loop too | cloud_shadows.rs:822-834; cloud_archetypes.rs:1126-1128, :1154-1160, :1177-1189, :1259-1261; sun_visibility.rs:421-440, :1148-1155; medium.rs:2295-2299; volumetric_clouds_lightvol.rs:1431-1434; lights.rs:340-346 |
-| `terrain-shadows` | the land shades the sun by the same hook, `min(cascade, land)`, so alone beyond the cascades; a map of LAND heights | different: a finer map (half the texel size, over the same 32x32 cells) whose cells are raised by the Level-4 object LOD blocks, except cells within the last cascade's reach while the sun casts maps (#6482); the max-height mipmap walk is the same under both | sun_heightfield.rs:1052-1058, :1074-1088, :1170-1171; terrain_shadows.wesl:86-138; sun_visibility.wesl:234-240; lights.rs:340-346 |
+| `terrain-shadows` | the land shades the sun by the same hook, `min(cascade, land)`, so alone beyond the cascades; a map of LAND heights; past it a far map of 128x128 cells at 1,024 units raised by the Level-4 object LOD blocks within their drawn reach (far-shadows.md); the near map raised by the placed statics' full models (far-shadows.md §9) | different: a finer map (half the texel size, over the same 32x32 cells) whose cells are raised by the Level-4 object LOD blocks, except cells within the last cascade's reach while the sun casts maps (#6482); the far map at 512 units; the same placed statics; the max-height mipmap walk is the same under both | sun_heightfield.rs `grid_layout`, `near_spec`, `far_spec`, `Work::new`, `drive`; terrain_shadows.wesl `march`; sun_visibility.wesl `nvf_terrain_visibility`; lights.rs:340-346 |
 | `light-shadows` | a lamp's weighted shadow `1 - weight x (1 - shadow)`, the weight above 1 (`SHADOW_STRENGTH`), can go under 0; the display sum takes it as it is (its total held at 0 or more), the highlight `max(shadow, 0)` | different: the lamp's light and highlight take `max(shadow, 0)` as one line (#6215), so a fully shaded place loses that lamp's light only, never other light; the weight, set by eye on the display sum, still steepens the half-shadow | lights/display_shader.rs:415-430, :440-450 against :503-528; vendor bevy_pbr shadows.wesl:59-71, :86-99; ssao_lighting/hook.rs:211-227; light_shadows.rs:1886 |
 | `ambient-occlusion` | occlusion on the display sum's ambient, its lamps (those with a shadow here a share), the lamps' highlights and the environment reflections (specular factor) (§3.1); `Rg16Float` texture | different: `Rgba16Float` texture adding sky visibility (.b, a macro horizon whose occlusion counts a quarter indoors) and a contact shadow (.a) for the key directional light, sun or moon: outdoors only, while that light casts shadow maps with an illuminance above 0, faded in just above the horizon; a second, wide denoise stage; GTAO bent normals, second outputs of the occlusion and denoise passes, steer the sky's image-based light where the surface is occluded. Its own hook in the physical loop: each lamp's whole light (diffuse and highlight together) by the linear multi-bounce fit, a share of it where the lamp's shadow is looked up (switched outright, not blended through the shadow's fade as under Display); the sky's light (fit) and reflection (specular occlusion) by the occlusion times `mix(0.28, 1, sky visibility)`; the contact shadow on the key light picked by a GPU flag bit, not index 0 (#6217) | ssao.rs:558, :709-731, :773-775, :786-791, :1102-1108, :1495-1501, :1502-1549, :2080-2154; ssao.wesl:827; lights.rs:351-359; ssao_lighting/hook.rs:181-195 (lamps :75-85, :91-101) against :211-227, :236-353; ssao_lighting.rs:227-242 |
 | `volumetric-clouds` | clouds lit by the weather's colours in display values, composed for the view's curve (§3.23) | different: once the archetype bake (begun the first time this row or Cloud shadows is on), the cover and the aerial table are ready, the archetype march draws them (the weathers' archetype cloud maps, the aerial table applied at the hit distance), otherwise the refined march; under both, lit in linear light by the physical sky and a physical sun colour (the refined march the surfaces' physical sun colour, the archetype march its own blend of the weather's Sunlight toward a cloud-altitude transmittance, built the same way but not the same value; the air's haze from the physical dome too, but only while the aerial table is not bound (the trace binds it only together with the archetype maps): with it bound the haze is switched off and the table is applied at the hit distance under either march), composed with no Tony inverse and with bicubic far upsampling, cast in smaller tiles and, at High, into a finer buffer; under the archetype march the ground's cloud shadows come from the archetype map. The water's mirrored clouds are composed the same way and, once the aerial and archetype bind groups are ready, traced by the archetype march too, the far ones blended toward the horizon colour in place of the aerial table | volumetric_clouds.rs:2038-2042, :2630, :2646-2649, :2744, :2851-2857, :2873-2896; volumetric_clouds.wesl:38-42; volumetric_clouds_air.rs:86-89; cloud_archetypes.rs:1154-1160, :1259-1261, :1416-1422, :1932-1964; medium.rs:300-306, :374-382, :2564-2568; medium_trace.wesl:155-174, :198-211, :242-255; volumetric_clouds_lightvol.rs:1431-1434; cloud_shadows.rs:822-834; medium/reflection.rs:148-171; reflection/clouds.rs:105, :125 |
@@ -7003,7 +7035,8 @@ GPU time is the `nvf_underwater_caustics` span in either placement.
   ([sun-visibility.md §7-§8](sun-visibility.md#7-the-switch-stage-c2)). Terrain shadows is
   the row Terrain shadows (experimental) (`terrain-shadows`, Graphics › Shadows, after Cloud
   shadows), off by default and in both presets until its softness and bias are tuned
-  ([terrain-shadows.md](terrain-shadows.md)).
+  ([terrain-shadows.md](terrain-shadows.md)); with it a far map covers the vista out to at
+  least 225,280 units (about 3.2 km) from the camera ([far-shadows.md](far-shadows.md)).
 
 ## 8. Roadmap decisions (#6214, 2026-12-09)
 

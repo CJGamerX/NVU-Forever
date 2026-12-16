@@ -68,6 +68,11 @@ A u32 uncompressed size, then a zlib stream [observed]. Two tolerated irregulari
   no `zlib_bytes_after_trailer` [observed 2026-10-31, #998]. The reader accepts such
   bytes (`fnv_inflate::Trailer::Extra`) and the verify command reports them.
 
+A part of a file can be read on its own only from an uncompressed block (at its offset,
+after any embedded path); a compressed block is one zlib stream, so a part of it is had
+only by inflating the stream from its start, and the reader (`fnv_bsa::Archive::read_range`)
+inflates the whole block for it [design].
+
 ## Name hash
 
 64-bit value from a lower-cased, backslash-normalised name [documented: UESP BSA page

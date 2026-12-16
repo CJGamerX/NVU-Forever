@@ -779,8 +779,15 @@ pub struct SkyState {
     rolls: u64,
     /// The weather rolls' random state (splitmix64; `--weather-seed`, kept in saves).
     pub rng: u64,
-    /// The whole game hour of the last volatility check.
-    hour_index: Option<i64>,
+    /// The whole game hour of the last volatility check on [`Self::clock_hours`], with the
+    /// clock's source ([`Self::clock_source`]): hours of two sources are not compared
+    /// [design, #7924].
+    hour_index: Option<(Option<u64>, i64)>,
+    /// `--play`: GameDaysPassed as it stood when [`Self::follow_game_clock`] last moved the
+    /// sky's hour, for the whole-day wait. It runs on with the hours, so the turn of its whole
+    /// part (`days_passed`, at the hour the game began) is no day passing [design, #7924].
+    /// `None` until then, and while it is `days_passed` with the hour reads as before.
+    days_at_step: Option<f32>,
     /// Gating globals' values as the simulation has them (`--play`).
     live_globals: HashMap<u32, f32>,
     /// A loaded game's weather: kept, without a roll, by the first list it is eligible in.
@@ -889,7 +896,14 @@ impl Choice {
 /// resource absent counts as not saying indoors; a caller that needs the sky to call it outdoors
 /// checks that the sky is there.
 pub fn indoors(streamer: Option<&crate::world::Streamer>, sky: Option<&SkyState>) -> bool {
-    streamer.is_some_and(|s| s.interior.is_some()) || sky.is_some_and(|s| s.interior.is_some())
+    let streamer_vanilla_interior = streamer.is_some_and(|s| {
+        s.interior.is_some_and(|id| {
+            !(nvf_play::codemods::host_api::phase3b::CODEMOD_INTERIOR_CELL_FORM_BASE
+                ..nvf_play::codemods::host_api::phase3b::CODEMOD_INTERIOR_CELL_FORM_END)
+                .contains(&id)
+        })
+    });
+    streamer_vanilla_interior || sky.is_some_and(|s| s.interior.is_some())
 }
 
 /// Value of a gating global at `hour`: the simulation's value when it runs, else the
@@ -1039,6 +1053,7 @@ impl SkyState {
             rolls: 0,
             rng: seed,
             hour_index: None,
+            days_at_step: None,
             live_globals: HashMap::new(),
             resume: start.map(|_| wid),
             flash: [0.0; 3],
@@ -1260,7 +1275,7 @@ impl SkyState {
         if self.keep_once && self.clock_seen {
             self.keep_once = false;
             self.rolled_for = Some(key);
-            self.hour_index = Some((self.days_passed as f64 * 24.0 + real_hour as f64).floor() as i64);
+            self.hour_index = Some(self.hour_index_now());
             self.pick = self.weather.form_id;
             info!("weather: kept through a short fast travel (tweak)");
             return;
@@ -1280,9 +1295,9 @@ impl SkyState {
                 info!("weather: {} kept from the saved game ({})", self.name_of(p), self.list().1);
             }
         }
-        let idx = (self.days_passed as f64 * 24.0 + real_hour as f64).floor() as i64;
+        let (source, idx) = self.hour_index_now();
         if why.is_none() && self.climate.volatility > 0 {
-            if let Some(prev) = self.hour_index.filter(|&p| idx > p) {
+            if let Some((_, prev)) = self.hour_index.filter(|&(s, p)| s == source && idx > p) {
                 for _ in prev..idx.min(prev + 24) {
                     if roll_due(self.climate.volatility, next_unit(&mut self.rng)) {
                         why = Some("by the climate's volatility");
@@ -1291,7 +1306,7 @@ impl SkyState {
                 }
             }
         }
-        self.hour_index = Some(idx);
+        self.hour_index = Some((source, idx));
         if let Some(why) = why {
             let u = next_unit(&mut self.rng);
             if let Some(p) = roll(&el, u) {
@@ -1467,6 +1482,7 @@ impl SkyState {
         }
         // The game's clock as it stood, so a rebuild moves it by nothing [design, #7797].
         self.day_clock = from.day_clock;
+        self.days_at_step = from.days_at_step;
     }
 
     /// `--play` (`sky_follows_game`): note the game's calendar, read from the simulation's
@@ -1488,7 +1504,8 @@ impl SkyState {
     }
 
     /// The game clock in hours for the clouds' time jumps (cloud_archetypes.rs
-    /// `advance_cloud_atmosphere`): continuous through noon and midnight in ordinary play, a
+    /// `advance_cloud_atmosphere`), the climate's volatility hour ([`Self::follow_climate`])
+    /// and the code mods' weather tick (codemod_anim.rs `weather_clock_quantum`): continuous through noon and midnight in ordinary play, a
     /// step for a wait, a sleep, a fast travel or a script setting the clock. From the noted
     /// calendar ([`Self::note_calendar`]); before any note (and in the time-lapse, whose clock,
     /// `update_sky`, turns `days_passed` at midnight itself) `days_passed` * 24 plus the hour
@@ -1504,6 +1521,12 @@ impl SkyState {
     /// (nvf-play script.rs `restore_save`), are no time jump [design, #7797].
     pub(crate) fn clock_source(&self) -> Option<u64> {
         self.day_clock.map(|d| d.world)
+    }
+
+    /// The whole game hour the climate's volatility counts ([`Self::clock_hours`], which runs
+    /// on through noon and midnight) and the clock's source [design, #7924].
+    fn hour_index_now(&self) -> (Option<u64>, i64) {
+        (self.clock_source(), self.clock_hours().floor() as i64)
     }
 
     /// Temporarily preview `hour` outdoors without rolling weather, advancing `days_passed`,
@@ -1548,9 +1571,12 @@ impl SkyState {
         let h_now = hour.rem_euclid(24.0);
         let day = days_passed.floor();
         let ahead = (hour - self.hour).rem_euclid(24.0);
-        let total_forward = (day - self.days_passed) * 24.0 + (h_now - self.hour);
+        // The hours GameDaysPassed moved since the sky's last step: its whole part turns at
+        // the hour the game began while the hour wraps at midnight, so without the last
+        // step's GameDaysPassed (`days_at_step`) the two are added [design, #7924].
+        let total_forward = self.days_at_step.map_or((day - self.days_passed) * 24.0 + (h_now - self.hour), |at| (days_passed - at) * 24.0);
         // An exact whole-day wait (24h, 48h, ...) repeats `GameHour` so `ahead < 1/120`
-        // even though `days_passed` advanced by >= 1 full day [design, #5483].
+        // even though GameDaysPassed advanced by >= 1 full day [design, #5483].
         let whole_day_wait = ahead < 1.0 / 120.0 && total_forward >= 24.0 - 1.0 / 120.0;
         // While the volume is drawn an ongoing fade also moves between the steps, by the
         // interval since the last clock reading, so the cloud field and its cached sunlight
@@ -1565,15 +1591,18 @@ impl SkyState {
         }
         if whole_day_wait {
             self.days_passed = day;
+            self.days_at_step = Some(days_passed);
             self.advance_fade((total_forward - self.fade_given).max(0.0));
             self.set_hour(hour, true);
         } else if (1.0 / 120.0..12.0).contains(&ahead) {
             self.days_passed = day;
+            self.days_at_step = Some(days_passed);
             self.advance_fade((ahead - self.fade_given).max(0.0));
             self.set_hour(hour, false);
         } else if ahead >= 12.0 {
             // The game's clock was set back (or far on): a jump, not time passing.
             self.days_passed = day;
+            self.days_at_step = Some(days_passed);
             self.set_hour(hour, true);
         }
         // Between the steps the sun light still moves with the clock (`sun_hour`).
@@ -3558,12 +3587,12 @@ pub(crate) fn apply_cell_fog_scaled(
             } else {
                 (l.fog_far * scale).max(near + 1.0)
             };
-            fog.falloff = crate::fog::falloff(near, far, l.fog_power, false, 1.0);
+            fog.falloff = crate::fog::falloff(near, far, crate::fog::interior_power(l.fog_power), false, 1.0);
         } else {
             // Unset interior fog range (e.g. 0..0) or preset cleared fog: disable fog via
             // alpha 0, matching exterior weathers (`Weather::fog_at`).
             fog.color = color.with_alpha(0.0);
-            fog.falloff = crate::fog::falloff(0.0, NO_FOG_FAR, l.fog_power, false, 1.0);
+            fog.falloff = crate::fog::falloff(0.0, NO_FOG_FAR, crate::fog::interior_power(l.fog_power), false, 1.0);
         }
     } else {
         let range = sky.fog_override.map(|(n, f)| (n, f, 1.0)).or_else(|| sky.fog());
@@ -4173,6 +4202,7 @@ mod tests {
             rolls: 0,
             rng: DEFAULT_WEATHER_SEED,
             hour_index: None,
+            days_at_step: None,
             live_globals: HashMap::new(),
             resume: Some(SAVED),
             flash: [0.0; 3],
@@ -4253,6 +4283,7 @@ mod tests {
             rolls: 0,
             rng: DEFAULT_WEATHER_SEED,
             hour_index: None,
+            days_at_step: None,
             live_globals: HashMap::new(),
             resume: Some(HELD),
             flash: [0.0; 3],
@@ -5278,6 +5309,31 @@ mod tests {
         assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
     }
 
+    /// #5330: an interior of Calvert Mansion's kind (made-up values: fog 0..2,000, power 0.5,
+    /// no template) gets a straight-line fog from 0 to 2,000; the stored power is not drawn.
+    #[test]
+    fn interior_fog_draws_a_straight_line_with_a_stored_power_under_one() {
+        let room = fnv_world::lighting::CellLighting {
+            fog_color: [80, 64, 40],
+            fog_near: 0.0,
+            fog_far: 2000.0,
+            fog_power: 0.5,
+            directional_fade: 1.0,
+            ..Default::default()
+        };
+        let mut sky = SkyState::default();
+        sky.set_interior(Some(room));
+        let mut fog = DistanceFog::default();
+        apply_cell_fog(&sky, &mut fog, 1.0, false);
+        assert_eq!(fog.color.alpha(), 1.0);
+        assert_fog_falloff(&fog.falloff, &crate::fog::falloff(0.0, 2000.0, 1.0, false, 1.0));
+        match fog.falloff {
+            FogFalloff::Atmospheric { extinction, .. } => assert_eq!(extinction, Vec3::new(0.0, 2000.0, 1.0)),
+            FogFalloff::Linear { start, end } => assert_eq!((start, end), (0.0, 2000.0)),
+            other => panic!("unexpected fog falloff {other:?}"),
+        }
+    }
+
     #[test]
     fn interior_zero_fog_range_disables_fog_instead_of_clamping_to_one_unit() {
         // Synthetic reproduction of #3038: an interior cell with no lighting template and
@@ -5360,7 +5416,8 @@ mod tests {
         sky.set_interior(Some(neg_near));
         apply_cell_fog(&sky, &mut fog, 1.0, false);
         assert_eq!(fog.color.alpha(), 1.0);
-        assert_fog_falloff(&fog.falloff, &crate::fog::falloff(0.0, 2000.0, 1.2, false, 1.0));
+        // The stored power 1.2 is not drawn indoors (#5330, fog.rs `interior_power`).
+        assert_fog_falloff(&fog.falloff, &crate::fog::falloff(0.0, 2000.0, 1.0, false, 1.0));
 
         // No Interior Fog tweak on an active interior range keeps opaque colour with NO_FOG_FAR.
         let tweaked = fnv_world::lighting::CellLighting {
@@ -5373,7 +5430,7 @@ mod tests {
         sky.set_interior(Some(tweaked));
         apply_cell_fog(&sky, &mut fog, 1.0, true);
         assert_eq!(fog.color.alpha(), 1.0);
-        assert_fog_falloff(&fog.falloff, &crate::fog::falloff(27.0, NO_FOG_FAR, 1.7, false, 1.0));
+        assert_fog_falloff(&fog.falloff, &crate::fog::falloff(27.0, NO_FOG_FAR, 1.0, false, 1.0));
     }
     #[test]
     fn physical_sun_pcss_size_is_none_off_physical_and_softens_at_golden_hour() {

@@ -1878,7 +1878,7 @@ fn update(
     locks: Res<ControlLocks>,
     mut hud: ResMut<HudMessage>,
     mut sounds: Sounds,
-    mut touch: touch::Consumer,
+    (mut touch, place): (touch::Consumer, crate::script::ScriptPlace),
 ) {
     let ClassicIn { style, slowdown, kill_cam, cameras } = settings;
     let frustum = cameras.single().ok().and_then(|(c, t)| EntryFrustum::from_camera(c, t));
@@ -2219,7 +2219,7 @@ fn update(
         kill_reward(v, before, script.as_deref_mut(), &mut sim);
     }
     tell_scripts(v, script.as_deref_mut(), &player, combat.rules.vats_classic.player_damage_mult);
-    tell_itr_playback(v, was_firing, exit, script.as_deref_mut(), &mut sim);
+    tell_itr_playback(v, was_firing, exit, script.as_deref_mut(), &mut sim, place.reach(&mut phys));
 }
 
 /// Spent AP comes back outside the mode (§7.2), faster with the Action Point Regen perks
@@ -4602,7 +4602,14 @@ fn kill_reward(v: &mut VatsMode, before: f64, script: Option<&mut ScriptState>, 
     }
 }
 
-fn tell_itr_playback(v: &VatsMode, was_firing: bool, exit: Option<FiringExit>, script: Option<&mut ScriptState>, sim: &mut SimState) {
+fn tell_itr_playback(
+    v: &VatsMode,
+    was_firing: bool,
+    exit: Option<FiringExit>,
+    script: Option<&mut ScriptState>,
+    sim: &mut SimState,
+    reach: Option<crate::script::WorldReach<'_>>,
+) {
     let firing = v.phase == Phase::Firing;
     let edge = match exit {
         Some(_) => fnv_game::vats::itr_playback_event(true, false),
@@ -4616,7 +4623,7 @@ fn tell_itr_playback(v: &VatsMode, was_firing: bool, exit: Option<FiringExit>, s
     } else {
         fnv_script::vm::XVal::Ref(v.queue.marks().first().map_or(0, |mark| mark.target.0))
     };
-    with_world(rt, sim, |rt| rt.game.dispatch_event(event, vec![arg], None));
+    crate::script::with_script_world(rt, sim, reach, |rt| rt.game.dispatch_event(event, vec![arg], None));
 }
 
 #[cfg(test)]
@@ -5011,12 +5018,13 @@ pub struct VatsModePlugin;
 
 impl Plugin for VatsModePlugin {
     fn build(&self, app: &mut App) {
+        crate::player::MoveStep::Vats.configure(app);
         classic::register(app);
         touch::install(app);
         app.init_resource::<VatsMode>()
             .add_systems(Startup, spawn_marks)
-            .add_systems(Update, read_keys.in_set(VatsReadKeys).after(PlaySet::Input).after(crate::control::enforce_locks).after(crate::player::encumbered_walks).before(PlaySet::Physics))
-            .add_systems(Update, update.in_set(PlaySet::Activation).in_set(VatsUpdate).before(crate::combat::fire))
+            .add_systems(Update, read_keys.in_set(VatsReadKeys).in_set(crate::player::MoveStep::Vats).after(crate::control::enforce_locks).after(crate::player::encumbered_walks))
+            .add_systems(Update, update.in_set(PlaySet::Activation).in_set(VatsUpdate).after(crate::activate::activate).before(crate::combat::CombatSteps).before(crate::combat::fire))
             .add_systems(Update, (draw_marks, draw_labels, draw_previews.after(crate::tiles::vats_menu::write_system)).after(PlaySet::Activation))
             .add_systems(Last, report);
     }

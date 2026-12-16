@@ -201,7 +201,9 @@ impl Plugin for ArmWrestlePlugin {
             .init_resource::<ArmScreen>()
             .init_resource::<ArmEndHold>()
             .add_message::<ArmEnded>()
-            .add_systems(Update, (gate, look, open).chain().after(PlaySet::Activation).before(PlaySet::Ui))
+            // Before the scripts, as the minigames' `open` (#7899): this frame's scripts see the
+            // Extra games' switch and the seated card's state.
+            .add_systems(Update, (gate, look, open).chain().after(PlaySet::Activation).before(PlaySet::Scripts))
             .add_systems(Update, (watch_foe, keys, step, draw).chain().in_set(PlaySet::Ui))
             .add_systems(Update, (leave, match_camera).chain().after(PlaySet::Ui));
     }
@@ -209,11 +211,14 @@ impl Plugin for ArmWrestlePlugin {
 
 /// Tells the game whether the Extra co-op games are on (`fnv_game::Game::extra_games`: it
 /// makes the table, or takes it away) and logs each change [design].
-fn gate(extra: Option<Res<ExtraGames>>, mut script: Option<ResMut<ScriptState>>, mut last: Local<Option<bool>>) {
+fn gate(extra: Option<Res<ExtraGames>>, mut script: Option<ResMut<ScriptState>>, mut sim: ResMut<SimState>, mut last: Local<Option<bool>>) {
     let on = extra_games::enabled(extra.as_deref());
     let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) else { return };
     if rt.game.extra_games != on {
         rt.game.extra_games = on;
+        with_world(rt, &mut sim, |rt| {
+            at::ensure(&mut rt.game);
+        });
     }
     if *last != Some(on) {
         *last = Some(on);

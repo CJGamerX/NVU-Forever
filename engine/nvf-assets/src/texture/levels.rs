@@ -110,9 +110,10 @@ fn levels_unguarded(bytes: &[u8], usage: TextureUsage, drawn: &Drawn, tested: bo
     let mips = dds.levels[0].len() as u32;
     colour_shape_ok(&dds, mips).map_err(Lost::Broken)?;
     let (width, height) = (dds.header.width, dds.header.height);
-    // What is drawn is the file from one of its first levels on: the texture size setting
-    // leaves the largest one or two out (`skip_levels`, #3780).
-    let first = (0..=2u32.min(mips.saturating_sub(1)))
+    // What is drawn is the file from one of its levels on: the texture size setting leaves the
+    // largest one or two out (`skip_levels`, #3780), and texture streaming may start a texture
+    // lower still or reload it at any level (`stream_start_level`, `TextureCache::reload_at`).
+    let first = (0..mips)
         .find(|k| dds.header.level_dims(*k) == (drawn.width, drawn.height) && mips - k == drawn.mips);
     // The GPU takes blocks only where both sides are multiples of 4 (`dds_image_unguarded`).
     let blocks = !drawn.format.is_compressed() || (drawn.width.is_multiple_of(4) && drawn.height.is_multiple_of(4));
@@ -327,6 +328,18 @@ mod tests {
                     assert!(l.texels.iter().all(|c| *c == [red, 0, 0, 255]), "{skip}: level {m} holds another level's data");
                 }
             }
+        }
+        // Texture streaming starts a texture lower than the setting does, or reloads it at any
+        // level: such a texture is read from its own first level too.
+        let image = super::super::dds_image_unguarded(&bytes, TextureUsage::Color, true, false, 2).unwrap().image;
+        let low = Drawn { width: 1024 >> 4, height: 512 >> 4, mips: 11 - 4, ..Drawn::of(&image).unwrap() };
+        let t = levels(&bytes, &low, false).expect("a texture drawn from level 4 is read");
+        assert!(!t.levels.is_empty());
+        for l in &t.levels {
+            let m = (1024 / l.width).trailing_zeros();
+            assert!(m >= 4 && (l.width, l.height) == (1024 >> m, 512 >> m), "{}x{}", l.width, l.height);
+            let red = ((m << 3) | (m >> 2)) as u8;
+            assert!(l.texels.iter().all(|c| *c == [red, 0, 0, 255]), "level {m} holds another level's data");
         }
     }
 
