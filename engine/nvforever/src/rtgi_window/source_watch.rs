@@ -29,7 +29,7 @@ impl RebuildBudget {
         self.used < MAX_REBUILDS && self.after.is_none_or(|at| now >= at)
     }
 
-    pub(super) fn exhausted(&self) -> bool {
+    fn exhausted(&self) -> bool {
         self.used >= MAX_REBUILDS
     }
 
@@ -64,20 +64,35 @@ fn component_changed(a: f32, b: f32, abs_step: f32, rel_step: f32) -> bool {
     (a - b).abs() > abs_step.max(rel_step * a.abs().max(b.abs()))
 }
 
+fn material_flags_equal(a: Material, b: Material) -> bool {
+    let Material { base: _, texture, emission: _, glow, cutoff, cull, double_sided, unlit, display_colors, uv: _ } = a;
+    texture == b.texture
+        && glow == b.glow
+        && cutoff == b.cutoff
+        && cull == b.cull
+        && double_sided == b.double_sided
+        && unlit == b.unlit
+        && display_colors == b.display_colors
+}
+
 fn material_changed(a: Material, b: Material) -> bool {
-    a.texture != b.texture
-        || a.glow != b.glow
-        || a.cutoff != b.cutoff
-        || a.cull != b.cull
-        || a.double_sided != b.double_sided
-        || a.unlit != b.unlit
-        || a.display_colors != b.display_colors
-        || a.base.into_iter().zip(b.base).any(|(x, y)| component_changed(x, y, MATERIAL_ABS_STEP, MATERIAL_REL_STEP))
-        || a.emission.into_iter().zip(b.emission).any(|(x, y)| component_changed(x, y, MATERIAL_ABS_STEP, MATERIAL_REL_STEP))
+    let Material { base, texture: _, emission, glow: _, cutoff: _, cull: _, double_sided: _, unlit: _, display_colors: _, uv: _ } = a;
+    !material_flags_equal(a, b)
+        || base.into_iter().zip(b.base).any(|(x, y)| component_changed(x, y, MATERIAL_ABS_STEP, MATERIAL_REL_STEP))
+        || emission.into_iter().zip(b.emission).any(|(x, y)| component_changed(x, y, MATERIAL_ABS_STEP, MATERIAL_REL_STEP))
 }
 
 fn is_pure_radiance(a: Option<Row>, b: Option<Row>) -> bool {
-    matches!((a, b), (Some(a), Some(b)) if same_geometry(&a, &b) && a.active && b.active && a.clip == b.clip && a.images == b.images)
+    matches!(
+        (a, b),
+        (Some(a), Some(b))
+            if same_geometry(&a, &b)
+                && a.active
+                && b.active
+                && a.clip == b.clip
+                && a.images == b.images
+                && material_flags_equal(a.material, b.material)
+    )
 }
 
 fn difference(a: Option<Row>, b: Option<Row>) -> Option<Refresh> {
@@ -304,7 +319,13 @@ impl SourceWatch {
                             .tracks
                             .iter()
                             .rev()
-                            .find(|(_, t)| t.mean.is_none() && t.installed.is_none_or(|r| !r.active) && t.phase.is_none_or(|r| !r.active))
+                            .find(|&(k, t)| {
+                                !self.found.contains(&(false, *k))
+                                    && t.lit_in_clip.is_none()
+                                    && t.mean.is_none()
+                                    && t.installed.is_none_or(|r| !r.active)
+                                    && t.phase.is_none_or(|r| !r.active)
+                            })
                             .map(|(k, _)| *k)
                         {
                             self.tracks.remove(&evict);
@@ -501,6 +522,20 @@ mod tests {
         let poses = watch.poses();
         assert_eq!(poses.len(), 1);
         assert!(poses[0].0.material.emission[0] > 1.25, "accumulated drift must eventually be applied");
+
+        let (builds, lights, _) = run(|tick| {
+            let step = (tick / 4).min(10) as f32 * 0.002;
+            Some(Row { material: Material { base: [1.0, 1.0, 1.0, 1.0 - step], ..sign().material }, ..sign() })
+        });
+        assert_eq!((builds, lights), (0, 0), "sub-threshold base RGBA drift does not trigger a relight");
+
+        let (builds, lights, watch) = run(|tick| {
+            let step = (tick / 4) as f32 * 0.002;
+            Some(Row { material: Material { base: [1.0, 1.0, 1.0, 1.0 - step], ..sign().material }, ..sign() })
+        });
+        assert_eq!(builds, 0);
+        assert!((5..=15).contains(&lights), "expected bounded relights across monotonic base drift, got {lights}");
+        assert!(watch.poses()[0].0.material.base[3] < 0.75, "accumulated base drift must eventually be applied");
     }
 
     #[test]
@@ -521,13 +556,143 @@ mod tests {
         let t2 = t_first + POLL;
         watch.tracks.get_mut(&id).unwrap().see(Some(brightest), t2);
         assert_eq!(watch.decision(t2 + SETTLE, &budget), None, "pure-radiance relight waits for cooldown");
-        assert_eq!(watch.decision(t_first + RADIANCE_COOLDOWN, &budget), Some(Refresh::Relight));
-        watch.accept_light(t_first + RADIANCE_COOLDOWN);
+        watch.tracks.get_mut(&id).unwrap().force_light = true;
+        assert_eq!(watch.decision(t2 + SETTLE, &budget), Some(Refresh::Relight), "force_light bypasses radiance cooldown");
+        watch.tracks.get_mut(&id).unwrap().force_light = false;
+        let t_cool = t_first + RADIANCE_COOLDOWN;
+        assert_eq!(watch.decision(t_cool, &budget), Some(Refresh::Relight));
+        watch.accept_light(t_cool);
 
-        let dark = Row { active: false, ..brightest };
-        let t3 = t_first + RADIANCE_COOLDOWN + POLL;
-        watch.tracks.get_mut(&id).unwrap().see(Some(dark), t3);
-        assert_eq!(watch.decision(t3 + SETTLE, &budget), Some(Refresh::Relight), "on/off flip bypasses radiance cooldown");
+        let clipped = Row { clip: Some(1), ..brightest };
+        let t3 = t_cool + POLL;
+        watch.tracks.get_mut(&id).unwrap().see(Some(clipped), t3);
+        let t3_done = t3 + SETTLE;
+        assert_eq!(watch.decision(t3_done, &budget), Some(Refresh::Relight), "clip change bypasses radiance cooldown");
+        watch.accept_light(t3_done);
+
+        let double_sided = Row { material: Material { double_sided: true, ..clipped.material }, ..clipped };
+        let t4 = t3_done + POLL;
+        watch.tracks.get_mut(&id).unwrap().see(Some(double_sided), t4);
+        let t4_done = t4 + SETTLE;
+        assert_eq!(watch.decision(t4_done, &budget), Some(Refresh::Relight), "material flag flip bypasses radiance cooldown");
+        watch.accept_light(t4_done);
+
+        let dark = Row { active: false, ..double_sided };
+        let t5 = t4_done + POLL;
+        watch.tracks.get_mut(&id).unwrap().see(Some(dark), t5);
+        assert_eq!(watch.decision(t5 + SETTLE, &budget), Some(Refresh::Relight), "on/off flip bypasses radiance cooldown");
+    }
+
+    #[test]
+    fn discovery_admits_multiple_active_blends_without_evicting_each_other() {
+        use crate::rtgi_collect::capture::Bounds;
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::prelude::{
+            default, AlphaMode, Assets, ChildOf, Cuboid, GlobalAmbientLight, GlobalTransform, Handle, Image, InheritedVisibility, LinearRgba,
+            Mesh3d, MeshMaterial3d, StandardMaterial, Vec3, World,
+        };
+        use nvf_assets::{ModelCache, NifMaterial, TextureCache};
+        use nvf_play::RefVisual;
+        use std::collections::HashSet;
+
+        let mut w = World::new();
+        w.init_resource::<Assets<Mesh>>();
+        w.init_resource::<Assets<NifMaterial>>();
+        w.init_resource::<Assets<Image>>();
+        w.init_resource::<ModelCache>();
+        w.init_resource::<TextureCache>();
+        w.insert_resource(GlobalAmbientLight {
+            color: crate::lights::display_ambient([0.2, 0.3, 0.4]),
+            brightness: 1.0,
+            ..default()
+        });
+
+        let cell = w.spawn(crate::world::CellEntity).id();
+        let mut m = Mesh::from(Cuboid::from_length(10.0));
+        m.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+        m.take_gpu_data().unwrap();
+        let tiny = w.resource_mut::<Assets<Mesh>>().add(m);
+        let inactive_mat = w.resource_mut::<Assets<NifMaterial>>().add(NifMaterial {
+            base: StandardMaterial { alpha_mode: AlphaMode::Blend, ..default() },
+            extension: default(),
+        });
+        let toggled_mat = w.resource_mut::<Assets<NifMaterial>>().add(NifMaterial {
+            base: StandardMaterial { alpha_mode: AlphaMode::Blend, ..default() },
+            extension: default(),
+        });
+        let active_mat = w.resource_mut::<Assets<NifMaterial>>().add(NifMaterial {
+            base: StandardMaterial { alpha_mode: AlphaMode::Blend, emissive: LinearRgba::rgb(1.0, 0.5, 0.25), ..default() },
+            extension: default(),
+        });
+
+        let spawn_blend = |w: &mut World, reference: u32, mat: &Handle<NifMaterial>| {
+            let root = w.spawn((RefVisual(reference), ChildOf(cell))).id();
+            w.spawn((
+                ChildOf(root),
+                Mesh3d(tiny.clone()),
+                MeshMaterial3d(mat.clone()),
+                GlobalTransform::from_translation(Vec3::new(350.0, 500.0, 500.0)),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id()
+        };
+
+        let mut plain_inactive = HashSet::new();
+        for i in 0..(MAX_WATCHED_BLENDS - 2) {
+            plain_inactive.insert(spawn_blend(&mut w, 0x1000 + i as u32, &inactive_mat));
+        }
+        let existing_turned_active = spawn_blend(&mut w, 0x2000, &toggled_mat);
+        let flashing_dark = spawn_blend(&mut w, 0x2001, &inactive_mat);
+
+        let scope = WindowScope {
+            cells: HashSet::from([cell]),
+            bounds: Bounds { min: Vec3::ZERO, max: Vec3::splat(1000.0) },
+            smallest: 50.0,
+        };
+        let initial_area = scope.clone();
+        let initial_rows = w
+            .run_system_once(move |capture: Capture| capture.translucent_watch(&initial_area, None, MAX_WATCHED_BLENDS + 64))
+            .unwrap()
+            .unwrap();
+        assert_eq!(initial_rows.len(), MAX_WATCHED_BLENDS);
+
+        let start = Instant::now();
+        let mut watch = SourceWatch::new(initial_rows, start, None, false);
+        assert_eq!(watch.tracks.len(), MAX_WATCHED_BLENDS);
+        watch.tracks.get_mut(&flashing_dark).unwrap().lit_in_clip = Some(sign());
+
+        w.resource_mut::<Assets<NifMaterial>>().get_mut(&toggled_mat).unwrap().base.emissive = LinearRgba::rgb(1.0, 0.5, 0.25);
+        let mut newly_active = Vec::new();
+        for i in 0..8 {
+            newly_active.push(spawn_blend(&mut w, 0x3000 + i as u32, &active_mat));
+        }
+
+        let now = start + POLL / 2;
+        watch.discover = now;
+        let mut budget = RebuildBudget::default();
+        while watch.due(now) {
+            let area = scope.clone();
+            let mut state = Some((watch, budget));
+            let (next_watch, next_budget, res) = w
+                .run_system_once(move |capture: Capture| {
+                    let (mut watch, budget) = state.take().unwrap();
+                    let res = watch.poll(now, &capture, &area, &budget);
+                    (watch, budget, res)
+                })
+                .unwrap();
+            res.unwrap();
+            watch = next_watch;
+            budget = next_budget;
+        }
+
+        assert_eq!(watch.tracks.len(), MAX_WATCHED_BLENDS);
+        for id in &newly_active {
+            assert!(watch.tracks.contains_key(id), "newly discovered active blend {id:?} was evicted");
+        }
+        assert!(watch.tracks.contains_key(&existing_turned_active), "existing blend observed active must not be evicted");
+        assert!(watch.tracks.contains_key(&flashing_dark), "flashing sign with lit_in_clip must not be evicted");
+        let remaining_plain = plain_inactive.iter().filter(|id| watch.tracks.contains_key(id)).count();
+        assert_eq!(remaining_plain, plain_inactive.len() - newly_active.len());
     }
 
     #[test]
