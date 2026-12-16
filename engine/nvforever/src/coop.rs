@@ -296,6 +296,12 @@ pub(crate) struct Coop {
     /// The host's newest state (guests only).
     host: Option<PlayerState>,
     host_lost: bool,
+    /// A guest's: the host said its game starts again to load a save, and its new run has
+    /// not welcomed this guest back yet ([`Coop::host_event`], #5908).
+    host_restarting: bool,
+    /// A guest's: welcomed back by the host's new run after its load: taken beside the host
+    /// once more (`rejoin`), wherever the save put it.
+    trip_again: bool,
     /// When the last leash trip was asked for (seconds of `Time`).
     last_leash: Option<f32>,
     /// The host's code, once hosting.
@@ -479,6 +485,8 @@ impl Coop {
             peers: BTreeMap::new(),
             host: None,
             host_lost: false,
+            host_restarting: false,
+            trip_again: false,
             last_leash: None,
             code: None,
             note: None,
@@ -590,6 +598,7 @@ impl Plugin for CoopPlugin {
         } else if let Some((port, again)) = connect::handed_over() {
             info!("co-op: hosting the lobby on UDP port {port} again (a load restarted the game, or {} is set)", connect::HOST_ENV);
             coop.start_hosting(port, again);
+            coop.not_hosted_again();
         } else if let Some(join) = c.join.as_deref() {
             coop.start_joining(join);
         } else if let Some((code, password)) = carried_join() {
@@ -920,6 +929,53 @@ impl Coop {
     /// Open a lobby on `port` ([`connect::host_link`]) with the host's choices: an online
     /// code is asked for, else the router, for an address code. `again`: the online code and
     /// secret of the lobby a load restarted, taken back; the address code of one is kept.
+    /// A guest's: what the session says of its host (lost, restarting for a load, back,
+    /// gone), and the note the corner shows for it. A host that loads a save says so first
+    /// (`Link::hand_over`): the guest waits for its new run, says why, and once the new run
+    /// welcomes it back is taken beside the host again (`rejoin`), wherever the save put it;
+    /// a new run that never comes ends the lobby as a host that left does (#5908) [design:
+    /// our own words].
+    fn host_event(&mut self, e: &Event) -> Option<String> {
+        let host = self.peers.get(&0).map_or_else(|| label(0, ""), |p| label(0, &p.name));
+        match e {
+            Event::HostRestarting => {
+                info!("co-op: {host} is loading a save: waiting for the host's new run");
+                self.host_lost = true;
+                self.host_restarting = true;
+                Some(trf("{host} is loading a save: waiting for their game", &[("host", &host)]))
+            }
+            Event::HostLost => {
+                self.host_lost = true;
+                // Said once, as the restart was told (no HostLost follows one).
+                (!self.host_restarting).then(|| tr("Lost the host: reconnecting").into())
+            }
+            Event::HostBack => {
+                self.host_lost = false;
+                if std::mem::take(&mut self.host_restarting) {
+                    info!("co-op: the host's new run welcomed this guest back: beside the host again once it has settled");
+                    self.trip_again = true;
+                    // The host's place as its new run sends it, not the old run's.
+                    self.host = None;
+                    self.host_place = None;
+                    Some(trf("Reconnected to {host}: back in their game", &[("host", &host)]))
+                } else {
+                    Some(tr("Reconnected to the host").into())
+                }
+            }
+            Event::HostGone => {
+                self.host = None;
+                self.ended = true;
+                if std::mem::take(&mut self.host_restarting) {
+                    info!("co-op: the host's new run never came back after its load: the lobby ended");
+                    Some(trf("{host}'s lobby ended: their game did not come back from loading the save", &[("host", &host)]))
+                } else {
+                    Some(tr("The host's game has ended").into())
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn start_hosting(&mut self, port: u16, again: Option<(String, String)>) {
         match connect::host_link(port, &self.name, &self.host_options, &self.place, self.friendly_fire, again.as_ref()) {
             Ok((link, control)) => {
@@ -957,6 +1013,20 @@ impl Coop {
                 self.note = Some(why);
             }
         }
+    }
+
+    /// The lobby a load handed over could not be hosted again (its port taken, say): the
+    /// host's lobby screen says so in place of the bare reason, and the lobby is forgotten,
+    /// so a later load does not try it again; its guests, waiting for this run, are told the
+    /// lobby ended once their wait is over (`host_event`) (#5908) [design: our own words].
+    fn not_hosted_again(&mut self) {
+        if self.link.is_some() {
+            return;
+        }
+        let why = self.note.take().unwrap_or_default();
+        warn!("co-op: the lobby the load handed over could not be opened again: {why}");
+        self.note = Some(trf("The lobby could not be opened again after loading the save ({why}): create a new one to play together", &[("why", &why)]).to_string());
+        connect::forget_lobby();
     }
 
     /// Open a lobby on this PC's loopback only, for split screen's player 2: its port and
@@ -2413,18 +2483,10 @@ fn take_events(
                     coop.host = None;
                 }
             }
-            Event::HostLost => {
-                coop.host_lost = true;
-                notes.push(tr("Lost the host: reconnecting").into());
-            }
-            Event::HostBack => {
-                coop.host_lost = false;
-                notes.push(tr("Reconnected to the host").into());
-            }
-            Event::HostGone => {
-                coop.host = None;
-                coop.ended = true;
-                notes.push(tr("The host's game has ended").into());
+            Event::HostLost | Event::HostRestarting | Event::HostBack | Event::HostGone => {
+                if let Some(n) = coop.host_event(&e) {
+                    notes.push(n);
+                }
             }
             Event::Kicked { banned } => {
                 coop.host = None;
@@ -5267,6 +5329,82 @@ mod tests {
         guest.start_joining(&crate::split::join_text(port, secret));
         assert!(guest.link.as_ref().unwrap().local_addr().unwrap().ip().is_loopback());
         assert!(guest.control.is_none() && coop.control.is_none());
+    }
+
+    /// A guest whose host loads a save (#5908): told why it waits, not told the host was
+    /// lost as well, and once the host's new run welcomes it back, told so and sent beside
+    /// the host again; a later quiet spell is a host lost as ever.
+    #[test]
+    fn a_guest_waits_for_its_host_loading_a_save_and_goes_beside_it_again() {
+        let mut g = Coop::new("Guest".into());
+        g.peers.entry(0).or_default().name = "Courier".into();
+        g.host_place = Some((Place::Exterior(0x3C), 5.0));
+        let told = g.host_event(&Event::HostRestarting).expect("a note");
+        assert!(told.contains("Courier") && told.contains("loading a save"), "{told}");
+        assert!(g.host_lost && g.host_restarting && !g.ended);
+        assert_eq!(g.host_event(&Event::HostLost), None, "said once");
+        let back = g.host_event(&Event::HostBack).expect("a note");
+        assert!(back.contains("Reconnected to Courier"), "{back}");
+        assert!(!g.host_lost && !g.host_restarting && g.trip_again);
+        assert!(g.host_place.is_none() && g.host.is_none(), "the new run's place, not the old one's");
+        assert_eq!(g.host_event(&Event::HostLost).as_deref(), Some("Lost the host: reconnecting"));
+        assert_eq!(g.host_event(&Event::HostBack).as_deref(), Some("Reconnected to the host"));
+    }
+
+    /// A host whose new run never comes back after its load: the guest is told the lobby
+    /// ended, and why, and leaves as for a host that left (#5908).
+    #[test]
+    fn a_guest_whose_host_never_comes_back_from_its_load_is_told_the_lobby_ended() {
+        let mut g = Coop::new("Guest".into());
+        g.host_event(&Event::HostRestarting);
+        let why = g.host_event(&Event::HostGone).expect("a note");
+        assert!(why.contains("lobby ended") && why.contains("loading the save"), "{why}");
+        assert!(g.ended && !g.host_restarting);
+        let mut plain = Coop::new("Guest".into());
+        assert_eq!(plain.host_event(&Event::HostGone).as_deref(), Some("The host's game has ended"));
+    }
+
+    /// The host's side of a load (#5908): its link goes with the guests told it is loading a
+    /// save (no goodbye), the lobby is handed off, and the guest's session says so.
+    #[test]
+    fn a_host_loading_a_save_tells_its_guests_before_its_link_goes() {
+        let mut host = Coop::new("Courier".into());
+        let (port, secret) = host.host_local(None).expect("a lobby");
+        let mut guest = Coop::new("Guest".into());
+        guest.start_joining(&crate::split::join_text(port, secret));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while guest.link.as_ref().and_then(|l| l.id()).is_none() {
+            assert!(std::time::Instant::now() < deadline, "the guest was never welcomed");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        connect::let_go(&mut host);
+        assert!(host.link.is_none() && host.control.is_none() && host.handed_off);
+        let mut seen = Vec::new();
+        while !seen.contains(&Event::HostRestarting) {
+            assert!(std::time::Instant::now() < deadline, "never told: {seen:?}");
+            seen.extend(guest.link.as_ref().unwrap().events().into_iter().filter(|e| !matches!(e, Event::State { .. })));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!seen.contains(&Event::HostGone), "no goodbye: {seen:?}");
+        let note = guest.host_event(&Event::HostRestarting).expect("a note");
+        assert!(note.contains("The host is loading a save"), "{note}");
+    }
+
+    /// A lobby a load handed over whose new run cannot host it again: the host's lobby
+    /// screen says so, with the reason (#5908).
+    #[test]
+    fn a_lobby_not_hosted_again_after_a_load_says_so() {
+        let mut coop = Coop::new("Courier".into());
+        coop.note = Some("Cannot open UDP port 27015".into());
+        coop.not_hosted_again();
+        let note = coop.note.clone().unwrap_or_default();
+        assert!(note.contains("after loading the save") && note.contains("Cannot open UDP port 27015"), "{note}");
+        // A lobby that is hosted again keeps its note as it was.
+        let mut hosted = Coop::new("Courier".into());
+        hosted.host_local(None).expect("a lobby");
+        hosted.note = None;
+        hosted.not_hosted_again();
+        assert!(hosted.note.is_none());
     }
 
     /// Split screen's lobby for this PC only asks for no online code and says so on the page

@@ -1222,23 +1222,6 @@ mod tests {
     }
 
     #[test]
-    fn pings_and_talks_are_checked_and_kept_to_their_rates() {
-        let acts = host_rules(Open::default());
-        let now = Instant::now();
-        let ping = PingMsg { world: 0xDA726, interior: 0, pos: [1.0, 2.0, 3.0], target: 0, clear: false, actor: false }.encode();
-        assert_eq!(check(&acts, 1, game::PING, 0, ping.clone(), now), Verdict::Drop(Reason::Rule("ping: not for everyone")));
-        for _ in 0..3 {
-            assert_eq!(check(&acts, 1, game::PING, game::EVERYONE, ping.clone(), now), Verdict::Accept);
-        }
-        assert_eq!(check(&acts, 1, game::PING, game::EVERYONE, ping.clone(), now), Verdict::Drop(Reason::Rate), "over the burst");
-        assert_eq!(check(&acts, 1, game::PING, game::EVERYONE, ping, now + Duration::from_secs(2)), Verdict::Accept, "refilled");
-        assert_eq!(check(&acts, 2, game::TALK, 0, 0x0010_C1DBu32.to_le_bytes().to_vec(), now), Verdict::Accept);
-        assert_eq!(check(&acts, 2, game::TALK, 0, vec![1, 2, 3], now), Verdict::Drop(Reason::Rule("talk: not one reference")));
-        assert_eq!(check(&acts, 2, game::TALK, 5, 0u32.to_le_bytes().to_vec(), now), Verdict::Drop(Reason::Rule("talk: not one reference")));
-        assert_eq!(check(&acts, 2, 99, 0, Vec::new(), now), Verdict::Drop(Reason::Rule("action of no known game")));
-    }
-
-    #[test]
     fn party_menu_messages_check_sender_table_bounds_and_host_only() {
         use fnv_game::coop_party::Refusal;
         use fnv_game::coop_party_menu::MenuReply;
@@ -1254,5 +1237,22 @@ mod tests {
         assert_eq!(check(&acts, 1, game::PARTY, 0, zero_ref, now), Verdict::Drop(Reason::Bounds));
         assert_eq!(check(&acts, 1, game::PARTY, 0, button, now), Verdict::Accept);
         assert_eq!(check(&acts, 1, game::PARTY, 0, reply, now), Verdict::Drop(Reason::HostOnly));
+    }
+
+    #[test]
+    fn pings_and_talks_are_checked_and_kept_to_their_rates() {
+        let acts = host_rules(Open::default());
+        let now = Instant::now();
+        let ping = PingMsg { world: 0xDA726, interior: 0, pos: [1.0, 2.0, 3.0], target: 0, clear: false, actor: false }.encode();
+        assert_eq!(check(&acts, 1, game::PING, 0, ping.clone(), now), Verdict::Drop(Reason::Rule("ping: not for everyone")));
+        for _ in 0..3 {
+            assert_eq!(check(&acts, 1, game::PING, game::EVERYONE, ping.clone(), now), Verdict::Accept);
+        }
+        assert_eq!(check(&acts, 1, game::PING, game::EVERYONE, ping.clone(), now), Verdict::Drop(Reason::Rate), "over the burst");
+        assert_eq!(check(&acts, 1, game::PING, game::EVERYONE, ping, now + Duration::from_secs(2)), Verdict::Accept, "refilled");
+        assert_eq!(check(&acts, 2, game::TALK, 0, 0x0010_C1DBu32.to_le_bytes().to_vec(), now), Verdict::Accept);
+        assert_eq!(check(&acts, 2, game::TALK, 0, vec![1, 2, 3], now), Verdict::Drop(Reason::Rule("talk: not one reference")));
+        assert_eq!(check(&acts, 2, game::TALK, 5, 0u32.to_le_bytes().to_vec(), now), Verdict::Drop(Reason::Rule("talk: not one reference")));
+        assert_eq!(check(&acts, 2, 99, 0, Vec::new(), now), Verdict::Drop(Reason::Rule("action of no known game")));
     }
 }
