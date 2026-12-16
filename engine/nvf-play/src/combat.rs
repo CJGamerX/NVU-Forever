@@ -144,6 +144,7 @@ use crate::{space, PlaySet, PlayState, PlayWorld};
 pub(crate) mod hit_effects;
 pub mod held_grenade_probe;
 mod projectile_launch;
+mod turret_death;
 mod projectile_launch_probe;
 #[cfg(test)]
 mod hasscope_override_tests;
@@ -402,6 +403,9 @@ pub struct ObjectDebris {
     pub at: V3,
     pub debris: FormId,
     pub count: i32,
+    /// The pieces stay when `reference` is gone (a blown-up turret, `turret_death`): they
+    /// go with their cell or the debris limit, not with its body [design].
+    pub outlives: bool,
 }
 
 /// Who set an explosion off: the actor whose shot (or thrown or placed explosive) it came
@@ -3371,6 +3375,9 @@ fn death_drops(
         let undrawn = undrawn_death_drops(&fresh, |id| parts.by_ref.contains_key(&id) || drawn_died.contains(&id), player_actor, weapon_of);
         died.extend(undrawn);
     }
+    // A turret blows up whole and is removed with what it carried: it drops no weapon
+    // (`turret_death`, #8149) [hypothesis: observer check 8149-turret-death].
+    died.retain(|(actor, _)| !rt.game.blows_up_on_death(*actor));
     if died.is_empty() {
         return;
     }
@@ -7014,7 +7021,7 @@ fn queue_destruction(c: &mut Combat, sim: &SimState, r: FormId, ch: &Destruction
     if let Some(at) = at {
         c.boom.extend(ch.explosions.iter().map(|&id| QueuedBlast { id, at, cause, normal: None, source: None, emitter: Some(r) }));
         // Its stages' debris, thrown by the engine (nvforever `dismember.rs`).
-        c.debris.extend(ch.debris.iter().map(|&(d, n)| ObjectDebris { reference: r, at, debris: d, count: n }));
+        c.debris.extend(ch.debris.iter().map(|&(d, n)| ObjectDebris { reference: r, at, debris: d, count: n, outlives: false }));
     }
 }
 
@@ -7690,6 +7697,12 @@ fn fly(
                 }
                 CombatRequest::Explode { explosion, at, source } => {
                     c.boom.push(QueuedBlast { id: explosion, at, cause: None, normal: None, source, emitter: None });
+                    continue;
+                }
+                // A dead turret blows up and is gone (#8149).
+                // Removed as a script's Disable is: its RefDisabled event redraws it.
+                CombatRequest::BlowUp { actor, .. } => {
+                    turret_death::blow_up(c, &parts, &mut sim, rt, actor);
                     continue;
                 }
                 CombatRequest::Dismember { actor, location, by, explode } => {
