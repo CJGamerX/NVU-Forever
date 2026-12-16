@@ -1211,11 +1211,14 @@ impl Entry {
     }
 }
 
-/// The quit question and its choices [design: NVForever's own words, #2984; the title is
-/// the Quit entry's own word].
-const WARNING_TITLE: &str = "Quit";
-const WARNING: &str = "Progress since your last save will not be kept.";
-const QUESTION: &str = "Leave the game?";
+/// The quit question and its choices [observed: screen-strings-observed.md,
+/// `o40a_probe.059.quit_click`: "WARNING:  Any unsaved progress will be lost." over "Are you
+/// sure you want to quit?", beside Main Menu, Exit Game and Cancel]. The original writes
+/// the warning word and its sentence on one line; here the word is the bold title line of
+/// the owner's layout [design: owner 2026-11-15].
+const WARNING_TITLE: &str = "Warning";
+const WARNING: &str = "Any unsaved progress will be lost.";
+const QUESTION: &str = "Are you sure you want to quit?";
 const CONFIRM: [&str; 3] = ["Main Menu", "Exit Game", "Cancel"];
 /// The keep question's answers [design].
 const KEEP_ANSWERS: [&str; 2] = ["Keep", "Revert"];
@@ -3037,9 +3040,10 @@ fn heading_links(root: &mut ChildSpawnerCommands, f: &Faces, lb: ListBox, glyphs
     // box, the box 20 wider than the words.
     let mut left = lb.left + 10.0 - (20.0 - ENTRY_BOX_PAD);
     for (k, key) in [(0, KeyCode::PageUp), (1, KeyCode::PageDown)] {
-        // The keyboard's keys by their short names ("[PgUp]") [design: the menu overhaul].
+        // The keyboard's keys by their short names ("PgUp)"): the original's "R)" shape
+        // reads broken after two words [design: the menu overhaul].
         let hint = match crate::pad::labels() {
-            crate::pad::Labels::Keys => format!("[{}]", if key == KeyCode::PageUp { "PgUp" } else { "PgDn" }),
+            crate::pad::Labels::Keys => format!("{})", if key == KeyCode::PageUp { "PgUp" } else { "PgDn" }),
             _ => crate::pad::hint(&[key], crate::pad::PAUSE_AT),
         };
         let label = format!("{}  {hint}", tr(HEADING_LINKS[k]));
@@ -7473,8 +7477,8 @@ mod tests {
     fn back_names_its_key_and_button() {
         use crate::pad::Labels;
         assert_eq!(back_label_as(Labels::Keys), tr("Back"), "the keyboard's Back alone (owner, third test)");
-        assert_eq!(back_label_as(Labels::Xbox), format!("{}  [B]", tr("Back")));
-        assert_eq!(back_label_as(Labels::PlayStation), format!("{}  [Circle]", tr("Back")));
+        assert_eq!(back_label_as(Labels::Xbox), format!("{}  B)", tr("Back")));
+        assert_eq!(back_label_as(Labels::PlayStation), format!("{}  Circle)", tr("Back")));
     }
 
     fn resume_app() -> App {
