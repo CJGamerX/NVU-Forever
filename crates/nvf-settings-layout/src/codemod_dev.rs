@@ -21,8 +21,8 @@ pub const KEY_NAMES: &[&str] = &[
     "Apostrophe", "Backslash", "Comma", "Period", "Slash",
 ];
 
-/// Every game control with a `[Controls]` line, as (its name, its default key's name or ""). For the launcher's warning; a test in `nvf-play` holds this to
-/// the game's own table.
+/// Every game control with a `[Controls]` line, as (its name, its default key's name or "").
+/// For the launcher's warning; a test in `nvf-play` holds this to the game's own table.
 pub const DEFAULT_CONTROL_KEYS: &[(&str, &str)] = &[
     ("Forward", "W"),
     ("Back", "S"),
@@ -88,6 +88,7 @@ pub const DEFAULT_CONTROL_KEYS: &[(&str, &str)] = &[
     ("Ping", ""),
     ("Emote", ""),
     ("Voice: Push to Talk", "B"),
+    ("Chat", "Y"),
     ("Toggle Visual Preset", ""),
     ("Visual Preset Editor", ""),
     ("Console", "`"),
