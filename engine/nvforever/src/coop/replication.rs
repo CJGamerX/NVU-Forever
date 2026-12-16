@@ -57,6 +57,14 @@
 //!   revive of another guest reach the host alone; the host passes each on
 //!   (`Link::relay_door`, `relay_unlock`, `relay_revive`) once its check passes
 //!   (`super::take_events`).
+//! - **Destroyed references are the host's [design].** A door or activator the host's game
+//!   destroyed (`SetDestroyed 1`, or a destruction stage with the Destroy flag) cannot be
+//!   activated ([`Value::Destroyed`]). A guest's quest scripts do not destroy references,
+//!   so without this the guest's copy stayed usable: after the Hoover Dam battle the
+//!   tower door the host's story destroyed still let the guest through [observed: a co-op
+//!   play session on 2026-12-06]. Every destroyed reference goes to every guest whatever
+//!   its place ([`destroyed_changes`]), so a guest that joins, or comes back, has them all;
+//!   one the host makes whole again goes as not destroyed.
 //! - **Perf.** Every [`PERF_EVERY`] a `replication perf:` line on each side.
 //!
 //! Solo: every system returns at once without a lobby (R1).
@@ -462,6 +470,29 @@ fn in_area(world: &fnv_sim::World, r: FormId, place: Place, feet: [f32; 3]) -> b
         Place::Interior(c) => cell.is_some_and(|x| x.0 == c),
         Place::Exterior(w) => cell.and_then(|c| world.placed.world_of(c)).is_some_and(|x| x.0 == w) && (pos[0] - feet[0]).hypot(pos[1] - feet[1]) <= REACH,
     }
+}
+
+/// The host's destroyed references as a guest must hold them: each one destroyed that the
+/// guest was not sent (a guest that joins, or comes back, was sent none: all of them go), and
+/// each one sent as destroyed that is not any more (`SetDestroyed 0`). Not by area: the set
+/// is small, and a door destroyed on the far side of a load door must be dead on this side
+/// of it too when the guest gets there.
+fn destroyed_changes(shadow: &mut Shadow, destroyed: &BTreeSet<u32>) -> Vec<Change> {
+    let mut changes = Vec::new();
+    let restored: Vec<u32> = shadow.holding(comp::DESTROYED).filter(|(r, v)| **v == Value::Destroyed(true) && !destroyed.contains(r)).map(|(r, _)| r).collect();
+    for reference in restored {
+        let value = Value::Destroyed(false);
+        if shadow.take(reference, &value) {
+            changes.push(Change { reference, value });
+        }
+    }
+    for &reference in destroyed {
+        let value = Value::Destroyed(true);
+        if shadow.take(reference, &value) {
+            changes.push(Change { reference, value });
+        }
+    }
+    changes
 }
 
 /// Whether reference `r` belongs to the area of a player at `place`, `feet`: it is in it,
@@ -1122,6 +1153,9 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         r.last_sweep = now;
     }
     let dead = |x: FormId| script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(x));
+    // What the host's game has destroyed (`SetDestroyed`, a destruction stage): the guests
+    // must refuse it too (module notes).
+    let destroyed: BTreeSet<u32> = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.destroyed_refs().into_iter().map(|r| r.0).collect()).unwrap_or_default();
     let rolls = aw.and_then(|w| w.rolls.lock().ok().map(|m| m.clone())).unwrap_or_default();
     let children = super::enable_children(sim.world.placed);
     for &(id, place, feet, yaw) in &guests {
@@ -1135,6 +1169,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             r.dirty.iter().copied().filter(|&k| k != FormId::PLAYER_REF && in_area_or_enabling(&sim.world, &children, k, place, feet)).collect()
         };
         let mut changes = guest_changes(shadow, &area, &forced, |rf| world_values(&sim.world, rf), |rf, v| is_authored(&sim.world, rf, v));
+        changes.extend(destroyed_changes(shadow, &destroyed));
         // The actors the host draws: Life and Anim each tick, Look on a sweep.
         for n in &r.host_npcs {
             let rf = FormId(n.reference);
@@ -1283,6 +1318,14 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         }
                         if let Value::Pose { bones } = &c.value {
                             r.poses_in.push((c.reference, bones.clone()));
+                        }
+                        // The host's destroyed door or activator stays unusable here too.
+                        if let (Value::Destroyed(on), Some(g)) = (&c.value, script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game)) {
+                            if g.follow_host_destroyed(FormId(c.reference), *on) {
+                                r.corrections += 1;
+                                *r.corrected.entry((c.reference, comp::DESTROYED)).or_default() += 1;
+                                info!("replication: {:#010X} is {} in the host's world: here too", c.reference, if *on { "destroyed" } else { "not destroyed" });
+                            }
                         }
                         // This player's own pickup of the item, in this very frame, before the
                         // host's word that it took it: both took it, and the host's player has
@@ -1616,6 +1659,8 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
         }
         // Laid down by [`corpses_in`].
         Value::Pose { .. } => false,
+        // Taken into the game's own state by [`guest_side`].
+        Value::Destroyed(_) => false,
         Value::Look { base, level, all_levels, rolls, worn } => {
             let s = slow.entry(c.reference).or_default();
             (s.base, s.level, s.all_levels, s.rolls) = (*base, *level, *all_levels, *rolls);
@@ -2452,6 +2497,7 @@ fn comp_name(c: u8) -> &'static str {
         comp::EXISTS => "exists",
         comp::ANIM => "anim",
         comp::ITEM => "item",
+        comp::DESTROYED => "destroyed",
         _ => "?",
     }
 }
@@ -3868,6 +3914,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The host's destroyed references reach a guest once, and every one of them reaches
+    /// a guest that joins (an empty shadow); one made whole goes as not destroyed.
+    #[test]
+    fn destroyed_references_reach_every_guest_once_and_a_late_one_whole() {
+        let mut early = Shadow::default();
+        let mut now: BTreeSet<u32> = [0x0013_3881].into_iter().collect();
+        assert_eq!(destroyed_changes(&mut early, &now), vec![Change { reference: 0x0013_3881, value: Value::Destroyed(true) }]);
+        assert!(destroyed_changes(&mut early, &now).is_empty(), "sent once");
+        now.insert(0x0013_3899);
+        assert_eq!(destroyed_changes(&mut early, &now), vec![Change { reference: 0x0013_3899, value: Value::Destroyed(true) }]);
+        // A guest that joins now holds nothing yet: both go.
+        let mut late = Shadow::default();
+        let mut both: Vec<u32> = destroyed_changes(&mut late, &now).iter().map(|c| c.reference).collect();
+        both.sort_unstable();
+        assert_eq!(both, vec![0x0013_3881, 0x0013_3899]);
+        // The host's game has one whole again.
+        now.remove(&0x0013_3881);
+        for shadow in [&mut early, &mut late] {
+            assert_eq!(destroyed_changes(shadow, &now), vec![Change { reference: 0x0013_3881, value: Value::Destroyed(false) }]);
+            assert!(destroyed_changes(shadow, &now).is_empty());
+        }
+        // Destroyed again: it goes again.
+        now.insert(0x0013_3881);
+        assert_eq!(destroyed_changes(&mut early, &now), vec![Change { reference: 0x0013_3881, value: Value::Destroyed(true) }]);
     }
 
     /// A guest tells the host its perks when they change, when the stream starts again

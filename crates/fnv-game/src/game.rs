@@ -9178,6 +9178,19 @@ impl<'a> Game<'a> {
         matches!(sig.as_ref(), Some(b"DOOR") | Some(b"ACTI") | Some(b"TACT") | Some(b"TERM"))
     }
 
+    /// A co-op guest takes the host's word that `target` is destroyed (or not): the
+    /// host's world decides it (`SetDestroyed` in a guest's quest scripts does nothing
+    /// here), and the guest's own copy of a door the host destroyed must refuse
+    /// activation as the host's does ([`Game::activation_refused`]). Returns whether
+    /// this game's state changed.
+    pub fn follow_host_destroyed(&mut self, target: FormId, destroyed: bool) -> bool {
+        if self.extra.get(&target).is_some_and(|e| e.destroyed) == destroyed {
+            return false;
+        }
+        self.extra.entry(target).or_default().destroyed = destroyed;
+        true
+    }
+
     /// `actor` activates `target`. A destroyed door or activator
     /// ([`Game::activation_refused`]) does nothing: no default action, no OnActivate.
     pub fn activate(&mut self, actor: FormId, target: FormId, mode: ActMode) -> Result<serde_json::Value, String> {

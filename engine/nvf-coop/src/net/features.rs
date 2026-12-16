@@ -101,6 +101,10 @@ impl Offer {
         self.features.retain(|f| f.id != id);
     }
 
+    pub(crate) fn without_destroyed_doors(&mut self) {
+        self.features.retain(|f| f.id != 6382);
+    }
+
     pub(crate) fn without_item_use(&mut self) {
         self.features.retain(|f| f.id != ITEM_USE);
     }

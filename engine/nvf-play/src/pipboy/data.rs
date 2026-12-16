@@ -3978,6 +3978,7 @@ fn targets_of(st: &mut DataState, game: &Game, q: u32) -> Vec<Target> {
         None => QuestPlace::World(FormId(l.world)),
     });
     let checks: Vec<_> = st.target_checks.iter().filter(|c| c.quest.0 == q && c.shown).copied().collect();
+    let destroyed = rt.game.destroyed_refs();
     let graph = st.door_graph.get_or_insert_with(|| DoorGraph::build(refs));
     // A door's place now: its interior (or `None`), its worldspace, where it stands.
     let door_at = |d: FormId| {
@@ -4005,13 +4006,13 @@ fn targets_of(st: &mut DataState, game: &Game, q: u32) -> Vec<Target> {
             None => {
                 out.push(Target { interior: Some(cell.0), world: 0, pos, form: r.0, world_map: true });
                 let direct = st.doors_into.entry(cell.0).or_insert_with(|| rt.game.doors_into(cell));
-                outdoors = fnv_game::quest_targets::outdoor_marker_door(&sim.world, graph, direct, cell, c.ignores_locks);
+                outdoors = fnv_game::quest_targets::outdoor_marker_door(&sim.world, &destroyed, graph, direct, cell, c.ignores_locks);
                 if let Some((d, (None, w, p))) = outdoors.and_then(|d| Some((d, door_at(d)?))) {
                     out.push(Target { interior: None, world: w, pos: p, form: d.0, world_map: true });
                 }
             }
         }
-        let first = here.filter(|&h| h != there).and_then(|h| graph.first_door(&sim.world, h, there, c.ignores_locks));
+        let first = here.filter(|&h| h != there).and_then(|h| graph.first_door(&sim.world, &destroyed, h, there, c.ignores_locks));
         if let Some((d, (interior, w, p))) = first.filter(|&d| Some(d) != outdoors).and_then(|d| Some((d, door_at(d)?))) {
             out.push(Target { interior, world: w, pos: p, form: d.0, world_map: false });
         }

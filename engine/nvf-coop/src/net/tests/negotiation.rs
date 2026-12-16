@@ -64,6 +64,33 @@ fn incompatible_rules_and_cores_never_allocate_a_slot() {
 }
 
 #[test]
+fn destroyed_doors_are_required_before_the_host_sends_destroyed_references() {
+    use crate::repl::{pack_changes, Change, Value};
+    for old_host in [false, true] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        let older = if old_host { &mut host.offer } else { &mut guest.offer };
+        older.without_destroyed_doors();
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.take_events(), [Event::Incompatible(Mismatch::Required(6382))]);
+        assert_eq!(guest.id(), None);
+        assert!(host.peers.is_empty());
+
+        let before = host.sent.borrow().get(&addr(2)).copied();
+        let changes = [Change { reference: 0x0013_3881, value: Value::Destroyed(true) }];
+        for item in pack_changes(&changes, 1100) {
+            assert!(host.send_reliable(None, item));
+        }
+        host.tick(now + Duration::from_millis(100));
+        assert_eq!(host.sent.borrow().get(&addr(2)).copied(), before);
+    }
+}
+
+#[test]
 fn late_join_cannot_downgrade_an_active_lobby() {
     let hub = Hub::new();
     let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));

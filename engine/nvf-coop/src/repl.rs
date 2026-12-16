@@ -136,7 +136,9 @@ pub mod comp {
     pub const ANIM: u8 = 7;
     pub const ITEM: u8 = 8;
     pub const POSE: u8 = 9;
-    pub const COUNT: usize = 10;
+    /// Destroyed (`SetDestroyed`: a door or activator that can no longer be activated).
+    pub const DESTROYED: u8 = 10;
+    pub const COUNT: usize = 11;
 }
 
 /// A component's value.
@@ -174,6 +176,11 @@ pub enum Value {
     /// bodies knelt upright, or fell from the sky one by one, on a guest that came by
     /// after the deaths].
     Pose { bones: Vec<Option<PoseBone>> },
+    /// Destroyed in the host's world: a door or activator the host's scripts (or a
+    /// destruction stage) destroyed can no longer be activated, here either. Only the
+    /// host's world decides it (`Game::set_destroyed`'s co-op rule: a guest's quest scripts
+    /// do not destroy references).
+    Destroyed(bool),
 }
 
 /// One ragdoll body of a [`Value::Pose`]: its bone's place (game units, game space) and
@@ -220,6 +227,7 @@ impl Value {
             Value::Anim { .. } => comp::ANIM,
             Value::Item { .. } => comp::ITEM,
             Value::Pose { .. } => comp::POSE,
+            Value::Destroyed(_) => comp::DESTROYED,
         }
     }
 
@@ -238,6 +246,7 @@ impl Value {
                 b.push(*level);
             }
             Value::Life { dead } => b.push(u8::from(*dead)),
+            Value::Destroyed(d) => b.push(u8::from(*d)),
             Value::Look { base, level, all_levels, rolls, worn } => {
                 b.extend_from_slice(&base.to_le_bytes());
                 b.extend_from_slice(&level.to_le_bytes());
@@ -311,6 +320,7 @@ impl Value {
                 Value::Lock { has: f & 1 != 0, locked: f & 2 != 0, level: r.u8()? }
             }
             comp::LIFE => Value::Life { dead: r.u8()? != 0 },
+            comp::DESTROYED => Value::Destroyed(r.u8()? != 0),
             comp::LOOK => {
                 let base = r.u32()?;
                 let level = r.u16()?;
@@ -1162,6 +1172,11 @@ impl Shadow {
         self.held.iter().filter(move |((r, _), _)| *r == reference).map(|(_, v)| v)
     }
 
+    /// The references the guest holds a value of component `comp` for, as sent.
+    pub fn holding(&self, comp: u8) -> impl Iterator<Item = (u32, &Value)> {
+        self.held.iter().filter(move |((_, c), _)| *c == comp).map(|((r, _), v)| (*r, v))
+    }
+
     pub fn clear(&mut self) {
         self.held.clear();
     }
@@ -1468,6 +1483,7 @@ mod tests {
             Change { reference: 0x6, value: Value::Open(true) },
             Change { reference: 0x7, value: Value::Lock { has: true, locked: false, level: 50 } },
             Change { reference: 0x8, value: Value::Life { dead: true } },
+            Change { reference: 0x0013_3881, value: Value::Destroyed(true) },
             Change { reference: 0x9, value: Value::Look { base: 0x1F, level: 12, all_levels: true, rolls: 2, worn: vec![0x10, 0x11, 0x12] } },
             Change { reference: 0xFF00_0001, value: Value::Exists { base: 0x22, cell: 0x33, pos: [1.0; 3], rot: [0.5; 3] } },
             Change { reference: 0xA, value: Value::Anim { furniture: 0x44, weapon: 0x55, hostile: true, space: 0x0010_4C00 } },

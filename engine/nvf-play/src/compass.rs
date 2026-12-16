@@ -656,10 +656,13 @@ fn gather(
     // many of those are in the compass's window now.
     let (mut placed, mut shown) = (0, 0);
     if let (Some(loc), Some(st)) = (location.as_deref(), markers.as_deref()) {
-        quest_door_cache.sync_serial((sim.world.lock_serial(), sim.world.presence_serial()));
+        // The doors that were destroyed (`SetDestroyed`): no way leads through them, and a
+        // door destroyed or restored moves the marker (the cache forgets its routes).
+        let destroyed = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.destroyed_refs()).unwrap_or_default();
+        quest_door_cache.sync_serial((sim.world.lock_serial(), sim.world.presence_serial(), destroyed_stamp(&destroyed)));
         for c in st.marked_targets() {
             let graph = graph.get_or_insert_with(|| DoorGraph::build(sim.refs));
-            let Some((pos, door)) = quest_mark_at(&sim, loc, graph, &mut quest_door_cache.routes, c.target, c.ignores_locks) else { continue };
+            let Some((pos, door)) = quest_mark_at(&sim, &destroyed, loc, graph, &mut quest_door_cache.routes, c.target, c.ignores_locks) else { continue };
             let itself = door.is_none();
             // The player's tweak: quest targets past this far are left off [design: docs/design/tweaks.md].
             if quest_reach > 0.0 && (pos[0] - feet[0]).hypot(pos[1] - feet[1]) > quest_reach {
@@ -703,7 +706,7 @@ fn gather(
                         fnv_codemod::phase2c1::ObjectiveTarget::RefTarget(raw_ref) => {
                             let resolved = p2c.as_deref().map(|b| b.resolve_world_ref(raw_ref)).unwrap_or(raw_ref);
                             let graph = graph.get_or_insert_with(|| DoorGraph::build(sim.refs));
-                            quest_mark_at(&sim, loc, graph, &mut quest_door_cache.routes, FormId(resolved), false)
+                            quest_mark_at(&sim, &destroyed, loc, graph, &mut quest_door_cache.routes, FormId(resolved), false)
                                 .map(|(p, door)| (p, door.is_none().then_some(resolved).filter(|id| bodies.contains_key(id))))
                         }
                     };
@@ -812,22 +815,28 @@ fn place_moved(logged: &mut PlacesLogged, key: (u32, i32, usize), door: Option<F
     moved
 }
 
-/// Cached `DoorGraph::first_door` routes invalidated strictly by `World::lock_serial` and
-/// `World::presence_serial` so 10 Hz `compass::gather` polls in interiors do not re-run
+/// Cached `DoorGraph::first_door` routes invalidated strictly by `World::lock_serial`,
+/// `World::presence_serial` and the set of destroyed references ([`destroyed_stamp`]) so 10 Hz `compass::gather` polls in interiors do not re-run
 /// whole-world door BFS every 100 ms when no door lock or presence changed [design].
 #[derive(Default)]
 struct QuestDoorCache {
-    serial: (u64, u64),
+    serial: (u64, u64, u64),
     routes: std::collections::HashMap<(QuestPlace, QuestPlace, bool), Option<FormId>>,
 }
 
 impl QuestDoorCache {
-    fn sync_serial(&mut self, serial: (u64, u64)) {
+    fn sync_serial(&mut self, serial: (u64, u64, u64)) {
         if self.serial != serial {
             self.serial = serial;
             self.routes.clear();
         }
     }
+}
+
+/// A number that changes when the set of destroyed references does (their count and an
+/// order-free mix of their numbers).
+fn destroyed_stamp(destroyed: &std::collections::HashSet<FormId>) -> u64 {
+    destroyed.iter().fold(destroyed.len() as u64, |acc, r| acc ^ u64::from(r.0).wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
 /// Where the compass marks quest target `target` for a player at `loc` (see the module
@@ -837,6 +846,7 @@ impl QuestDoorCache {
 /// itself.
 fn quest_mark_at(
     sim: &SimState,
+    destroyed: &std::collections::HashSet<FormId>,
     loc: &Location,
     graph: &DoorGraph,
     routes: &mut std::collections::HashMap<(QuestPlace, QuestPlace, bool), Option<FormId>>,
@@ -861,7 +871,7 @@ fn quest_mark_at(
     }
     let door = (*routes
         .entry((here, there, ignores_locks))
-        .or_insert_with(|| graph.first_door(&sim.world, here, there, ignores_locks)))?;
+        .or_insert_with(|| graph.first_door(&sim.world, destroyed, here, there, ignores_locks)))?;
     sim.world.peek(door).map(|s| s.pos).or_else(|| refs.get(door).map(|d| d.pos)).map(|p| (p, Some(door)))
 }
 
@@ -1303,16 +1313,26 @@ mod tests {
     fn quest_door_cache_preserves_routes_within_serial_and_clears_on_lock_or_presence_change() {
         let mut cache = QuestDoorCache::default();
         let key = (QuestPlace::Interior(FormId(0x10)), QuestPlace::World(FormId(0x20)), false);
-        cache.sync_serial((1, 1));
+        cache.sync_serial((1, 1, 0));
         cache.routes.insert(key, Some(FormId(0x30)));
-        cache.sync_serial((1, 1));
+        cache.sync_serial((1, 1, 0));
         assert_eq!(cache.routes.get(&key), Some(&Some(FormId(0x30))));
         // Lock serial bump clears cached routes.
-        cache.sync_serial((2, 1));
+        cache.sync_serial((2, 1, 0));
         assert!(cache.routes.is_empty());
         cache.routes.insert(key, None);
         // Presence serial bump clears cached routes too.
-        cache.sync_serial((2, 2));
+        cache.sync_serial((2, 2, 0));
+        assert!(cache.routes.is_empty());
+        // A door destroyed or restored clears them as well.
+        cache.routes.insert(key, Some(FormId(0x30)));
+        let one: std::collections::HashSet<FormId> = [FormId(0x133881)].into_iter().collect();
+        cache.sync_serial((2, 2, destroyed_stamp(&one)));
+        assert!(cache.routes.is_empty());
+        cache.routes.insert(key, Some(FormId(0x30)));
+        cache.sync_serial((2, 2, destroyed_stamp(&one)));
+        assert_eq!(cache.routes.len(), 1);
+        cache.sync_serial((2, 2, destroyed_stamp(&Default::default())));
         assert!(cache.routes.is_empty());
     }
 }
