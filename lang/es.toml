@@ -3433,6 +3433,18 @@ name = "Español"
 "Preparing graphics: {secs} of {cap} s" = "Preparando gráficos: {secs} de {cap} s"
 "Graphics ready, resuming" = "Gráficos listos, reanudando"
 "{line}, resuming when done" = "{line}, se reanuda al terminar"
+# Settings: the restart prompt (#5091)
+"Restart NVForever" = "Reiniciar NVForever"
+"Restart NVForever?" = "¿Reiniciar NVForever?"
+"Restart now" = "Reiniciar ahora"
+"Restart without saving" = "Reiniciar sin guardar"
+"Restarting without saving opens the main menu: what was not saved is lost." = "Reiniciar sin guardar abre el menú principal: lo que no se guardó se pierde."
+"Save to a new slot and restart" = "Guardar en un espacio nuevo y reiniciar"
+"Saving first writes a new save, \"{name}\", and loads it once NVForever has started again; no save is written over." = "Primero se escribe una partida nueva, «{name}», que se carga cuando NVForever vuelve a iniciarse; no se sobrescribe ninguna partida."
+"Saving..." = "Guardando..."
+"The game cannot be saved now ({why})." = "No se puede guardar la partida ahora ({why})."
+"The game was not saved: {why}." = "La partida no se guardó: {why}."
+"These changes take effect when NVForever starts again: {rows}." = "Estos cambios se aplican cuando NVForever vuelve a iniciarse: {rows}."
 
 # Custom character face presets (#7867).
 "Saved faces" = "Rostros guardados"

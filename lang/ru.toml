@@ -3434,6 +3434,18 @@ name = "Русский"
 "Preparing graphics: {secs} of {cap} s" = "Подготовка графики: {secs} из {cap} с"
 "Graphics ready, resuming" = "Графика готова, продолжаем"
 "{line}, resuming when done" = "{line}, продолжим по готовности"
+# Settings: the restart prompt (#5091)
+"Restart NVForever" = "Перезапустить NVForever"
+"Restart NVForever?" = "Перезапустить NVForever?"
+"Restart now" = "Перезапустить сейчас"
+"Restart without saving" = "Перезапустить без сохранения"
+"Restarting without saving opens the main menu: what was not saved is lost." = "Перезапуск без сохранения открывает главное меню: всё несохранённое будет потеряно."
+"Save to a new slot and restart" = "Сохранить в новый слот и перезапустить"
+"Saving first writes a new save, \"{name}\", and loads it once NVForever has started again; no save is written over." = "Сначала будет записано новое сохранение «{name}», оно загрузится после перезапуска NVForever; ни одно сохранение не перезаписывается."
+"Saving..." = "Сохранение..."
+"The game cannot be saved now ({why})." = "Сейчас игру нельзя сохранить ({why})."
+"The game was not saved: {why}." = "Игра не сохранена: {why}."
+"These changes take effect when NVForever starts again: {rows}." = "Эти изменения вступят в силу после перезапуска NVForever: {rows}."
 
 # Custom character face presets (#7867).
 "Saved faces" = "Сохранённые лица"

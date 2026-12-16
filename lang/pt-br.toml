@@ -2773,6 +2773,18 @@ name = "Português (Brasil)"
 "Preparing graphics: {secs} of {cap} s" = "Preparando gráficos: {secs} de {cap} s"
 "Graphics ready, resuming" = "Gráficos prontos, retomando"
 "{line}, resuming when done" = "{line}, retomando ao terminar"
+# Settings: the restart prompt (#5091)
+"Restart NVForever" = "Reiniciar o NVForever"
+"Restart NVForever?" = "Reiniciar o NVForever?"
+"Restart now" = "Reiniciar agora"
+"Restart without saving" = "Reiniciar sem salvar"
+"Restarting without saving opens the main menu: what was not saved is lost." = "Reiniciar sem salvar abre o menu principal: o que não foi salvo é perdido."
+"Save to a new slot and restart" = "Salvar em um novo espaço e reiniciar"
+"Saving first writes a new save, \"{name}\", and loads it once NVForever has started again; no save is written over." = "Salvar primeiro grava um novo jogo salvo, \"{name}\", e o carrega quando o NVForever iniciar de novo; nenhum jogo salvo é sobrescrito."
+"Saving..." = "Salvando..."
+"The game cannot be saved now ({why})." = "O jogo não pode ser salvo agora ({why})."
+"The game was not saved: {why}." = "O jogo não foi salvo: {why}."
+"These changes take effect when NVForever starts again: {rows}." = "Estas mudanças passam a valer quando o NVForever iniciar de novo: {rows}."
 
 # Crosshair prompts
 "Access" = "Acessar"
