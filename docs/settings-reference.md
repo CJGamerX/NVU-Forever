@@ -1178,17 +1178,16 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `settings-view`: Settings view
 
-- On the page: Simple lists the settings most players change, Advanced every one; the rail's
-  View line or F2 switches between them. Off: one list of every row, as before.
-- In full: Simple and Advanced (the default) opens the page in its Simple view, Advanced first
-  in its Advanced view; with either the page's rows stand in columns (two in Simple, up to
-  three in Advanced, as many as the view's width allows), the pause column folds away while
-  the page is open (Back goes to it), and the page is drawn a little smaller to fit them.
-  Off keeps the single list beside the pause column. The Simple view's rows are
-  `nvf_settings_layout::SIMPLE`; a tab with none (Tweaks, Debug, Code Mods) leaves the rail
-  in Simple, and the search and the Changed list always reach every row (choosing a row
-  Simple does not list goes to the Advanced view) [design proposal: #7674]. The launcher
-  shows every row whatever this says (owner 2026-12-12).
+- On the page: Simple: one list beside the pause menu. Advanced: the rows in columns, the tabs
+  in a row across the top. The View button or F2 switches.
+- In full: which view the settings page opens in; both list every row and every tab. Simple
+  (the default) is the single list beside the pause column, as the page was before #7674.
+  Advanced lays the rows in columns (as many as the view's width allows, up to three) beside
+  the pause column, which keeps its place, puts the rail (Search, Changed, the tabs) in
+  a row of framed buttons across the top, and draws the page a little smaller to fit them, its rows spaced a little apart; a name too long for its
+  row goes on two smaller lines rather than being cut (owner 2026-12-14). The page keeps the view it was left in for the rest of the run
+  (owner 2026-12-13). The View button stands apart at the top right, in the same place in
+  both views (owner 2026-12-14). The launcher shows every row as one list whatever this says.
 - Registered in `engine/nvf-play/src/pause.rs`
 
 ### `sneak-gauges`: Light and noise gauges while sneaking
