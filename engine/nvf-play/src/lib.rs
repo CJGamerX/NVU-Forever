@@ -59,6 +59,7 @@ pub mod codemod_p3g;
 pub mod codemod_p3h;
 pub mod codemod_audio_live;
 pub mod codemod_p4a;
+pub mod codemod_p4b;
 pub mod console;
 pub mod soft_keyboard;
 pub mod editor;
@@ -358,6 +359,8 @@ pub enum ScriptStep {
     Run,
     /// The code mods' hooks on what the scripts did this frame (Phase 2B).
     CodeModHooks,
+    /// Phase 4B runtime bridge (cutscenes, VATS weakpoints, radio, destructibles) [design].
+    CodeModPhase4b,
     /// What follows from the scripts' frame: world aids, control locks, the player walked or
     /// held, the clock's rate, exits.
     After,
@@ -727,7 +730,8 @@ impl Plugin for PlayPlugin {
             .add_plugins(codemod_p2b1::CodemodPhase2b1Plugin)
             .add_plugins(codemod_p2c::Phase2cPlugin)
             .add_plugins(codemod_p2c1::CodemodPhase2c1Plugin)
-            .add_plugins(codemod_p2d::CodemodPhase2dPlugin);
+            .add_plugins(codemod_p2d::CodemodPhase2dPlugin)
+            .add_plugins(codemod_p4b::CodemodPhase4bPlugin);
         test_aid::setup(app);
         stress::setup(app);
         if benchmark {

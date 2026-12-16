@@ -227,7 +227,7 @@ class GeneratorTests(unittest.TestCase):
         self.write(self.script_mod(runtime="script-host"), "main.luau")
         self.assertEqual(self.index(self.generate("host"))["mods"][0]["runtime"], "script-host")
 
-    def test_script_mods_stop_before_api_0_4(self):
+    def test_script_mods_allow_api_0_4_without_motion(self):
         for runtime in ("luau", "script-host"):
             folder = self.script_mod(runtime=runtime)
             self.write(folder, "main.luau")
@@ -235,7 +235,10 @@ class GeneratorTests(unittest.TestCase):
             text = manifest.read_text(encoding="utf-8")
             with self.subTest(runtime=runtime):
                 manifest.write_text(text.replace('api = "0.2"', 'api = "0.4"'), encoding="utf-8")
-                self.refused("Script mods need an API of")
+                self.assertEqual(self.index(self.generate(runtime + "-04"))["mods"][0]["api"], "0.4")
+                with manifest.open("a", encoding="utf-8") as stream:
+                    stream.write('permissions = ["anim.pose"]\n')
+                self.refused("Motion-tier permissions require Wasm")
                 manifest.write_text(text.replace('api = "0.2"', 'api = "0.3.1"'), encoding="utf-8")
                 self.assertEqual(self.index(self.generate(runtime))["mods"][0]["api"], "0.3.1")
 

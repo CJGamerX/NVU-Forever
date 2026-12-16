@@ -439,23 +439,7 @@ fn finish_interop_linker(mut linker: Linker<Data>) -> Result<Linker<Data>> {
 fn v04_linker(engine: &Engine) -> Result<Linker<Data>> {
     let mut linker = Linker::new(engine);
     v04::CodeModHostV04::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
-    linker.allow_shadowing(true);
-    linker
-        .instance("nvforever:api/mod-interop@0.3.0")?
-        .func_wrap_async(
-            "call-mod",
-            |mut store: wasmtime::StoreContextMut<'_, Data>,
-             (target_mod_id, fn_name, payload): (String, String, Vec<u8>)| {
-                Box::new(async move {
-                    let result =
-                        v03::call_mod_with_fuel(&mut store, target_mod_id, fn_name, payload).await;
-                    Ok((result,))
-                })
-            },
-        )?;
-    linker.allow_shadowing(false);
-    wasi::link(&mut linker)?;
-    Ok(linker)
+    finish_interop_linker(linker)
 }
 
 /// A linked, export-checked component for one manifest API version.
@@ -497,6 +481,7 @@ pub struct Host {
     linker_v02: Linker<Data>,
     linker_v03: Linker<Data>,
     script_linker_v031: Linker<Data>,
+    script_linker_v04: Linker<Data>,
     linker_v031: Linker<Data>,
     linker_v04: Linker<Data>,
     cache: Option<Cache>,
@@ -670,6 +655,7 @@ impl Host {
         let linker_v03 = v03_linker(engine)?;
         let script_engine = script_host_engine()?;
         let script_linker_v031 = v031_linker(script_engine)?;
+        let script_linker_v04 = v04_linker(script_engine)?;
         let linker_v031 = v031_linker(engine)?;
         let linker_v04 = v04_linker(engine)?;
         let cache = cache_trust.and_then(|trust| match Cache::open(trust) {
@@ -687,6 +673,7 @@ impl Host {
             linker_v02,
             linker_v03,
             script_linker_v031,
+            script_linker_v04,
             linker_v031,
             linker_v04,
             cache,
@@ -916,6 +903,19 @@ impl Host {
         Ok(())
     }
 
+    /// Attach the engine's 0.4 Cut 4A bridge (radio/stems, VATS/cinematics, destructibles).
+    pub fn set_phase4b_host(
+        &mut self,
+        adapter: Arc<dyn crate::phase4b::Phase4bHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "phase 4B host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_phase4b(adapter);
+        Ok(())
+    }
+
     pub fn set_phase3h_host(
         &mut self,
         adapter: Arc<dyn crate::phase3h::Phase3hHost>,
@@ -1035,7 +1035,7 @@ impl Host {
         // Trusted bundled script hosts import the unified 0.3 world and gate 0.2/0.3
         // APIs at runtime on `codemod.api-version()` (with host defense-in-depth).
         // Untrusted Wasm components are strictly checked against their manifest API.
-        let import_api = if is_script_host { ApiVersion::V031 } else { api };
+        let import_api = if is_script_host { ApiVersion::V04 } else { api };
         let ty = component.component_type();
         let mut imports = Vec::new();
         let mut legacy_remove = false;
@@ -1190,9 +1190,13 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V04, false) => {
-                let pre = self
-                    .linker_v04
+            (ApiVersion::V04, is_script_host) => {
+                let linker = if is_script_host {
+                    &self.script_linker_v04
+                } else {
+                    &self.linker_v04
+                };
+                let pre = linker
                     .instantiate_pre(&component)
                     .map_err(|e| e.context("link component imports"))?;
                 Prepared::V04(
@@ -1200,7 +1204,6 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V04, true) => bail!("api = \"0.4\" requires a compiled component"),
         };
         Ok((
             pre,
@@ -1718,6 +1721,10 @@ impl Host {
             .get_func(&mut store, "on-event-v031")
             .map(|f| f.typed(&store))
             .transpose()?;
+        let on_event_v04 = instance
+            .get_func(&mut store, "on-event-v04")
+            .map(|f| f.typed(&store))
+            .transpose()?;
         let on_interop_call = instance
             .get_func(&mut store, "on-interop-call")
             .map(|f| f.typed(&store))
@@ -1824,6 +1831,7 @@ impl Host {
             on_event_v02,
             on_event_v03,
             on_event_v031,
+            on_event_v04,
             on_interop_call,
             on_pre_damage,
             on_dialogue_choice,
@@ -2385,6 +2393,43 @@ impl Host {
                 index,
                 game.as_deref_mut(),
                 GuestCall::EventV031(v031::to_wit_event_v031(&event)),
+            );
+        }
+    }
+
+    /// Deliver an API 0.4 extension event (`events-v04`) to its subscribed owning mod.
+    pub fn dispatch_event_v04(
+        &mut self,
+        event: crate::phase4b::EventV04,
+        game: Option<&mut Game<'_>>,
+    ) {
+        if !self.call_stack.is_empty() {
+            return;
+        }
+        let kind_bit = event.kind().bit();
+        let owner_mod = event.owner_mod_id();
+        let mut game = game;
+        for index in 0..self.mods.len() {
+            let Some(tier) = self.mods[index].gameplay.as_ref() else {
+                continue;
+            };
+            if tier.on_event_v04.is_none() {
+                continue;
+            }
+            let data = tier.store.data();
+            if data.api < ApiVersion::V04 || !data.permissions.contains("events") {
+                continue;
+            }
+            if data.id != owner_mod {
+                continue;
+            }
+            if (data.extensions.events_v04_mask & kind_bit) == 0 {
+                continue;
+            }
+            let _ = self.run_gameplay(
+                index,
+                game.as_deref_mut(),
+                GuestCall::EventV04(v04::to_wit_event_v04(&event)),
             );
         }
     }
@@ -3363,6 +3408,7 @@ struct Tier {
     on_event_v02: Option<TypedFunc<(v02::events_v02::EventV02,), ()>>,
     on_event_v03: Option<TypedFunc<(v03::events_v03::EventV03,), ()>>,
     on_event_v031: Option<TypedFunc<(v031::events_v031::ExtensionEvent,), ()>>,
+    on_event_v04: Option<v04::EventV04Func>,
     on_interop_call: Option<InteropCallFunc>,
     on_pre_damage: Option<
         TypedFunc<
@@ -3505,6 +3551,8 @@ mod phase3g_tests;
 mod phase3h_tests;
 #[cfg(test)]
 mod phase4a_tests;
+#[cfg(test)]
+mod phase4b_tests;
 #[cfg(test)]
 mod motion_bench_tests;
 
