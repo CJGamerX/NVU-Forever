@@ -2464,9 +2464,11 @@ pub struct Game<'a> {
     /// start them again from where they are now. Not saved.
     pub teleported: BTreeSet<FormId>,
     /// NVU-F local change 28: actors a movement group walks that a script's SetPos moved a
-    /// step (`functions::refs::NUDGE_REACH`), with where to, since the layer that moves
-    /// actors last took them ([`Game::take_nudged`]): it puts their characters there and
-    /// their walks go on. Not saved.
+    /// step (`functions::refs::NUDGE_REACH`) since the layer that moves actors last took
+    /// them ([`Game::take_nudged`]): it moves their characters as far and their walks go
+    /// on. NVU-F local change 31: kept as how far (x, y, z), the frame's steps summed, not
+    /// where to: the stored position lags the character a walk carries, and moving it to
+    /// that place pulled it back each frame. Not saved.
     pub nudged: BTreeMap<FormId, [f32; 3]>,
     /// Rotate: this frame's turn per reference (axis 0–2, degrees per second); the last
     /// call of the frame counts. Applied at the end of [`Game::tick`]. Not saved.

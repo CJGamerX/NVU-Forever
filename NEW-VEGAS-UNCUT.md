@@ -3,9 +3,9 @@
 > **Unofficial.** This fork is not made or supported by the NVForever project or by the
 > authors of the mods in the list. Please do not take its bugs to them.
 
-**Status: thirty local engine changes; builds on Linux and, cross-compiled, for Windows; not
-yet played through.** This branch is NVForever upstream `main` at commit `82dd533`
-(2026-12-13, the nightly, version 0.9.2) plus the changes in
+**Status: thirty-one local engine changes; builds on Linux and, cross-compiled, for
+Windows; not yet played through.** This branch is NVForever upstream `main` at commit
+`82dd533` (2026-12-13, the nightly, version 0.9.2) plus the changes in
 [`LOCAL-CHANGES.md`](docs/new-vegas-uncut/LOCAL-CHANGES.md) and the files listed below.
 All 349 loadable plugins of the list load (upstream stops at 255), and all 2,025 of their
 script units that use the extenders compile from source. What is still open is listed in

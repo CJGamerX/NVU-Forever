@@ -5,7 +5,17 @@
 //!   the ground) to where it lands [observed: the capture `sw_fall_breath` measured the
 //!   height from the start feet to the landing feet, physics.md §6.6]. A character put
 //!   somewhere else while in the air (a teleport, a `SetPos`) falls from where it was put
-//!   [design: the capture's falls started from `SetPos`].
+//!   [design: the capture's falls started from `SetPos`]. A script's small `SetPos` step
+//!   of an actor its walk carries counts so too (NVU-F local change 31,
+//!   `PhysState::nudge_npc`).
+//! - **Gravity** (NVU-F local change 31). Each part of a fall counts its height times the
+//!   gravity multiplier the character fell with (SetActorGravityMult's, a code mod's
+//!   gravity layer): a fall at a fifth of the world's gravity counts a fifth of its
+//!   height, as the fall at full gravity that lands as fast [hypothesis: the original
+//!   measures the fall by how fast it lands, or as if; owner report 2026-12-15: in the
+//!   original Um Mounts III's giant cazador, which glides at 0.2, came down gradually and
+//!   lived, where here it died of a fall counted from the top of its flight, 2362 units
+//!   (play log of 2026-12-15)]. At a multiplier of 1, the height alone, as before.
 //! - **Damage.** `fJumpFallHeightMult × (h − fJumpFallHeightMin)^fJumpFallHeightExponent`
 //!   health for a fall of `h` units above the minimum, nothing below it [observed: the
 //!   capture's three land falls (695.6, 1495.4, 2995.3 units: 46.7, 1858.6, 9419.6 health)
@@ -71,6 +81,10 @@ pub const HARD_LANDING_LIGHT: &str = "FSTLandHardLight";
 /// fall [design].
 const PLACED_JUMP: f32 = 50.0;
 
+/// NVU-F local change 31: the least drop whose count at less than full gravity the log
+/// tells [design: a hop or a bump run over at low gravity is not worth a line].
+const EASED_NOTE: f32 = 100.0;
+
 /// The fall damage settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FallRules {
@@ -110,6 +124,10 @@ struct Airborne {
     apex: f32,
     last: f32,
     seconds: f32,
+    /// NVU-F local change 31: how much of the height fallen from `apex` does not count,
+    /// fallen at less than the world's gravity: each step's drop times (1 − its gravity
+    /// multiplier), a rise taking off as much (module notes). 0 at full gravity.
+    eased: f32,
 }
 
 /// The falls in progress, by character.
@@ -163,6 +181,14 @@ impl Falls {
     /// One physics step of character `id`. A ground contact ends the tracked fall
     /// and returns its height and airborne seconds.
     pub fn step(&mut self, id: u32, start_z: f32, s: &CharacterStep, dt: f32) -> Option<(f32, f32)> {
+        self.step_under(id, start_z, s, dt, 1.0)
+    }
+
+    /// NVU-F local change 31: [`Falls::step`] of a character that falls with `gravity`
+    /// times the world's gravity (its gravity multiplier): the height it returns counts
+    /// each part of the fall at the multiplier it was fallen at (module notes). At 1, the
+    /// height alone, as [`Falls::step`].
+    pub fn step_under(&mut self, id: u32, start_z: f32, s: &CharacterStep, dt: f32, gravity: f32) -> Option<(f32, f32)> {
         // The loaded save's fall top goes with the player's first step after the load.
         let loaded = if self.player == Some(id) { self.loaded_top.take() } else { None };
         if s.swimming {
@@ -170,21 +196,45 @@ impl Falls {
             return None;
         }
         let end = s.feet[2];
+        // This step's share of the height that does not count (none at full gravity).
+        let eased = if gravity.is_finite() && gravity != 1.0 { (1.0 - gravity) * (start_z - end) } else { 0.0 };
         if s.grounded {
             let fall = self.open.remove(&id);
             return s.landed_speed.and(fall).map(|fall| {
                 let placed = (start_z - fall.last).abs() > PLACED_JUMP;
-                let apex = if placed { start_z } else { fall.apex.max(start_z) };
-                let height = (apex.max(loaded.unwrap_or(f32::MIN)) - end).max(0.0);
+                let (apex, eased) = if placed || start_z > fall.apex { (start_z, eased) } else { (fall.apex, fall.eased + eased) };
+                let (top, eased) = match loaded {
+                    Some(l) if l > apex => (l, 0.0),
+                    _ => (apex, eased),
+                };
+                let height = (top - end - eased).max(0.0);
+                if eased != 0.0 && top - end >= EASED_NOTE {
+                    info!("falls: character {id:08X} came down {:.0} units from the top of its fall, not all at the world's gravity (its multiplier {gravity:.2} at the landing): counts as {height:.0}", top - end);
+                }
                 (height, if placed { 0.0 } else { fall.seconds })
             });
         }
-        let fall = self.open.entry(id).or_insert(Airborne { apex: start_z, last: start_z, seconds: 0.0 });
+        let fall = self.open.entry(id).or_insert(Airborne { apex: start_z, last: start_z, seconds: 0.0, eased: 0.0 });
         if (start_z - fall.last).abs() > PLACED_JUMP {
             fall.apex = start_z;
             fall.seconds = 0.0;
+            fall.eased = 0.0;
         }
-        fall.apex = fall.apex.max(start_z).max(end).max(loaded.unwrap_or(f32::MIN));
+        let top = fall.apex.max(start_z).max(end);
+        fall.eased = if end >= top {
+            // At the top of its fall now.
+            0.0
+        } else if start_z > fall.apex {
+            // Its fall is from where this step began.
+            eased
+        } else {
+            fall.eased + eased
+        };
+        fall.apex = top;
+        if let Some(l) = loaded.filter(|&l| l > top) {
+            fall.apex = l;
+            fall.eased = 0.0;
+        }
         fall.last = end;
         fall.seconds += dt;
         None
@@ -206,6 +256,7 @@ impl Falls {
         let id = if actor == FormId::PLAYER_REF { self.player } else { Some(actor.0) };
         if let Some(e) = id.and_then(|id| self.open.get_mut(&id)) {
             e.apex = e.last;
+            e.eased = 0.0;
         }
     }
 
@@ -471,6 +522,53 @@ mod tests {
         f.step(14, 80.0, &step(0.0, true, Some(10.0), false), DT);
         f.step(14, 100.0, &step(90.0, false, None, false), DT);
         assert_eq!(f.player_top(), Some(100.0));
+    }
+
+    /// NVU-F local change 31: each part of a fall counts its height times the gravity
+    /// multiplier it was fallen at (module notes).
+    #[test]
+    fn a_fall_counts_at_the_gravity_it_was_fallen_at() {
+        // From `from` down to the ground at 0 in steps of 100, at `gravity`: the height counted.
+        fn glide(f: &mut Falls, id: u32, from: f32, gravity: f32) -> f32 {
+            let mut z = from;
+            while z - 100.0 > 0.0 {
+                assert_eq!(f.step_under(id, z, &step(z - 100.0, false, None, false), DT, gravity), None);
+                z -= 100.0;
+            }
+            f.step_under(id, z, &step(0.0, true, Some(800.0), false), DT, gravity).expect("landed").0
+        }
+        let mut f = Falls::default();
+        // The giant cazador's glide at 0.2 from the top of its flight (play log of 2026-12-15).
+        let h = glide(&mut f, 1, 2362.0, 0.2);
+        assert!((h - 472.4).abs() < 1e-2, "{h}");
+        // At full gravity: the height, as before.
+        assert_eq!(glide(&mut f, 2, 2362.0, 1.0), 2362.0);
+        // Half at 0.2, half at 1: 200 + 1000.
+        for z in [2000.0, 1900.0, 1800.0, 1700.0, 1600.0, 1500.0, 1400.0, 1300.0, 1200.0, 1100.0] {
+            f.step_under(3, z, &step(z - 100.0, false, None, false), DT, 0.2);
+        }
+        let h = glide(&mut f, 3, 1000.0, 1.0);
+        assert!((h - 1200.0).abs() < 1e-2, "{h}");
+        // Up from 100 to 600 at 0.2, then down: from the top, a fifth of 600.
+        for z in [100.0, 200.0, 300.0, 400.0, 500.0] {
+            f.step_under(4, z, &step(z + 100.0, false, None, false), DT, 0.2);
+        }
+        let h = glide(&mut f, 4, 600.0, 0.2);
+        assert!((h - 120.0).abs() < 1e-2, "{h}");
+        // ResetFallTime at 500, falling on at full gravity: 500.
+        for z in [1000.0, 900.0, 800.0, 700.0, 600.0] {
+            f.step_under(5, z, &step(z - 100.0, false, None, false), DT, 0.2);
+        }
+        f.reset(FormId(5));
+        let h = glide(&mut f, 5, 500.0, 1.0);
+        assert!((h - 500.0).abs() < 1e-2, "{h}");
+        // Put at 700 in mid-air: a fifth of 700.
+        f.step_under(6, 3000.0, &step(2900.0, false, None, false), DT, 0.2);
+        let h = glide(&mut f, 6, 700.0, 0.2);
+        assert!((h - 140.0).abs() < 1e-2, "{h}");
+        // Twice the gravity: twice the height.
+        let h = glide(&mut f, 7, 400.0, 2.0);
+        assert!((h - 800.0).abs() < 1e-2, "{h}");
     }
 
     #[test]

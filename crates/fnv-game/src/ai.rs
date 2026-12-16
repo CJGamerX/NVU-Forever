@@ -889,7 +889,7 @@ impl<'a> Game<'a> {
     }
 
     /// NVU-F local change 28: the actors a script's SetPos moved a step while a movement
-    /// group walks them, and where to, since the last call ([`Game::nudged`]).
+    /// group walks them, and how far (change 31), since the last call ([`Game::nudged`]).
     pub fn take_nudged(&mut self) -> BTreeMap<FormId, [f32; 3]> {
         std::mem::take(&mut self.nudged)
     }

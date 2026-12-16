@@ -1487,7 +1487,9 @@ struct Core {
     unstuck: HashMap<u32, Unstuck>,
     /// NVU-F local change 28: the actors a script's SetPos moved a step last frame
     /// (`take_moved`), so the log tells when such steps begin and end, not each one.
-    nudging: HashSet<u32>,
+    /// NVU-F local change 31: with how far the steps have moved each since they began,
+    /// and in how many frames.
+    nudging: HashMap<u32, ([f32; 3], u32)>,
     skip_until: HashMap<u32, Skip>,
     hopped: HashMap<u32, (usize, usize)>,
     barred: HashMap<u32, u32>,
@@ -2069,7 +2071,7 @@ impl Residents {
             clock_text: String::new(),
             counts: [0; 4],
             unstuck: HashMap::new(),
-            nudging: HashSet::new(),
+            nudging: HashMap::new(),
             skip_until: HashMap::new(),
             hopped: HashMap::new(),
             barred: HashMap::new(),
@@ -2666,27 +2668,27 @@ impl Core {
     }
 
     /// NVU-F local change 28: the actors a script's SetPos moved a step this frame while a
-    /// movement group walks them (`fnv_game::Game::nudged`): each one's character goes
-    /// there and its walk goes on (`PhysState::nudge_npc`), its AI left as it is. One also
-    /// put somewhere (MoveTo) this frame started again from there in `take_moved`, so its
-    /// character is gone and its step is dropped. Um Mounts III's giant cazador climbs so.
-    fn take_nudged(&mut self, game: &mut Game, phys: Option<&mut PhysState>) {
+    /// movement group walks them (`fnv_game::Game::nudged`): each one's character moves as
+    /// far (change 31) and its walk goes on (`PhysState::nudge_npc`), its AI left as it is,
+    /// its fall measured from there in `falls` (change 31). One also put somewhere (MoveTo)
+    /// this frame started again from there in `take_moved`, so its character is gone and
+    /// its step is dropped. Um Mounts III's giant cazador climbs so.
+    fn take_nudged(&mut self, game: &mut Game, phys: Option<&mut PhysState>, mut falls: Option<&mut nvf_play::falls::Falls>) {
         let nudged = game.take_nudged();
         let Some(p) = phys else { return };
-        let mut now = HashSet::new();
-        for (id, to) in nudged {
-            if !p.nudge_npc(id.0, to) {
-                continue;
-            }
-            now.insert(id.0);
-            if !self.nudging.contains(&id.0) {
+        let mut now = HashMap::new();
+        for (id, by) in nudged {
+            let Some(to) = p.nudge_npc(id.0, by, falls.as_deref_mut()) else { continue };
+            let (moved, frames) = self.nudging.get(&id.0).copied().unwrap_or(([0.0; 3], 0));
+            now.insert(id.0, ([moved[0] + by[0], moved[1] + by[1], moved[2] + by[2]], frames + 1));
+            if frames == 0 {
                 let label = self.list.iter().find(|r| r.actor == id).map_or_else(|| id.to_string(), |r| r.label.clone());
-                info!("ai [{}] {label}: moved a step by a script (SetPos) to ({:.0}, {:.0}, {:.0}) while a movement group walks it: its character goes there, its walk goes on", self.clock_text, to[0], to[1], to[2]);
+                info!("ai [{}] {label}: moved a step by a script (SetPos) by ({:+.1}, {:+.1}, {:+.1}) to ({:.0}, {:.0}, {:.0}) while a movement group walks it: its character moves as far, its walk goes on, its fall counts from there", self.clock_text, by[0], by[1], by[2], to[0], to[1], to[2]);
             }
         }
-        for id in self.nudging.difference(&now) {
+        for (id, (moved, frames)) in self.nudging.iter().filter(|(id, _)| !now.contains_key(id)) {
             let label = self.list.iter().find(|r| r.actor.0 == *id).map_or_else(|| format!("{id:08X}"), |r| r.label.clone());
-            info!("ai [{}] {label}: no more steps by a script", self.clock_text);
+            info!("ai [{}] {label}: no more steps by a script: {frames} frame(s) of them moved it ({:+.0}, {:+.0}, {:+.0}) in all", self.clock_text, moved[0], moved[1], moved[2]);
         }
         self.nudging = now;
     }
@@ -4518,6 +4520,8 @@ type PlayState<'w> = (
     Option<ResMut<'w, nvf_play::sim::SimState>>,
     Option<ResMut<'w, PhysState>>,
     Option<ResMut<'w, ActorBlocks>>,
+    // NVU-F local change 31: a script's step of an actor measures its fall from there.
+    Option<ResMut<'w, nvf_play::falls::Falls>>,
 );
 
 /// Who is on furniture, the hours passed in the Wait menu, who plays a hit reaction, and
@@ -4589,7 +4593,7 @@ pub fn drive(
     roots: Query<(Entity, &RefVisual, &ChildOf)>,
     mut actors: Query<(&mut Transform, Option<&mut Locomotion>), Without<OnFurniture>>,
     mut doors: ResMut<nvf_play::doors::Doors>,
-    (script, mut sim, mut phys, mut blocks): PlayState,
+    (script, mut sim, mut phys, mut blocks, mut falls): PlayState,
     (seated, hours, flinches, fighters, idle_holds, mut refusals, stances): Held,
     (mut door_fades, mut door_sounds, mut travel, mut knocks, trips, mut screen, asked): Moves,
 ) {
@@ -4698,7 +4702,7 @@ pub fn drive(
             }
             res.core.check_rooted(game, &world, &models.data, actor_world.as_deref());
             res.core.take_moved(game, all, &nav.graph, None);
-            res.core.take_nudged(game, None);
+            res.core.take_nudged(game, None, None);
             if all {
                 res.core.take_placed_elsewhere(game);
                 res.core.take_bound_here(game);
@@ -4730,7 +4734,7 @@ pub fn drive(
             }
             let remote = res.remote.as_ref();
             let core = &mut res.core;
-            let (phys, blocks) = (phys.as_deref_mut(), blocks.as_deref_mut());
+            let (phys, blocks, falls) = (phys.as_deref_mut(), blocks.as_deref_mut(), falls.as_deref_mut());
             let (world_ref, streamer_ref) = (&*world, &*streamer);
             let (assets, actors_ref) = (&models.data, actor_world.as_deref());
             nvf_play::script::with_world(rt, sim, |rt| {
@@ -4740,7 +4744,7 @@ pub fn drive(
                 let mut phys = phys;
                 let span = info_span!("ai::take_moved").entered();
                 core.take_moved(&mut rt.game, all, &nav.graph, phys.as_deref_mut());
-                core.take_nudged(&mut rt.game, phys.as_deref_mut());
+                core.take_nudged(&mut rt.game, phys.as_deref_mut(), falls);
                 drop(span);
                 if all {
                     core.take_placed_elsewhere(&rt.game);

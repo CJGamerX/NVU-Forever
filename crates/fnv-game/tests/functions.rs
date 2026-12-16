@@ -1968,16 +1968,33 @@ fn script_function_audit_fixes() {
     call(&mut g, 0x1009, Some(ADULT_REF), &[ax('Z'), n(50.0)]);
     assert!(!g.teleported.contains(&adult), "a walking actor's turn is its walk's");
     assert!((g.world.get(adult).unwrap().rot[2] - 50f32.to_radians()).abs() < 1e-5);
-    // NVU-F local change 28: a SetPos that moves it a step puts its character there and
+    // NVU-F local change 28: a SetPos that moves it a step moves its character as far and
     // its walk goes on (`Game::nudged`); a longer one starts it again, as before.
+    // NVU-F local change 31: kept as how far, not where to; a frame's steps add up.
+    let close = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-3);
     let at = g.world.get(adult).unwrap().pos;
     call(&mut g, 0x1007, Some(ADULT_REF), &[ax('Z'), n(f64::from(at[2]) + 2.0)]);
     assert!(!g.teleported.contains(&adult), "a walking actor's step up is its walk's");
-    let to = g.take_nudged().remove(&adult).expect("nudged");
-    assert!((to[0] - at[0]).abs() < 1e-3 && (to[1] - at[1]).abs() < 1e-3 && (to[2] - at[2] - 2.0).abs() < 1e-3, "{to:?} from {at:?}");
+    let by = g.take_nudged().remove(&adult).expect("nudged");
+    assert!(close(by, [0.0, 0.0, 2.0]), "how far, not where to: {by:?}");
+    call(&mut g, 0x1007, Some(ADULT_REF), &[ax('Z'), n(f64::from(at[2]) + 4.0)]);
+    call(&mut g, 0x1007, Some(ADULT_REF), &[ax('X'), n(f64::from(at[0]) - 3.0)]);
+    let by = g.take_nudged().remove(&adult).expect("nudged");
+    assert!(close(by, [-3.0, 0.0, 2.0]), "a frame's steps add up: {by:?}");
+    assert!(!g.teleported.contains(&adult));
+    // Twenty steps of 3 untaken (60) are steps; one more of 5 takes them past the reach (65).
+    for k in 0..21 {
+        let z = g.world.get(adult).unwrap().pos[2];
+        call(&mut g, 0x1007, Some(ADULT_REF), &[ax('Z'), n(f64::from(z) + if k < 20 { 3.0 } else { 5.0 })]);
+        assert_eq!(g.teleported.contains(&adult), k == 20, "steps past the reach untaken are a move: {k}");
+    }
+    assert!(g.take_nudged().is_empty());
+    g.teleported.clear();
+    let at = g.world.get(adult).unwrap().pos;
+    call(&mut g, 0x1007, Some(ADULT_REF), &[ax('Z'), n(f64::from(at[2]) + 2.0)]);
     call(&mut g, 0x1007, Some(ADULT_REF), &[ax('Y'), n(f64::from(at[1]) + 500.0)]);
     assert!(g.teleported.contains(&adult), "a SetPos far off still starts it again");
-    assert!(g.take_nudged().is_empty());
+    assert!(g.take_nudged().is_empty(), "and its step goes with it");
     g.anims.set_script_move(adult, None);
     call(&mut g, 0x1009, Some(ACTI_REF), &[ax('Z'), n(90.0)]);
     assert!(g.turned.contains(&FormId(ACTI_REF)));

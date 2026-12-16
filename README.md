@@ -1,6 +1,6 @@
 # NVU-Forever: New Vegas Uncut Forever
 
-This is a fork of [LootJunkieAzza/NVForever](https://github.com/LootJunkieAzza/NVForever), based on its nightly `82dd533` (branch `new-vegas-uncut-nightly`). It adds 30 engine changes so that the code mods of a 344-plugin Mod Organizer 2 mod list run. Each change fixes something a real mod in that list hit, found either headless or in play. The changes are offered upstream in [draft PR #8182](https://github.com/LootJunkieAzza/NVForever/pull/8182).
+This is a fork of [LootJunkieAzza/NVForever](https://github.com/LootJunkieAzza/NVForever), based on its nightly `82dd533` (branch `new-vegas-uncut-nightly`). It adds 31 engine changes so that the code mods of a 344-plugin Mod Organizer 2 mod list run. Each change fixes something a real mod in that list hit, found either headless or in play. The changes are offered upstream in [draft PR #8182](https://github.com/LootJunkieAzza/NVForever/pull/8182).
 
 Every change is written up in [docs/new-vegas-uncut/LOCAL-CHANGES.md](docs/new-vegas-uncut/LOCAL-CHANGES.md): what it does, why, the evidence (tagged [documented], [observed], [hypothesis] or [design]), how it was checked, and the mutation checks. [docs/new-vegas-uncut/CODE-MODS.md](docs/new-vegas-uncut/CODE-MODS.md) lists which mod each change serves and what still doesn't work. In the code, each change is marked with an `NVU-F local change N` comment.
 
@@ -58,21 +58,22 @@ B42 fires a fan of short "rays" with FireWeapon from a hidden marker at the play
 - **26.** An NPC's or creature's node is placed in the world counting its position once, which fixes `SynchronizePosition` to an actor's node. A player kept at a living actor's node is treated as riding it. A vendor sells from a stash another plugin gave it (Chet selling the mount deeds).
 - **27.** The game decides "the player rides this actor" in its own tick, because the engine asks later, when only a stand-in world without script-made references is in place. Every bought mount is such a reference, so each step forward had become a dismount followed by a travel behind a loading screen. The rider is now also carried from the mount's physics character. This covers all four Um Mounts mounts (mole rat, bighorner, giant ant, giant cazador), and the carry fix covers Illyism's too.
 - **28.** A script's SetPos that moves a walking mount a step (64 units or less) moves its physics character, and its walk goes on. Before, each one restarted the mount's AI, so a giant cazador held at B shook in place. `SetActorGravityMult` now changes how an actor falls. Together they let the giant cazador fly: running sets its gravity to 0.2, and holding B lifts it 2 units a frame.
+- **31.** That step now moves the mount's character *by* the step. Before, it moved it to where the script put the mount, which lags up to a frame behind, so each step took back the frame's run and the cazador rose straight up in jerks; now it climbs as it runs. A step also restarts the mount's fall, and a fall counts at the gravity it was fallen at: the cazador's glide at 0.2 lands as a fall of a fifth of its height. Before, a landing was counted from the top of the whole flight and killed it.
 
-## Checks (after change 30)
+## Checks (after change 31)
 - `fnv-game`: all 35 test binaries pass, 3,129 tests (4 ignored).
-- `nvf-play`: the `phys::`, `player::`, `ride::`, `dropped::`, `script_events::` and `menu::model::` tests pass, 263 of them (1 ignored).
+- `nvf-play`: the `falls::`, `phys::`, `player::`, `save::`, `ride::`, `dropped::`, `script_events::` and `menu::model::` tests pass, 319 of them (4 ignored), with change 31's three new tests and the one it changed.
 - `nvforever`: the `furniture::` tests pass, 11 of them, with change 30's new test, which runs the furniture system itself.
 - Mutation checks: with each new fix taken out, its test fails. Change 29 has no test of its own; see LOCAL-CHANGES.md.
 - Clippy is clean at the root and in `engine/`, apart from the vendored `gilrs`'s two deprecation warnings.
-- Played on Windows under Proton for changes up to 29. The cazador flies ("a little wonky"); the bed unfolds and Pick up works. Change 30 hasn't been played yet.
+- Played on Windows under Proton for changes up to 30. The Portable Bed works: it unfolds, Sleep works, and Pick up gives it back. The cazador flew, but climbed straight up in jerks, and a landing killed it; change 31 is meant to fix both and hasn't been played yet.
 
 ## Clean-room
 No xNVSE, JIP LN or JohnnyGuitar source was used, and no game executable was read. Mod behaviour comes from `fnvtool` decompiles of the plugins and from NVForever's own play logs.
 
 ## Still open
-- Not yet played: Sleep on a Portable Bed set down (change 30).
-- The giant cazador's flight is "a little wonky". What looks wrong is not yet known.
+- Not yet played: change 31, the giant cazador's climb and landing.
+- Under bloatfly fire the giant cazador loses far more health than the hits the log shows (0.7 each), and after the first hit its maximum reads 59 where its record says 800.
 - The rest of what is open is in [CODE-MODS.md](docs/new-vegas-uncut/CODE-MODS.md).
 
 ---

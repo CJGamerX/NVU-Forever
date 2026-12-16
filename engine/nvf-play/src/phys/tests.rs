@@ -1680,10 +1680,11 @@ fn a_panic_building_smoothed_terrain_falls_back_to_the_stored_grid_6655() {
     assert!(surface.expect("a surface").side() > SIDE && terrain.is_some());
 }
 
-/// NVU-F local change 28: a script's SetPos step of an actor a movement group walks puts its
-/// character there: its fall starts again from there, its walk goes on at the pace it had,
-/// and it is drawn from there (fnv-game `Game::nudged`; Um Mounts III's giant cazador
-/// climbs 2 units a frame so).
+/// NVU-F local change 28: a script's SetPos step of an actor a movement group walks moves
+/// its character: its fall starts again from there, its walk goes on at the pace it had
+/// (fnv-game `Game::nudged`; Um Mounts III's giant cazador climbs 2 units a frame so).
+/// NVU-F local change 31: moved by the step from where it is, drawn on from where it was
+/// drawn, and its fall measured from there by the fall tracker too.
 #[test]
 fn a_scripts_step_moves_an_actors_character_and_keeps_its_walk() {
     let mut phys = PhysState { world: fnv_phys::PhysWorld::new(fnv_phys::PhysParams { dt: 1.0 / 60.0, ..Default::default() }), ..Default::default() };
@@ -1691,20 +1692,30 @@ fn a_scripts_step_moves_an_actors_character_and_keeps_its_walk() {
     let ch = phys.world.add_character(id, fnv_phys::CharacterParams::default(), [100.0, 200.0, 5000.0]);
     let body = NpcBody { prev_feet: ch.feet, standing_height: ch.params.height, ch, velocity: [0.0, 300.0], jump: false, sink: 0.0, lift: Default::default(), sneak_crouch: false };
     phys.npcs.insert(id, body);
-    // In the air, running north and falling.
+    // In the air, running north and falling: its last step came 5 units north.
     let b = phys.npcs.get_mut(&id).unwrap();
     b.ch.velocity = [0.0, 300.0];
     b.ch.air_full = true;
     b.ch.vertical_speed = -80.0;
+    b.prev_feet = [100.0, 195.0, 5001.0];
+    // Its fall so far is from 9000 (the top of a flight).
+    let mut falls = crate::falls::Falls::default();
+    let air = |z: f32| fnv_phys::character::CharacterStep { feet: [0.0, 0.0, z], grounded: false, sliding: false, landed_speed: None, jump_started: false, gap: 0.0, swimming: false, touched: Vec::new() };
+    assert_eq!(falls.step(id, 9000.0, &air(5001.0), 1.0 / 60.0), None);
     let up = [100.0, 200.0, 5002.0];
-    assert!(phys.nudge_npc(id, up));
+    assert_eq!(phys.nudge_npc(id, [0.0, 0.0, 2.0], Some(&mut falls)), Some(up));
     let b = &phys.npcs[&id];
-    assert_eq!(b.ch.feet, up);
-    assert_eq!(b.prev_feet, up, "drawn from there, not slid there");
+    assert_eq!(b.ch.feet, up, "moved by the step from where it is");
+    assert_eq!(b.prev_feet, [100.0, 195.0, 5003.0], "drawn on from where it was drawn, as far moved");
     assert_eq!(b.ch.vertical_speed, 0.0, "its fall starts again from there");
     assert_eq!(b.ch.velocity, [0.0, 300.0], "its pace is kept");
     assert!(b.ch.air_full, "in the air it keeps its full pace");
     assert_eq!(b.velocity, [0.0, 300.0], "its walk goes on");
+    // Its landing counts from where the step put it, not from the top of the flight.
+    let landed = fnv_phys::character::CharacterStep { grounded: true, landed_speed: Some(100.0), ..air(4500.0) };
+    assert_eq!(falls.step(id, 5002.0, &air(5000.0), 1.0 / 60.0), None);
+    let (height, _) = falls.step(id, 5000.0, &landed, 1.0 / 60.0).expect("landed");
+    assert!((height - 502.0).abs() < 1e-3, "{height}");
     // The next step carries it on north from there.
     let (feet, step) = {
         let b = phys.npcs.get_mut(&id).unwrap();
@@ -1714,5 +1725,37 @@ fn a_scripts_step_moves_an_actors_character_and_keeps_its_walk() {
     };
     assert!(feet[1] > up[1] + 4.0, "{feet:?} after {step:?}");
     // No character: nothing to move.
-    assert!(!phys.nudge_npc(0x0100_0ADD, up));
+    assert_eq!(phys.nudge_npc(0x0100_0ADD, [0.0, 0.0, 2.0], None), None);
+}
+
+/// NVU-F local change 31: a script's step up each frame of an actor its walk carries ahead
+/// climbs ahead: it goes on as far ahead as without the steps, and up by them (the giant
+/// cazador's take-off, an upward arc in the original). Change 28 put it where the script
+/// put the actor, whose stored position lags its character a step: back each frame.
+#[test]
+fn a_scripts_steps_up_each_frame_climb_ahead() {
+    let mut phys = PhysState { world: fnv_phys::PhysWorld::new(fnv_phys::PhysParams { dt: 1.0 / 60.0, ..Default::default() }), ..Default::default() };
+    let (climber, glider) = (0xFF00_00BE, 0xFF00_00BF);
+    for (id, x) in [(climber, 0.0), (glider, 2000.0)] {
+        let mut ch = phys.world.add_character(id, fnv_phys::CharacterParams::default(), [x, 0.0, 5000.0]);
+        crate::player::actor_gravity(&mut ch, Some(0.2));
+        ch.velocity = [0.0, 1909.0];
+        ch.air_full = true;
+        let body = NpcBody { prev_feet: ch.feet, standing_height: ch.params.height, ch, velocity: [0.0, 1909.0], jump: false, sink: 0.0, lift: Default::default(), sneak_crouch: false };
+        phys.npcs.insert(id, body);
+    }
+    for _ in 0..60 {
+        for id in [climber, glider] {
+            let b = phys.npcs.get_mut(&id).unwrap();
+            b.prev_feet = b.ch.feet;
+            let input = CharacterInput { velocity: b.velocity, ..Default::default() };
+            phys.world.move_character(&mut b.ch, input);
+        }
+        phys.world.step();
+        assert!(phys.nudge_npc(climber, [0.0, 0.0, 2.0], None).is_some());
+    }
+    let (c, g) = (phys.npcs[&climber].ch.feet, phys.npcs[&glider].ch.feet);
+    assert!(g[1] > 1500.0, "the walk carries it ahead: {g:?}");
+    assert!((c[1] - g[1]).abs() < 1.0, "as far ahead with the steps as without: {c:?} {g:?}");
+    assert!(c[2] - g[2] > 100.0 && c[2] > 5100.0, "and up by them: {c:?} {g:?}");
 }

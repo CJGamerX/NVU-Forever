@@ -2238,11 +2238,12 @@ fn step(
         if let Some(speed) = s.landed_speed {
             landed.write(crate::rumble::Landed { speed });
         }
-        // A fall's damage (`crate::falls`).
+        // A fall's damage (`crate::falls`), at the gravity it falls with (NVU-F local change 31).
         if let Some(f) = falls.as_deref_mut() {
             f.note_player(c.id);
         }
-        if let Some((height, air_time)) = falls.as_deref_mut().and_then(|f| f.step(c.id, p.prev_feet[2], &s, dt)) {
+        let gravity = c.modifiers.effective_gravity_scale();
+        if let Some((height, air_time)) = falls.as_deref_mut().and_then(|f| f.step_under(c.id, p.prev_feet[2], &s, dt, gravity)) {
             fell.write(crate::falls::Fell { actor: FormId::PLAYER_REF, height, air_time, feet: s.feet });
         }
         // Pushed and held by something: the actors walk round the player for a while.
@@ -2323,7 +2324,9 @@ fn move_npcs(
         record_p2b_step(p2b_hooks.as_deref_mut(), FormId(id), dt, &b.ch, &s);
         let (f, from) = (b.ch.feet, b.prev_feet);
         b.lift.step(f[2] - from[2], (f[0] - from[0]).hypot(f[1] - from[1]), was_footing && crate::phys::step_lift::footing(&b.ch), dt);
-        if let Some((height, air_time)) = falls.as_deref_mut().and_then(|f| f.step(id, b.prev_feet[2], &s, dt)) {
+        // NVU-F local change 31: at the gravity it falls with.
+        let gravity = b.ch.modifiers.effective_gravity_scale();
+        if let Some((height, air_time)) = falls.as_deref_mut().and_then(|f| f.step_under(id, b.prev_feet[2], &s, dt, gravity)) {
             fell.write(crate::falls::Fell { actor: FormId(id), height, air_time, feet: s.feet });
         }
     }
@@ -3466,5 +3469,51 @@ mod tests {
         s.rt.as_mut().unwrap().game.gaps.gravity.insert(FormId(cazador), 1.0);
         app.world_mut().run_system_once(sync_actor_gravity).unwrap();
         assert!(app.world().resource::<PhysState>().npcs[&cazador].ch.modifiers.gravity_scale.is_empty(), "1 again: off");
+    }
+
+    /// NVU-F local change 31: an actor that falls at a fifth of the world's gravity lands as
+    /// from a fifth of the height (its character's gravity multiplier reaches the fall
+    /// tracker); one at full gravity as from the whole height, as before.
+    #[test]
+    fn an_actor_falling_at_less_gravity_lands_as_from_less_height() {
+        use bevy::ecs::message::Messages;
+        ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::new);
+        let mut phys = PhysState::default();
+        phys.world = fnv_phys::PhysWorld::new(fnv_phys::PhysParams { dt: 1.0 / 60.0, ..Default::default() });
+        let side = fnv_world::land::SIDE;
+        phys.world.add_terrain((0, 0), &vec![0.0; side * side]);
+        let (light, plain, start) = (0x8000, 0x8001, 2000.0);
+        for (id, x, mult) in [(light, 256.0, Some(0.2)), (plain, 1024.0, None)] {
+            let mut ch = phys.world.add_character(id, fnv_phys::CharacterParams::default(), [x, 256.0, start]);
+            actor_gravity(&mut ch, mult);
+            let body = crate::phys::NpcBody { prev_feet: ch.feet, standing_height: ch.params.height, ch, velocity: [0.0; 2], jump: false, sink: 0.0, lift: Default::default(), sneak_crouch: false };
+            phys.npcs.insert(id, body);
+        }
+        phys.world.step();
+        let mut app = App::new();
+        app.insert_resource(phys).init_resource::<crate::falls::Falls>().add_message::<crate::falls::Fell>().add_message::<jump_event::JumpStarted>();
+        let movement = app.world_mut().register_system(
+            |mut phys: ResMut<PhysState>, mut falls: ResMut<crate::falls::Falls>, mut fell: MessageWriter<crate::falls::Fell>, mut jump_events: jump_event::JumpEvents| {
+                let dt = phys.world.params.dt;
+                let PhysState { world, npcs, .. } = &mut *phys;
+                let walking = vec![[0.0; 2]; npcs.len()];
+                move_npcs(world, npcs, walking, Some(&mut falls), &mut fell, None, dt, &mut jump_events);
+                world.step();
+            },
+        );
+        let mut landed = std::collections::HashMap::new();
+        for _ in 0..600 {
+            app.world_mut().run_system(movement).unwrap();
+            for e in app.world_mut().resource_mut::<Messages<crate::falls::Fell>>().drain() {
+                landed.insert(e.actor.0, (e.height, e.feet[2]));
+            }
+            if landed.len() == 2 {
+                break;
+            }
+        }
+        let ((h_light, z_light), (h_plain, z_plain)) = (landed[&light], landed[&plain]);
+        assert!(start - z_plain > 1900.0 && (h_plain - (start - z_plain)).abs() < 1e-3, "full gravity, the whole height: {h_plain} from {z_plain}");
+        let drop = start - z_light;
+        assert!(drop > 1900.0 && (h_light - 0.2 * drop).abs() < 0.5, "a fifth of the gravity, a fifth of the height: {h_light} of {drop}");
     }
 }

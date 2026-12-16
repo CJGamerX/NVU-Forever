@@ -1392,6 +1392,18 @@ wonky still". [observed: that play log]
 
 Which of these looked wonky is not yet known.
 
+**Played** again on 2026-12-15 (19:02). The owner: in the original, the cazador "flew
+diagonal upwards when pressing shift + b, it would take off in an upwards arc". Here it
+went "very jankily ... upwards one Z axis at a time and then go down from flight wayyyyy
+too fast", and "it rapidly descended to the point of killing the cazador". In the
+original it "gradually descended". Both are change 31. [observed: that play log]
+
+- It died of a landing: `falls: 0xFF000044 lands from 2362 units: 5720.2 fall damage,
+  29.1 dealt, health 0/59, dead`. The fall was counted from the highest point it had
+  reached since it last touched the ground, about 9,330, over climbs and glides; it landed
+  at about 6,970.
+- Its last climb had ended 1.6 seconds before the landing, about 300 units above it.
+
 **Known limits.**
 
 - The climb is the script's own: 2 units a frame, so it is faster at a higher frame rate
@@ -1522,13 +1534,151 @@ you sleep in a dropped bed still".
   when all 11 passed.
 - Clippy at the root and in `engine/`: clean, but for upstream's vendored `gilrs`.
 
+**Played** on 2026-12-15: it works. The owner: "I confirmed the portable bed is working
+now."
+
 **Known limits.**
 
-- Not yet played.
 - Past the bed's place, the plan takes the path that any bed takes: its furniture record,
   then its model's markers. The plugin's own bed took that path in the same session and
   slept [observed]. The bed set down is placed by the item's script from that plugin's
   records [hypothesis: the same checks pass for it].
+
+### 31. The giant cazador climbs ahead and glides down: a script's step moves by, and a fall counts its gravity
+
+**What.** Three parts, for Um Mounts III's giant cazador (change 28).
+
+1. **A script's step moves the actor's character by the step.** It used to move it to
+   where the SetPos put the actor. `fnv_game`'s `nudged` list now holds how far each step
+   moved the actor (x, y, z), with a frame's steps added up (`functions::refs`
+   `placed_by_script`). Steps that add up past the 64-unit reach before they are taken
+   count as a move, as one SetPos that far does. `nvf-play` `PhysState::nudge_npc` moves
+   the character that far from where it is:
+   - its pace and air state are kept, as before;
+   - its drawn start (its feet before the last physics step) moves as far, so it is
+     drawn on smoothly from where it was drawn.
+2. **A script's step measures the actor's fall from there.** `nudge_npc` now also
+   restarts the actor's fall in the fall tracker (`nvf_play::falls::Falls::forget`), as
+   for any character put somewhere in mid-air. Before, only its vertical speed started
+   again. The tracker counts a jump of more than 50 units as a placement, so a 2-unit step
+   was not one, and a landing counted from the top of the whole flight.
+3. **A fall counts at the gravity it was fallen at.** Each physics step of a fall adds its
+   drop times the character's gravity multiplier (`Falls::step_under`, from the player's
+   and the NPCs' steps in `player.rs`). A fall at 0.2 counts a fifth of its height. At 1
+   (every character without a multiplier), the height alone, exactly as before.
+
+nvforever (`residents.rs` `take_nudged`) passes the fall tracker to `nudge_npc`. Its log
+now gives each burst of steps' first step, as how far and to where, and at its end how far
+the steps moved the actor in all.
+
+**Why.** The owner's report on change 28, played on 2026-12-15: the climb went straight up
+in jerks, and the cazador came down too fast and died of the landing. In the original it
+took off in an upward arc and came down gradually (change 28, "Played" again).
+
+**Evidence.**
+
+- [observed: play log 2026-12-14 22:29] In a 4-second climb, the step went to
+  (-51398, -21432, 6738). At its death 4 seconds later, its character was at
+  (-51398, -21432, 6940), "walking at 1909 units/s": the same x and y. Between climbs it
+  covered about 1,590 units a second. In an 11-second climb it covered about 305 units in
+  all.
+- [observed: NVForever's own source] A movement group's walk stores the actor's position
+  from its character when the AI walks it (`fnv_ai` `carry.rs`, through `residents.rs`
+  `walk_by`); the physics steps then move the character on. So the script's GetPos read a
+  place up to a frame behind, and each frame's SetPos put the character back there.
+- [observed: the same log] Its glides fell as from rest at 0.2 of the world's gravity:
+  about 1,360 units in 4.5 seconds, against 1,384 predicted.
+- [observed: play log 2026-12-15 19:02] The landing that killed it was counted from the
+  highest point of its flight, over climbs and glides, 2,362 units above it (change 28,
+  "Played" again).
+- [observed: its decompiled script] B raises the cazador only while it runs (Shift and W),
+  so its run goes on under each step.
+- [design: physics.md §6.12, `falls.rs`'s module notes] A character put somewhere in
+  mid-air falls from there.
+- [hypothesis] The original measures a fall by how fast it lands, or as if. In the
+  original, the cazador glided down at 0.2 and lived (the owner's report). At full gravity
+  the two measures agree, so the measured falls (captures `sw_fall_breath` and `o6_00`)
+  still fit.
+
+**Checked.**
+
+- `fnv-game`, changed: `functions::script_function_audit_fixes`.
+  - A walking actor's SetPos 2 units up goes on the `nudged` list as (0, 0, 2), not as a
+    place.
+  - Two steps in one frame add up, to (-3, 0, 2).
+  - Twenty steps of 3 not yet taken are steps. One more of 5 takes them past the reach,
+    and it is a move.
+  - A SetPos 500 units off is a move, and the frame's step goes with it.
+  - All 35 test binaries pass, 3,129 tests (4 ignored).
+- `nvf-play`, changed:
+  `phys::tests::a_scripts_step_moves_an_actors_character_and_keeps_its_walk`. A character
+  in the air, running north, is moved 2 units up. Its fall so far began at 9000.
+  - Its feet are 2 units above where they were, and its drawn start 2 units above where it
+    was drawn.
+  - Its vertical speed is 0, and its pace and air state are kept.
+  - Its landing 500 units lower counts 502, from where the step put it.
+  - Its next step goes on north. An actor with no character is not moved.
+- `nvf-play`, new:
+  - `phys::tests::a_scripts_steps_up_each_frame_climb_ahead`. Two characters run north at
+    1,909 units a second in the air, at 0.2 gravity, for a second. One is stepped up 2
+    units each frame. It goes as far north as the other, within a unit, and ends over 100
+    units higher.
+  - `falls::tests::a_fall_counts_at_the_gravity_it_was_fallen_at`. The cazador's 2,362-unit
+    glide at 0.2 counts 472.4. At 1 it counts 2,362 exactly. Half at 0.2 and half at 1
+    counts 1,200. Up at 0.2 and then down counts a fifth from the top. ResetFallTime and a
+    placement in mid-air start the count again. At 2, it counts twice the height.
+  - `player::tests::an_actor_falling_at_less_gravity_lands_as_from_less_height`. Through
+    the NPCs' physics step (`move_npcs`), two actors fall 2,000 units onto terrain. The one
+    at 1 lands as from the whole height, and the one at 0.2 as from a fifth of it, within
+    half a unit.
+  - With the other `falls::`, `phys::`, `player::`, `save::`, `ride::`, `dropped::`,
+    `script_events::` and `menu::model::` tests: 319 passed (4 ignored).
+- Mutation checks. Each part was taken out, and a test then failed. Each crate was built
+  once, with each mutation switched on at run time:
+  - `fnv-game`: the step kept as where to, not how far; the reach checked on each step
+    alone, not on the steps added up; a move leaving the frame's step in place. Each fails
+    `script_function_audit_fixes`.
+  - `nvf-play`, `nudge_npc`: the character moved to the step, not by it (both `phys::`
+    tests fail); its drawn start put at its new feet, as before (the first fails); its fall
+    not started again (the first fails, its landing counting 4,500).
+  - `nvf-play`, `falls.rs`: no gravity in the count (the `falls::` test and the `player::`
+    one fail); the count not started again at a new top; ResetFallTime leaving it (the
+    `falls::` test fails).
+  - `nvf-play`, `player.rs`: the NPCs' steps passing 1 for the gravity (the `player::` test
+    fails).
+
+  With none switched on, all pass. The four files were then put back byte for byte as
+  they were when all passed. One line changed after that: the fall tracker's new log line
+  was limited to drops of 100 units or more (`EASED_NOTE`), which changes no count. The
+  tests above were then run again, and pass.
+- Clippy at the root and in `engine/`: clean, but for upstream's vendored `gilrs`. The
+  engine's run also checks `nvforever`, with `residents.rs`.
+
+`take_nudged` and the player's own step run only in the game, so they have no test of
+their own. The player's step passes its gravity to the fall tracker as the NPCs' step does;
+the `player::` test covers the NPCs' line, not the player's.
+
+**Known limits.**
+
+- Not yet played.
+- The climb stays the script's: 2 units a frame. At the 38 frames a second of the 22:29
+  log, it rises about 76 units a second while it runs about 1,909 ahead, a climb of about
+  2 degrees. The original's frame rate set its own climb.
+- Letting go of Shift or W in the air still sets the multiplier back to 1, by the script's
+  rule. The cazador then falls at full speed, and a long fall at full gravity still hurts
+  or kills it.
+- A long glide still hurts. From about 3,000 units up at 0.2, the fall counts 600, where
+  damage starts. From about 5,000 it counts 1,000, about 495 damage of its 800.
+- Its health, open [observed: both play logs]. Under bloatfly fire it loses far more than
+  the hits the log shows, 0.7 each:
+  - 19:02: the HUD read 97 % (775 of 800) 7 seconds before the first bloatfly opened fire.
+    The first hit, 2.4 seconds after, left 29.
+  - 22:29 (back from an autosave): the first hit, 2.5 seconds after they opened fire, left
+    58. Between the next two hits it fell from 54 to 3.
+
+  After the first hit its maximum reads 59, where its record (CREA DATA) says 800. In both
+  windows Critical Damage Overhaul's scripts fail each frame ("getequippedobject called on
+  no reference"). Not looked into yet.
 
 ## Moved to the nightly (2026-12-13)
 
@@ -1564,7 +1714,7 @@ On the nightly with changes 1 to 16, over the profile's 349 loadable plugins
 
 ## The whole fork, checked (2026-12-13 to 14, Linux)
 
-With changes 1 to 30 in place, on nightly upstream `82dd533`:
+With changes 1 to 31 in place, on nightly upstream `82dd533`:
 
 - `cargo clippy --workspace --all-targets -- -D warnings`, at the root and in `engine/`:
   pass. The only warnings are upstream's vendored `gilrs`.
@@ -1604,6 +1754,10 @@ With changes 1 to 30 in place, on nightly upstream `82dd533`:
   in `engine/` clean again.
 - After change 30: `nvforever` `furniture::` 11 passed, with the new system test.
   Clippy at the root and in `engine/` clean again. Nothing at the root changed.
+- After change 31: `-p fnv-game` all 35 test binaries pass, 3,129 tests (4 ignored);
+  `nvf-play` `falls::`, `phys::`, `player::`, `save::`, `ride::`, `dropped::`,
+  `script_events::` and `menu::model::` 319 passed (4 ignored), with the three new tests
+  and the one changed. Clippy at the root and in `engine/` clean again.
 - `fnvtool ext report` over the list's 349 plugins: 2,025 of 2,025 script units compiled
   from source, none kept as bytes. `fnvtool ext script-runner --run --udf` over the list's
   545 folders: 82 of 82 Script Runner files and 72 of 72 UDF files compile and run (78 of
@@ -1611,6 +1765,6 @@ With changes 1 to 30 in place, on nightly upstream `82dd533`:
 - The Linux and Windows dists were built from this tree with `tools/new-vegas-uncut/`.
 - Not done: playing the list. Nothing above starts the game with the list's data. The B42
   Melee Bash report (see CODE-MODS.md) stays open until changes 20 to 23 are played,
-  Fallout 4 Power Armor Features' uNPCPerks report until change 24 is, and Sleep on a
-  portable bed set down until change 30 is. Changes 25 to 29 were played on 2026-12-14;
-  the giant cazador's flight works but is "a little wonky", in a way not yet known.
+  Fallout 4 Power Armor Features' uNPCPerks report until change 24 is. Changes 25 to 30
+  were played on 2026-12-14 and 15. The portable bed works. The giant cazador's flight
+  went straight up in jerks, and a landing killed it: change 31, not yet played.

@@ -488,23 +488,34 @@ fn placed_by_script(g: &mut Game, r: FormId, from: Option<[f32; 3]>) {
         // turn keys turn mount and rider together every frame [observed: Um Mounts III and
         // IllyismRideableCreaturesNV turn the mount with SetAngle Z while it walks].
         // NVU-F local change 28: a SetPos of such an actor that moves it a step (within
-        // [`NUDGE_REACH`]) puts its character there and its walk goes on (`Game::nudged`),
+        // [`NUDGE_REACH`]) moves its character as far and its walk goes on (`Game::nudged`),
         // its fall starting again from there. Um Mounts III's giant cazador flies so: while
         // it runs and B is held, its script raises it 2 units a frame (SetPos Z to its own
         // Z + 2) under the gravity multiplier it set (SetActorGravityMult 0.2) [observed:
         // the decompiled script; the play log of 2026-12-14, where each such SetPos started
         // its AI afresh and it stood shaking where it was; hypothesis: the original's SetPos
         // moves the actor's character and leaves its movement as it was].
+        // NVU-F local change 31: the step is kept as how far it moved the actor, the
+        // frame's steps summed, and its character moves as far from where it is. Change 28
+        // put the character where the SetPos put the actor, but the stored position lags
+        // the character its walk carries, so that pulled it back each frame and the
+        // cazador rose straight up in jerks where it climbed ahead in the original
+        // [observed: the play log of 2026-12-14, the same x and y at each step of a 4 s
+        // climb while it ran at 1909 units/s; owner report 2026-12-15: in the original it
+        // took off in an upward arc]. Steps that add up past the reach before they are
+        // taken are a move, as one SetPos that far is.
         if g.anims.script_move(r).is_none() {
             g.teleported.insert(r);
         } else if let Some(from) = from {
-            let to = g.world.peek(r).map(|s| s.pos).filter(|to| (0..3).map(|i| (to[i] - from[i]).powi(2)).sum::<f32>().sqrt() <= NUDGE_REACH);
-            match to {
-                Some(to) => {
-                    g.nudged.insert(r, to);
+            let before = g.nudged.get(&r).copied().unwrap_or([0.0; 3]);
+            let by = g.world.peek(r).map(|s| [0, 1, 2].map(|i| before[i] + s.pos[i] - from[i]));
+            match by.filter(|by| by.iter().map(|d| d * d).sum::<f32>().sqrt() <= NUDGE_REACH) {
+                Some(by) => {
+                    g.nudged.insert(r, by);
                 }
                 None => {
                     g.teleported.insert(r);
+                    g.nudged.remove(&r);
                 }
             }
         }
