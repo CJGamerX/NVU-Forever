@@ -224,6 +224,13 @@ pub struct HitInfo {
     pub hit_dir: Option<[f32; 3]>,
     /// The body part's limb damage, when the hit is on a part with a condition.
     pub limb: Option<LimbHit>,
+    /// The ammunition the shot was loaded with (`AMMO`), when the hit is a shot's and
+    /// the engine knows it. No script function reads it: co-op carries it to the host,
+    /// whose world gives the hit what that ammunition does [design].
+    pub ammo: Option<FormId>,
+    /// The explosion (`EXPL`) whose blast this hit is (`explosion`), when the engine
+    /// knows it; carried to a co-op host as `ammo` is [design].
+    pub blast: Option<FormId>,
 }
 
 fn finite_vec3(v: [f32; 3]) -> Option<[f32; 3]> {

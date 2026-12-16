@@ -3411,6 +3411,7 @@ pub(crate) fn run_scripts(
         // GameMode blocks run (a trigger waiting for its model holds its script,
         // `script_trigger::update`, #2571).
         rt.game.loading = loading;
+        rt.game.player.live_capsule = player_capsule.map(|c| [c.radius, c.height]);
         if !rt.game.paused() {
             crate::script_trigger::update(rt, &play, &phys, assets.as_deref(), player_capsule, joining.is_some());
             if let Some(contacts) = crate::phys::itr_contacts::collect(&rt.game, &mut phys, &rt.triggers.inside) {

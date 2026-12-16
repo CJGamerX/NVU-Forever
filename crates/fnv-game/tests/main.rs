@@ -9,6 +9,7 @@
 //! `[[test]]`; `every_test_file_is_built` fails until it is in one of them.
 
 mod common;
+mod coop_guest_hostile;
 mod string_settings;
 #[path = "common/digest.rs"]
 mod digest;
@@ -265,10 +266,12 @@ mod coop_companion_offers_data;
 mod coop_guest_doctor_data;
 mod coop_guest_panel_data;
 mod coop_guest_panel_travel;
+mod coop_guest_services;
 mod coop_guest_trade_data;
 mod coop_host_story;
 mod coop_joint;
 mod coop_party;
+mod coop_party_menu;
 mod coop_prereqs_data;
 mod coop_quest_items_data;
 mod coop_companions_reach;

@@ -195,6 +195,13 @@ the bullet and note the ruling in the spec it links to.
 
 ## Tier 2: movement and controls feel
 
+- **Sprint while over-encumbered with Run While Overencumbered on (#8286).** [design,
+  #3000] Sprint never starts over the carry limit, even when the Run While Overencumbered
+  tweak lets you run (paying AP). A player 2.7 lb over could run normally but found Sprint
+  dead with no clue why. A press now says so in a corner message. Ruled otherwise, the tweak
+  could let Sprint run too, both AP costs paid. Until you rule, Sprint stays off over the
+  limit ([sprint.rs](../engine/nvf-play/src/sprint.rs), "What stops it").
+
 - **The closer aiming camera and how fast the camera moves between spots (#6799).**
   [design, #6799] Gameplay › Camera's `aim-shoulder-camera` (the third-person camera
   coming in over the shoulder while you aim) is a choice to make: ship it on or off?

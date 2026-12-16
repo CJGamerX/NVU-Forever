@@ -680,7 +680,14 @@ impl Graphics {
 /// observed 2026-11-16 with the cascades of that time: 0.2-0.3 ms a frame at Goodsprings,
 /// RTX 5070 Ti, 2560 × 1440 (docs/design/frame-rate-audit.md §12)], and the sun's Quality
 /// cascades are laid out for the side chosen (sky.rs `shadow_cascade_layout`).
-const SHADOW_MAP: usize = 2048;
+const SHADOW_MAP: usize = if cfg!(target_os = "android") { 1024 } else { 2048 };
+
+/// Default sun shadow map side per target platform: `1024` on Android (~20 MiB for 5
+/// depth layers instead of ~80.3 MiB at `2048`), keeping Desktop at `2048` [design, #7981].
+#[cfg_attr(not(test), allow(dead_code))]
+fn default_shadow_map_for(is_android: bool) -> usize {
+    if is_android { 1024 } else { 2048 }
+}
 
 /// Default planar water mirror pass per platform: enabled on Desktop, disabled by default
 /// on Android so water keeps hardware TBDR Early-Z without binding the fragment SSBO
@@ -700,6 +707,9 @@ fn default_water_mirror_for(is_android: bool) -> bool {
 /// on Quality by day in first person, four sun cascades and the arms' one, about 240 MiB more; on Performance
 /// (three, no arms shade light) about 144 MiB more; with the flashlight on 48 MiB more
 /// again, and its shadow pass draws 4096² too. Not measured.
+#[cfg(target_os = "android")]
+pub const SHADOW_RESOLUTIONS: [(&str, usize); 2] = [("1024", 1024), ("2048", 2048)];
+#[cfg(not(target_os = "android"))]
 pub const SHADOW_RESOLUTIONS: [(&str, usize); 2] = [("2048", 2048), ("4096", 4096)];
 
 /// The Shadow resolution row's choice now (an index into [`SHADOW_RESOLUTIONS`]; a side
@@ -2058,18 +2068,28 @@ mod tests {
     /// without the resource reads the first choice and gets one when a choice is made.
     #[test]
     fn shadow_resolution_choices_set_the_map_side() {
+        let expected = if cfg!(target_os = "android") {
+            [("1024", 1024), ("2048", 2048)]
+        } else {
+            [("2048", 2048), ("4096", 4096)]
+        };
+        assert_eq!(SHADOW_RESOLUTIONS, expected);
+        let default_side = SHADOW_RESOLUTIONS[0].1;
+        let second_side = SHADOW_RESOLUTIONS[1].1;
         let mut world = World::new();
         assert_eq!(shadow_resolution_choice(&world), 0);
         set_shadow_resolution_choice(&mut world, 1);
-        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 4096);
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, second_side);
         assert_eq!(shadow_resolution_choice(&world), 1);
         set_shadow_resolution_choice(&mut world, 0);
         assert_eq!(world.resource::<DirectionalLightShadowMap>().size, SHADOW_MAP);
         assert_eq!(shadow_resolution_choice(&world), 0);
         // Past the end: the last choice.
         set_shadow_resolution_choice(&mut world, 9);
-        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 4096);
-        assert_eq!(SHADOW_RESOLUTIONS[0].1, SHADOW_MAP, "the default first");
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, second_side);
+        assert_eq!(default_side, SHADOW_MAP, "the default first");
+        assert_eq!(default_shadow_map_for(false), 2048);
+        assert_eq!(default_shadow_map_for(true), 1024);
     }
 
     /// The split profile draws the maps one step smaller and the row keeps the player's
@@ -2081,19 +2101,21 @@ mod tests {
         assert_eq!(split_map_side(2048), 1024);
         assert_eq!(split_map_side(1024), 1024, "not under the floor");
         assert_eq!(split_map_side(512), 512, "never larger than chosen");
+        let default_side = SHADOW_RESOLUTIONS[0].1;
+        let second_side = SHADOW_RESOLUTIONS[1].1;
         let mut world = World::new();
         world.insert_resource(DirectionalLightShadowMap { size: SHADOW_MAP });
         apply_shadow_map(&mut world, true);
-        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 1024);
-        assert_eq!(shadow_resolution_choice(&world), 0, "the row still reads 2048");
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, split_map_side(default_side));
+        assert_eq!(shadow_resolution_choice(&world), 0, "the row still reads the default");
         apply_shadow_map(&mut world, false);
-        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 2048);
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, default_side);
         set_shadow_resolution_choice(&mut world, 1);
         apply_shadow_map(&mut world, true);
-        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 2048);
-        assert_eq!(shadow_resolution_choice(&world), 1, "the row still reads 4096");
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, split_map_side(second_side));
+        assert_eq!(shadow_resolution_choice(&world), 1, "the row still reads the second choice");
         apply_shadow_map(&mut world, false);
-        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 4096);
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, second_side);
     }
 
     /// The Shadow resolution row puts the cascades laid out for the new side on the sun at
@@ -2101,6 +2123,8 @@ mod tests {
     #[test]
     fn a_new_resolution_puts_its_cascades_on_the_sun_at_once() {
         use crate::sky::CascadeLayout;
+        let default_side = SHADOW_RESOLUTIONS[0].1;
+        let second_side = SHADOW_RESOLUTIONS[1].1;
         let mut world = World::new();
         // The test build's derived default leaves the distance and reach at 0 (the game's
         // SkyState starts at DEFAULT_SHADOW_DISTANCE and a reach of 1).
@@ -2113,20 +2137,20 @@ mod tests {
         world.insert_resource(sky);
         world.insert_resource(DirectionalLightShadowMap { size: SHADOW_MAP });
         let day = |map| crate::sky::shadow_cascades(crate::sky::DEFAULT_SHADOW_DISTANCE, 1.0, CascadeLayout::Quality, map);
-        let sun = world.spawn((Sun, DirectionalLight { shadow_maps_enabled: true, ..default() }, day(2048))).id();
+        let sun = world.spawn((Sun, DirectionalLight { shadow_maps_enabled: true, ..default() }, day(default_side))).id();
         let config = |w: &World| {
             let c = w.get::<CascadeShadowConfig>(sun).unwrap();
             (c.bounds.clone(), c.overlap_proportion)
         };
         set_shadow_resolution_choice(&mut world, 1);
-        assert_eq!(config(&world), (day(4096).bounds, day(4096).overlap_proportion));
+        assert_eq!(config(&world), (day(second_side).bounds, day(second_side).overlap_proportion));
         set_shadow_resolution_choice(&mut world, 0);
-        assert_eq!(config(&world), (day(2048).bounds, day(2048).overlap_proportion));
+        assert_eq!(config(&world), (day(default_side).bounds, day(default_side).overlap_proportion));
         // With the shadows off the map changes and the cascades stay.
         world.resource_mut::<SkyState>().shadows = false;
         set_shadow_resolution_choice(&mut world, 1);
-        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 4096);
-        assert_eq!(config(&world).0, day(2048).bounds);
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, second_side);
+        assert_eq!(config(&world).0, day(default_side).bounds);
         // The key's cascades: none faded or off, the moon's single one by night.
         let key = SunShadowKey { phase: SunShadows::Moon, shadows: true, distance: 8000.0, reach: 1.5, cascades: CascadeLayout::Quality, map: 4096 };
         assert_eq!(key.wanted().unwrap().bounds, vec![MOON_SHADOW_DISTANCE]);
@@ -2142,7 +2166,7 @@ mod tests {
         world.resource_mut::<SkyState>().shadows = true;
         world.resource_mut::<SkyState>().shadow_distance = 0.0;
         set_shadow_resolution_choice(&mut world, 0);
-        assert_eq!(config(&world).0, day(2048).bounds);
+        assert_eq!(config(&world).0, day(default_side).bounds);
     }
 
     /// The Shadow resolution row changes the key's map size: Quality's layout follows it

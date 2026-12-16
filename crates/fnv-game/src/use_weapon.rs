@@ -51,7 +51,8 @@
 //!   picks ([`Game::arm_for_weapon_use`]): the fists in place of a held grenade for an
 //!   unarmed package, a carried melee weapon for a melee one; the weapon it put away is
 //!   held again when the use ends ([`Game::drop_weapon_use`], a new use, a script's
-//!   use spent) [design, #3668: the Citadel initiates of TTW, given a frag grenade by
+//!   use spent); a package's named weapon is taken up so too when the actor carries it
+//!   [design, #8274: the Misfits' practice grenades] [design, #3668: the Citadel initiates of TTW, given a frag grenade by
 //!   their script, stood holding it in their boxing ring once the grenade was no longer
 //!   thrown; the wiki's "equips it" for a Weapons: Melee package backs the melee case
 //!   only].

@@ -42,9 +42,9 @@ mod quality_governor;
 mod gpu_choice;
 mod gpu_occlusion;
 mod texture_size;
-// Physical keyboard and mouse on iPad (UIKit through ios_input.m, built by build.rs).
-#[cfg(target_os = "ios")]
-mod ios_input;
+// What macOS and iPadOS share (MetalFX) and iPad's UIKit input (apple/).
+#[cfg(apple_metal)]
+mod apple;
 mod fos_start;
 mod reports;
 mod native_crash;
@@ -340,8 +340,6 @@ mod ffx_api;
 mod fg_ui_layer;
 mod frame_gen;
 mod fsr;
-#[cfg(target_os = "macos")]
-mod metalfx;
 mod upscaler;
 mod speech_look;
 mod stream_pace;
@@ -446,10 +444,14 @@ struct Args {
     #[arg(long, value_name = "NAME")]
     profile: Option<String>,
     /// An enabled mod folder, lowest priority first. Repeat for each folder. The launcher
-    /// passes these. The game does not read `mod-order.txt`. With none, every mod folder
-    /// is a layer in name order, and folder on/off is not applied.
+    /// passes these. The game does not read `mod-order.txt`. With neither this nor
+    /// `--no-mod-layers`, every mod folder is a layer in name order, and folder on/off is
+    /// not applied.
     #[arg(long = "mod-layer")]
     mod_layers: Vec<PathBuf>,
+    /// Layer none of the launcher's mod folders (used when the launcher has all folders off).
+    #[arg(long)]
+    no_mod_layers: bool,
     /// Disable all code mods for this run.
     #[arg(long)]
     no_codemods: bool,
@@ -1625,7 +1627,7 @@ pub fn run() -> AppExit {
     crash::tune_allocator();
     // [design] iOS has no desktop folder picker. The user's own game files are copied
     // into Documents/Game; settings and saves stay outside that read-only input tree.
-    #[cfg(target_os = "ios")]
+    #[cfg(uikit)]
     if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
         if std::env::var_os("NVFOREVER_DATA").is_none() {
             std::env::set_var("NVFOREVER_DATA", home.join("Documents/Game/Data"));
@@ -1651,6 +1653,33 @@ pub fn run_android() {
         }
         Err(e) => { eprintln!("Android startup failed: {e}"); android::stopped(&e); }
     }
+}
+
+fn register_codemod_asset_consumers(app: &mut App) {
+    app.add_systems(
+        Update,
+        codemod_vfx::drive_vfx
+            .after(nvf_play::PlaySet::Scripts)
+            .after(codemod_devtools::CodemodHotReloadEvictSet)
+            .before(imagespace::update_grade)
+            .run_if(nvf_play::codemods::host_active),
+    )
+    .add_systems(
+        Update,
+        (
+            codemod_hud::drive_codemod_hud,
+            (
+                codemod_projectiles::drive_codemod_projectiles,
+                codemod_projectiles::attach_form_models.run_if(resource_exists::<GameData>),
+            )
+                .chain()
+                .after(codemod_devtools::CodemodHotReloadEvictSet),
+            codemod_content::drive_codemod_content.after(codemod_devtools::CodemodHotReloadEvictSet),
+            codemod_vehicles::drive_vehicles.after(codemod_devtools::CodemodHotReloadEvictSet),
+        )
+            .after(nvf_play::PlaySet::Scripts)
+            .run_if(nvf_play::codemods::host_active),
+    );
 }
 
 fn register_codemod_devtools(app: &mut App, dev_cfg: codemod_devtools::CodemodDevToolsConfig) {
@@ -1923,17 +1952,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // turned-off folder's plugin is not opened and the list order picks between two copies.
     let t0 = std::time::Instant::now();
     let mods_dir = mods.first().cloned().unwrap_or_default();
-    let launcher_layers: Vec<PathBuf> = if mo2.is_some() {
-        Vec::new()
-    } else if !args.mod_layers.is_empty() {
-        args.mod_layers.clone()
-    } else if mods_dir.is_dir() {
-        fnv_install::plugins::mod_folder_layers(&mods_dir)
-    } else {
-        Vec::new()
-    };
+    let launcher_layers = setup::resolve_launcher_layers(mo2.is_some(), &args.mod_layers, args.no_mod_layers, &mods_dir);
     if mo2.is_none() && !stock_benchmark {
-        eprintln!("{}", setup::launcher_mods_line(launcher_mods, mo2_start, !args.mod_layers.is_empty(), launcher_layers.len()));
+        let mod_layers_given = !args.mod_layers.is_empty() || args.no_mod_layers;
+        eprintln!("{}", setup::launcher_mods_line(launcher_mods, mo2_start, mod_layers_given, launcher_layers.len()));
     }
     let mut opened = if stock_benchmark {
         world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &[], n))
@@ -2744,12 +2766,12 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             // density (iPad: its native Retina scale for the full drawable).
             primary_window: Some(Window {
                 title: "NVForever".into(),
-                mode: if cfg!(target_os = "ios") {
+                mode: if cfg!(uikit) {
                     bevy::window::WindowMode::BorderlessFullscreen(bevy::window::MonitorSelection::Primary)
                 } else {
                     args.window.mode()
                 },
-                resolution: if cfg!(any(target_os = "android", target_os = "ios")) {
+                resolution: if cfg!(any(target_os = "android", uikit)) {
                     bevy::window::WindowResolution::new(w, h)
                 } else {
                     bevy::window::WindowResolution::new(w, h).with_scale_factor_override(1.0)
@@ -2778,6 +2800,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         });
     // Android handles controllers natively via ControllerDevices.java; gilrs does not support Android.
     #[cfg(target_os = "android")]
+    let default_plugins = default_plugins.disable::<bevy::gilrs::GilrsPlugin>();
+    // UIKit: gilrs has no iOS backend either; controllers come through GameController
+    // (apple/gamepad.rs).
+    #[cfg(uikit)]
     let default_plugins = default_plugins.disable::<bevy::gilrs::GilrsPlugin>();
     pre_window.total = pre_window_start.elapsed().as_secs_f64();
     eprintln!("{}", pre_window.line());
@@ -2937,24 +2963,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .before(sky::update_sky)
             .run_if(nvf_play::codemods::host_active),
     )
-    .add_systems(
-        Update,
-        codemod_vfx::drive_vfx
-            .after(nvf_play::PlaySet::Scripts)
-            .before(imagespace::update_grade)
-            .run_if(nvf_play::codemods::host_active),
-    )
-    .add_systems(
-        Update,
-        (
-            codemod_hud::drive_codemod_hud,
-            (codemod_projectiles::drive_codemod_projectiles, codemod_projectiles::attach_form_models.run_if(resource_exists::<GameData>)).chain(),
-            codemod_content::drive_codemod_content,
-            codemod_vehicles::drive_vehicles,
-        )
-            .after(nvf_play::PlaySet::Scripts)
-            .run_if(nvf_play::codemods::host_active),
-    )
+    .add_plugins(register_codemod_asset_consumers)
     .add_systems(
         PostUpdate,
         (
@@ -3035,6 +3044,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .init_resource::<locomotion::ActorAnimCost>()
     .add_systems(PreUpdate, actors::take_background_work)
     .init_resource::<world::LateMeshes>()
+    .init_resource::<world::AndroidLoadDrain>()
     .add_systems(PreUpdate, (world::take_cell_work, world::respecialize_late_meshes).chain())
     .add_systems(Last, world::report)
     .add_systems(Update, (locomotion::walk_test, locomotion::script_turns, locomotion::turn_to, locomotion::drive, weapons::reparent).chain())
@@ -3670,14 +3680,27 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Test aid `NVF_PLAY_TEST_UPDATE_EXECUTOR`: `multi` puts Bevy's default back everywhere;
     // `update-only` keeps only `Update` single-threaded (#2059 baseline) for A/B checks.
     // Measurements: docs/design/frame-rate-audit.md, section 9.
+    // Android unified-RAM mesh slab cap (#7981): keep MeshAllocator slabs <= 64 MiB so
+    // exterior loads never trigger 86.5 MiB / 129.8 MiB dedicated slab reallocations and
+    // synchronous GPU copy stalls under mobile memory pressure. Desktop defaults stay untouched.
+    if cfg!(target_os = "android") {
+        if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
+            render_app.insert_resource(android_mesh_allocator_settings());
+            info!(
+                "mesh allocator: Android slab cap {} MiB (large threshold {} MiB)",
+                ANDROID_MAX_MESH_SLAB_BYTES >> 20,
+                ANDROID_LARGE_MESH_THRESHOLD_BYTES >> 20,
+            );
+        }
+    }
     app.add_plugins(SingleThreadedSchedulesPlugin(ScheduleExecutorMode::from_env()));
     if let Some(job) = benchmark {
         benchmark::install(&mut app, job, launched);
     }
     #[cfg(not(target_os = "android"))]
     deferred_present::install(&mut app);
-    #[cfg(target_os = "ios")]
-    app.add_plugins(ios_input::IosInputPlugin);
+    #[cfg(uikit)]
+    app.add_plugins((apple::ios_input::IosInputPlugin, apple::gamepad::GamepadPlugin));
     let exit = app.run();
     // The device-polling thread ended and waited for before anything else (gpu_poll.rs, #1825):
     // on Linux a thread still polling while `main` returns faults inside the GPU driver's
@@ -3771,7 +3794,7 @@ impl Plugin for SingleThreadedSchedulesPlugin {
                     // default executor honours, so `Render` keeps the default there. It is the
                     // only system pinned to the main thread in the render sub-app's schedules.
                     use bevy::ecs::schedule::ScheduleLabel;
-                    let keep_default = cfg!(any(target_os = "macos", target_os = "ios")).then(|| bevy::render::Render.intern());
+                    let keep_default = cfg!(apple_metal).then(|| bevy::render::Render.intern());
                     set_all_schedules_single_threaded(render.world_mut(), keep_default);
                 }
             }
@@ -4825,7 +4848,7 @@ End)"#, Default::default()).unwrap();
         // On macOS and iOS `Render` keeps Bevy's default (its own test below), so it is left
         // out of this one there.
         pool_has_workers();
-        let render_labels = if cfg!(any(target_os = "macos", target_os = "ios")) { vec![RenderGraph.intern()] } else { vec![Render.intern(), RenderGraph.intern()] };
+        let render_labels = if cfg!(apple_metal) { vec![RenderGraph.intern()] } else { vec![Render.intern(), RenderGraph.intern()] };
         let caller = std::thread::current().id();
         let seen = Arc::new(Mutex::new(Vec::new()));
 
@@ -4905,6 +4928,26 @@ End)"#, Default::default()).unwrap();
             assert!(!ran_on(&kept, caller), "Render, named to keep the default, must keep the multi-threaded executor");
         }
     }
+
+    #[test]
+    fn android_mesh_allocator_caps_slab_size_at_64_mib() {
+        let s = super::android_mesh_allocator_settings();
+        assert!(s.slab_allocator_settings.max_slab_size <= 64 * 1024 * 1024);
+        assert_eq!(s.slab_allocator_settings.max_slab_size, 64 * 1024 * 1024);
+        assert!(s.slab_allocator_settings.large_threshold <= s.slab_allocator_settings.max_slab_size);
+    }
+}
+
+/// Android MeshAllocator slab caps (#7981): prevents `1.5^11` (86.5 MiB) and `1.5^12`
+/// (129.8 MiB) dedicated vertex-slab reallocations and synchronous `vkCmdCopyBuffer` stalls.
+const ANDROID_MAX_MESH_SLAB_BYTES: u64 = 64 * 1024 * 1024;
+const ANDROID_LARGE_MESH_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+
+fn android_mesh_allocator_settings() -> bevy::render::mesh::allocator::MeshAllocatorSettings {
+    let mut settings = bevy::render::mesh::allocator::MeshAllocatorSettings::default();
+    settings.slab_allocator_settings.max_slab_size = ANDROID_MAX_MESH_SLAB_BYTES;
+    settings.slab_allocator_settings.large_threshold = ANDROID_LARGE_MESH_THRESHOLD_BYTES;
+    settings
 }
 
 #[cfg(test)]

@@ -2044,10 +2044,10 @@ mod wheel_hold_tests {
             assert_eq!(run_barter_key(wasd, x), vec![Command::Accept], "wasd {wasd}");
             let shown = crate::pad::accept_keys(wasd)[0];
             assert_eq!(run_barter_key(wasd, shown), vec![Command::Accept], "wasd {wasd}");
-            assert_eq!(crate::pad::hint_as(crate::pad::accept_keys(wasd), barter, crate::pad::Labels::Xbox), "[X]");
+            assert_eq!(crate::pad::hint_as(crate::pad::accept_keys(wasd), barter, crate::pad::Labels::Xbox), "X)");
         }
         assert_eq!(crate::pad::accept_hint("A)", barter, false), "A)");
-        assert_eq!(crate::pad::accept_hint("A)", barter, true), "[Space]");
+        assert_eq!(crate::pad::accept_hint("A)", barter, true), "Space)");
 
         let run_qty_key = |wasd: bool, key: KeyCode| -> Vec<Command> {
             let mut app = App::new();
