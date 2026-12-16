@@ -1312,7 +1312,7 @@ fn interior_light(sky: &SkyState, sun: Option<(&DirectionalLight, &Transform)>, 
     let physical_gain = nvf_assets::authored::physical_pbr().then(|| sky.physical_directional_gain());
     let (sun, sun_dir) = directional(sun, physical_gain);
     let shown = |v: [u8; 3]| Vec3::from_array(v.map(|b| b as f32 / 255.0));
-    let fog_range = (!no_interior_fog).then_some([l.fog_near.max(0.0), l.fog_far, l.fog_power]);
+    let fog_range = (!no_interior_fog).then_some([l.fog_near.max(0.0), l.fog_far, crate::fog::interior_power(l.fog_power)]);
     Some(InteriorLight { cell, ambient: shown(l.ambient), fog: shown(l.fog_color), sun, sun_dir, fog_range })
 }
 

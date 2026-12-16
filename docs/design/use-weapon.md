@@ -106,7 +106,16 @@ During Combat, read from the use's own package as `Game::package_def` gives it):
 - **Crouch To Reload**: `WeaponUse::crouched` while the cycle reloads; `Game::sneaks` reads it.
 - **The end**: all shots fired, or the target dead or gone: `Game::end_weapon_use` removes a
   script's use (the AI sends the actor back to its package) or meets a package's goal (its
-  end script runs; the use stays, done, until the package changes).
+  end script runs; the use stays, done, until the package changes). A list package (not
+  a script package, not Once Per Day) aimed at an object that is there, such as a
+  practice target or a marker, begins afresh when the next choice picks it again: its
+  goal is forgotten, its begin script runs, and the AI takes it up anew with a new use, so
+  a practice range fires round after round (`Game::use_weapon_fires_again`) [hypothesis,
+  #5449: the owner saw TTW's Citadel initiates not shoot at their targets; our run had
+  the one on `CitInitiatePracticeRifleBASE` fire its Number of Bursts 3 in the first
+  seconds, then the package stayed done through its hours; the pause between rounds, the
+  next periodic choice (about 10 s), is ours]. One aimed at an actor stays done: the
+  staged shots and scripted kills run end scripts that must not repeat [design].
 - A script's use comes before the combat AI (`npc_combat` skips the actor), as the shipped
   scripts call StartCombat with UseWeapon (spec note §2). ResetAI drops the use.
 - A package's use with Continue During Combat, in a combat state, keeps the combat AI

@@ -1279,8 +1279,12 @@ pub(crate) fn console_command(
     None
 }
 
+/// [`begin_frame`]'s set: before the frame's script input (`crate::script_input`, #7899).
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FrameBegin;
+
 pub(crate) fn schedule_frame_begin(app: &mut App) {
-    app.add_systems(PreUpdate, begin_frame);
+    app.add_systems(PreUpdate, begin_frame.in_set(FrameBegin));
 }
 
 /// Roll over before gameplay systems in Update can invoke inline hooks.

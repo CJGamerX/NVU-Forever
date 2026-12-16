@@ -144,6 +144,7 @@ use crate::{space, PlaySet, PlayState, PlayWorld};
 pub(crate) mod hit_effects;
 pub mod held_grenade_probe;
 mod projectile_launch;
+mod turret_death;
 mod projectile_launch_probe;
 #[cfg(test)]
 mod hasscope_override_tests;
@@ -402,6 +403,9 @@ pub struct ObjectDebris {
     pub at: V3,
     pub debris: FormId,
     pub count: i32,
+    /// The pieces stay when `reference` is gone (a blown-up turret, `turret_death`): they
+    /// go with their cell or the debris limit, not with its body [design].
+    pub outlives: bool,
 }
 
 /// Who set an explosion off: the actor whose shot (or thrown or placed explosive) it came
@@ -2635,6 +2639,19 @@ pub(crate) fn sync_localized_dt_dr(setting: Option<Res<LocalizedDtDr>>, mut comb
     }
 }
 
+/// Combat's systems in [`PlaySet::Activation`]: the player's weapon and shots, then the
+/// shots in flight and their results. What else in the set touches [`Combat`] runs before
+/// them (the crosshair's target, `crate::activate`; V.A.T.S.'s queue) or after them (falls,
+/// pickpocketing's blasts, the kill camera), not in whichever order the executor picks
+/// (#7899).
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CombatSteps;
+
+/// The shots taken out of a space a seamless crossing left (`leave_space_shots`): before
+/// the menus' tiles read combat (`crate::tiles`, #7899).
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShotsLeaveSpace;
+
 pub struct CombatPlugin;
 
 impl Plugin for CombatPlugin {
@@ -2692,10 +2709,10 @@ impl Plugin for CombatPlugin {
             .init_resource::<crate::dismember::Dismemberment>()
             .add_message::<crate::dismember::Dismembered>()
             .add_systems(Startup, init_combat)
-            .add_systems(Update, sync_localized_dt_dr.before(PlaySet::Activation).run_if(resource_exists::<Combat>))
+            .add_systems(Update, sync_localized_dt_dr.before(PlaySet::Input).run_if(resource_exists::<Combat>))
             .add_systems(
                 Update,
-                (track_limbs, (perk_speed, stat_speed), player_flinch, player_idle_holds_attacks, arm_sway, weapon_state, equip_sync_with_scripts, run_pace, reload_pace, weapon_sounds, fire, melee).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)).run_if(resource_exists::<Combat>),
+                (track_limbs, (perk_speed, stat_speed), player_flinch, player_idle_holds_attacks, arm_sway, weapon_state, equip_sync_with_scripts, run_pace, reload_pace, weapon_sounds, fire, melee).chain().in_set(CombatSteps).run_if(in_state(PlayState::Playing)).run_if(resource_exists::<Combat>),
             )
             // The fights, shots in flight and their results are the world's: they go on behind
             // this player's menu while another co-op player is in play (`crate::coop_hold`), and
@@ -2703,21 +2720,24 @@ impl Plugin for CombatPlugin {
             // screen (`crate::seamless::world_runs`, #5771).
             .add_systems(
                 Update,
-                ((actor_attacks, sync_player_anim_events).chain(), fly, fly_remote, crate::dismember::resolve, (crate::mines::tick, crate::grass_fire::tick).chain(), crate::thrown::land, disarm, death_drops, meltdown, log_combat_lines).chain().after(melee).in_set(PlaySet::Activation).run_if(crate::coop_hold::world_steps).run_if(crate::seamless::world_runs).run_if(resource_exists::<Combat>),
+                ((actor_attacks, sync_player_anim_events).chain(), fly, fly_remote, crate::dismember::resolve, (crate::mines::tick, crate::grass_fire::tick).chain(), crate::thrown::land, disarm, death_drops, meltdown, log_combat_lines).chain().after(melee).in_set(CombatSteps).run_if(crate::coop_hold::world_steps).run_if(crate::seamless::world_runs).run_if(resource_exists::<Combat>),
             )
             // Another player's hits land while this player talks, too: the world stands
             // still behind a conversation, and a guest's hit that came then would be
             // dropped, so nobody could kill an NPC the host was talking to. Its death ends
             // the conversation (`fnv_game::Game::update_dialogue`). Without co-op no
             // [`RemoteHit`] is ever written, so this does nothing [design].
-            .add_systems(Update, remote_hits.in_set(PlaySet::Activation).after(fly).before(crate::dismember::resolve).run_if(remote_hits_land).run_if(resource_exists::<Combat>))
-            .add_systems(Update, apply_codemod_projectile_impacts.in_set(PlaySet::Activation).after(fly).before(crate::dismember::resolve).run_if(crate::coop_hold::world_steps).run_if(crate::seamless::world_runs).run_if(crate::codemods::host_active_or_standalone).run_if(resource_exists::<Combat>))
-            .add_systems(Update, (draw_marks, watch_hit_effects).run_if(resource_exists::<Combat>))
+            .add_systems(Update, remote_hits.in_set(CombatSteps).after(fly).after(fly_remote).before(crate::dismember::resolve).run_if(remote_hits_land).run_if(resource_exists::<Combat>))
+            .add_systems(Update, apply_codemod_projectile_impacts.in_set(CombatSteps).after(fly).before(crate::dismember::resolve).run_if(crate::coop_hold::world_steps).run_if(crate::seamless::world_runs).run_if(crate::codemods::host_active_or_standalone).run_if(resource_exists::<Combat>))
+            .configure_sets(Update, CombatSteps.in_set(PlaySet::Activation))
+            // Last in the frame's play: the marks of this frame's shots, the hit effects the
+            // scripts ended (#7899).
+            .add_systems(Update, (draw_marks, watch_hit_effects).after(PlaySet::Sync).run_if(resource_exists::<Combat>))
             // The frame a crossing's swap trades the physics worlds (end of PlaySet::Physics),
             // before the shots step in PlaySet::Activation (#5771). Its message registered here
             // too: apps built without the seamless plugin (tests) still run the system.
             .add_message::<crate::seamless::PlaceSwap>()
-            .add_systems(Update, leave_space_shots.after(crate::seamless::swap::apply_swap).before(fly).run_if(resource_exists::<Combat>))
+            .add_systems(Update, leave_space_shots.after(crate::seamless::swap::apply_swap).after(PlaySet::Physics).before(PlaySet::Activation).in_set(ShotsLeaveSpace).before(fly).run_if(resource_exists::<Combat>))
             .add_systems(Last, report);
     }
 }
@@ -3371,6 +3391,9 @@ fn death_drops(
         let undrawn = undrawn_death_drops(&fresh, |id| parts.by_ref.contains_key(&id) || drawn_died.contains(&id), player_actor, weapon_of);
         died.extend(undrawn);
     }
+    // A turret blows up whole and is removed with what it carried: it drops no weapon
+    // (`turret_death`, #8149) [hypothesis: observer check 8149-turret-death].
+    died.retain(|(actor, _)| !rt.game.blows_up_on_death(*actor));
     if died.is_empty() {
         return;
     }
@@ -7014,7 +7037,7 @@ fn queue_destruction(c: &mut Combat, sim: &SimState, r: FormId, ch: &Destruction
     if let Some(at) = at {
         c.boom.extend(ch.explosions.iter().map(|&id| QueuedBlast { id, at, cause, normal: None, source: None, emitter: Some(r) }));
         // Its stages' debris, thrown by the engine (nvforever `dismember.rs`).
-        c.debris.extend(ch.debris.iter().map(|&(d, n)| ObjectDebris { reference: r, at, debris: d, count: n }));
+        c.debris.extend(ch.debris.iter().map(|&(d, n)| ObjectDebris { reference: r, at, debris: d, count: n, outlives: false }));
     }
 }
 
@@ -7690,6 +7713,12 @@ fn fly(
                 }
                 CombatRequest::Explode { explosion, at, source } => {
                     c.boom.push(QueuedBlast { id: explosion, at, cause: None, normal: None, source, emitter: None });
+                    continue;
+                }
+                // A dead turret blows up and is gone (#8149).
+                // Removed as a script's Disable is: its RefDisabled event redraws it.
+                CombatRequest::BlowUp { actor, .. } => {
+                    turret_death::blow_up(c, &parts, &mut sim, rt, actor);
                     continue;
                 }
                 CombatRequest::Dismember { actor, location, by, explode } => {
@@ -8800,7 +8829,7 @@ fn fly(
     }
 }
 
-fn draw_marks(time: Res<Time>, mut c: ResMut<Combat>, anim: Res<WeaponAnim>, show: Res<HitMarks>, mut gizmos: Gizmos) {
+pub(crate) fn draw_marks(time: Res<Time>, mut c: ResMut<Combat>, anim: Res<WeaponAnim>, show: Res<HitMarks>, mut gizmos: Gizmos) {
     let dt = time.delta_secs();
     // The test aid keeps its lines where they were drawn, for the record of a check.
     let follow = c.tracer_hold.is_none();

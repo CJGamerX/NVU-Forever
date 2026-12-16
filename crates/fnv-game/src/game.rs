@@ -2188,6 +2188,9 @@ pub struct Game<'a> {
     /// (`crate::followers`), for the engine's log; they are in [`Game::teleported`] too.
     /// Not part of the saved state.
     pub brought_along: BTreeSet<FormId>,
+    /// Fighters following the player through a load door (`crate::door_pursuit`, #5580).
+    /// Not part of the saved state (fights are not saved).
+    pub door_pursuits: crate::door_pursuit::DoorPursuits,
     /// Doors locked or unlocked by packages' door flags (`crate::ai`), for the engine's
     /// log: actor, package, locked (else unlocked), how many. Not part of the saved state.
     pub package_door_notes: Vec<(FormId, FormId, bool, usize)>,
@@ -3931,6 +3934,7 @@ impl<'a> Game<'a> {
             npc_stimpaks: Default::default(),
             rearms: Default::default(),
             brought_along: BTreeSet::new(),
+            door_pursuits: Default::default(),
             package_door_notes: Vec::new(),
             hour_jump: None,
             rest: Default::default(),
@@ -6879,6 +6883,8 @@ impl<'a> Game<'a> {
             }
         }
         self.itr_tick();
+        // Fighters due to follow the player through a load door (`crate::door_pursuit`).
+        self.door_pursuit_tick();
         let (dt, frame) = (self.cfg.frame_seconds, self.frame);
         self.gaps.sounds.tick(dt, frame);
         self.projectiles_tick(dt as f32);
@@ -7206,6 +7212,55 @@ impl<'a> Game<'a> {
             let began = self.start_script_begins(script);
             self.run_blocks(InstKey::Ref { reference: r }, script, event::MENU_MODE, subject, RunCtx { self_ref: Some(r), ..Default::default() }, !any);
             self.start_script_ends(script, began);
+        }
+    }
+
+    /// One hour of a wait or a sleep has passed (the Sleep / Wait menu, [`Game::rest`]):
+    /// the GameMode block of every running quest's script runs once, and GetSecondsPassed
+    /// in that run is `seconds`, the seconds of play the hour stands for (3600 over the
+    /// TimeScale global), as if the quest had run an hour of play before. The game clock
+    /// ([`Game::time`]) is not moved, so object scripts, timers and the GameMode run after
+    /// the menu closes count no waited time; that run's GetSecondsPassed is one frame.
+    /// Object scripts and carried items do not run here: only quests, whose scripts keep
+    /// the world's state over time (docs/spec-notes/wait-menu.md §7).
+    ///
+    /// Why: a quest that counts seconds of play across GameMode runs was stopped part-way
+    /// by a wait, which ran MenuMode blocks only. The Strip's street-light show
+    /// (VStreetLighting, FalloutNV.esm SCPT 0x00127E9E) sets `LightsOn` only when its
+    /// last stage has flickered through, and by day turns the lamps off only when
+    /// `LightsOn` is 1, so a wait begun during the dusk show left the beams on by day
+    /// until the next night [observed: NVForever, #5766]. [hypothesis: the original's wait
+    /// runs quest scripts during the waited hours; observer check
+    /// 5766-strip-lights-after-a-wait settles it.] A quest whose script has not run yet
+    /// gets 0, as on any first run. Nothing runs while no hours are passing, under a
+    /// loading screen, with scripts off, or for a co-op guest's story quests (as in
+    /// [`Game::run_frame_blocks`]). Quests run in FormID order; one stopped by an earlier
+    /// one does not run. The quest delay counts from here.
+    pub fn run_quests_for_waited_hour(&mut self, seconds: f64) {
+        if self.toggles.scripts_off || self.loading || !self.rest.time_passing() {
+            return;
+        }
+        let data = self.data;
+        let story: &[u8] = if self.world_logic_off { &self.story_plugins } else { &[] };
+        let due: Vec<(FormId, FormId)> = self
+            .quests
+            .iter()
+            .filter(|(_, s)| s.running)
+            .filter(|(q, _)| !story.contains(&((q.0 >> 24) as u8)) || self.guest_own_quests.contains(q))
+            .filter_map(|(q, _)| Some((*q, data.quests.get(q)?.script?)))
+            .filter(|(_, s)| data.script(*s).is_some_and(|u| u.has_block(event::GAME_MODE)))
+            .collect();
+        let now = functions::clock_now(self.time);
+        let seconds = seconds.max(0.0);
+        for (q, script) in due {
+            let Some(s) = self.quests.get_mut(&q).filter(|s| s.running) else { continue };
+            s.since_run = 0.0;
+            let key = InstKey::Quest { quest: q };
+            let inst = self.instance(key, Some(script));
+            // GetSecondsPassed reads `run_last - run_prev` while `run_last` is now.
+            inst.run_prev = inst.run_last.map(|_| now - seconds);
+            inst.run_last = Some(now);
+            self.run_event(key, script, event::GAME_MODE, None, RunCtx { quest: Some(q), ..Default::default() });
         }
     }
 
@@ -8281,7 +8336,9 @@ impl<'a> Game<'a> {
     /// The speaker starts saying the line `info` outside a conversation with the player:
     /// a line it was saying stops, the line is remembered for Say Once, and its begin
     /// result script runs, followed by a Run Immediately end result (dialogue.md section
-    /// 3.6 [design]; [`Game::say`]; [`LineKind`]). A line of a conversation
+    /// 3.6 [design]; [`Game::say`]; [`LineKind`]), save for a Goodbye line of a
+    /// conversation between actors, whose end waits for the line ([`end_waits_for_line`],
+    /// [hypothesis], #3407). A line of a conversation
     /// between actors lasts as long as its first response.
     pub(crate) fn say_line(&mut self, speaker: FormId, target: Option<FormId>, topic: FormId, info: FormId, kind: LineKind) {
         self.say_line_through(speaker, target, topic, info, kind, None)
@@ -8320,8 +8377,10 @@ impl<'a> Game<'a> {
         }
         self.cover_info(info);
         let (say_to, greeting, hello) = (kind == LineKind::SayTo, kind == LineKind::Greeting, kind == LineKind::Hello);
-        // [design] Mark this line before callbacks can finish it or replace it.
-        let immediate = def.has(crate::data::info_flag::RUN_IMMEDIATELY);
+        // [design] Mark this line before callbacks can finish it or replace it. A Goodbye
+        // line of a conversation between actors keeps its end for when it is over
+        // ([`end_waits_for_line`], dialogue.md section 3.6 [hypothesis], #3407).
+        let immediate = def.has(crate::data::info_flag::RUN_IMMEDIATELY) && !end_waits_for_line(def, conversation.is_some());
         self.speech.push(Speech { speaker, target, topic, info, remaining: seconds, say_to, greeting, farewell: false, conversation, earlier_topics: Vec::new(), hello, look: LineLook::Both, response: 0, force_subtitles: false, two_d: false, end_ran: immediate, remote: false, leads_on: false, through });
         if let Some(&first) = def.response_order().first() {
             self.start_spoken_response(speaker, target, Some(topic), info, first);
@@ -8459,6 +8518,16 @@ impl<'a> Game<'a> {
             let s = self.speech.remove(k);
             let speaker = s.speaker;
             self.emit(EventKind::LineEnded { speaker, info: s.info, cut: true });
+            // A Run Immediately line whose end waited for it ([`end_waits_for_line`]) runs
+            // that end now: cut short, it still runs once, as it would have at its start
+            // [hypothesis, dialogue.md section 3.6, #3407].
+            let dv = self.dialogue_view();
+            if let Some(def) = dv.info(&s.info).filter(|d| !s.end_ran && !s.remote && d.has(crate::data::info_flag::RUN_IMMEDIATELY) && end_waits_for_line(d, s.conversation.is_some())) {
+                if let Some(u) = def.end {
+                    let conversation_line = s.conversation.and(s.target).map(|target| [speaker, target, s.topic]);
+                    self.run_speech_result(u, speaker, def.quest, conversation_line);
+                }
+            }
             if let (Some(lines), Some(target)) = (s.conversation, s.target) {
                 self.emit(EventKind::ActorConversationEnded { speaker, target, reason: crate::dialogue::ended::CUT, lines });
             }
@@ -9417,7 +9486,7 @@ impl<'a> Game<'a> {
                 if enter_cell {
                     self.player_entered(cell);
                 }
-                self.bring_through_door(from);
+                self.bring_through_door(Some(target), from);
             }
             Outcome::Teleported { cell, pos, .. } => self.note_relocated(actor, cell, pos),
             // A placed mine disarmed by the player gives its XP (`crate::experience`).
@@ -9448,12 +9517,21 @@ impl<'a> Game<'a> {
     pub fn complete_door_crossing(&mut self, door: FormId, cell: Option<FormId>, from: Option<(Option<FormId>, [f32; 3])>) -> usize {
         self.arrived_through(door, cell);
         self.player_entered(cell);
-        self.bring_through_door(from)
+        // No fighter follows across a seamless door yet: the place left stays staged
+        // behind it, and its fighters stay there (smoke `seamless-door-chase`;
+        // docs/spec-notes/combat-door-pursuit.md §3) [design, #5580].
+        self.bring_through_door(None, from)
     }
 
-    /// [`Game::bring_teammates`] after the player went through a door, logged: how many came.
-    fn bring_through_door(&mut self, from: Option<(Option<FormId>, [f32; 3])>) -> usize {
+    /// [`Game::bring_teammates`] after the player went through a door, logged: how many
+    /// came. Through the load door `door` (behind a loading screen), the fighters pursuing
+    /// the player near it are noted to follow after a delay ([`Game::note_door_pursuers`],
+    /// #5580).
+    fn bring_through_door(&mut self, door: Option<FormId>, from: Option<(Option<FormId>, [f32; 3])>) -> usize {
         let brought = self.bring_teammates(from).len();
+        if let Some(door) = door {
+            self.note_door_pursuers(door, from);
+        }
         if brought > 0 {
             tracing::info!("script: {brought} teammate(s) or follower(s) come along through the door");
         }
@@ -12162,4 +12240,16 @@ End
             ]
         );
     }
+}
+
+/// Whether a Run Immediately line's end result waits until the line is over instead of
+/// running as the line starts: a Goodbye line said in a conversation between actors
+/// (`conversation`) [hypothesis, docs/spec-notes/dialogue.md section 3.6, #3407: Fallout
+/// 3's Mister Burke answers Lucas Simms and only then turns on him (owner's report of the
+/// original, #2235), yet his Goodbye, Run Immediately line's end result is what starts the
+/// fight, which Simms' script turns into the shot within seconds, inside the 9.18 s line
+/// (#3407, #4126); observer check 3407-run-immediately-goodbye-between-actors]. Cut short, such a line runs its end then
+/// (`Game::cut_line`). Every other Run Immediately line keeps its end at its start.
+pub(crate) fn end_waits_for_line(def: &crate::data::InfoDef, conversation: bool) -> bool {
+    conversation && def.goodbye
 }
