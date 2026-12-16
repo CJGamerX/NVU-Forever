@@ -198,6 +198,22 @@ the vendored crate is upgraded to a release that has it. The test
 `sectional_color_grading_blends_shadows_into_midtones` (nvforever `tone_presets.rs`) guards
 the line.
 
+[design] Android's main camera opts into `DiscardUnusedMainPassAttachments`. The
+transparent pass still loads opaque depth and resolves into single-sample color.
+At the end of the pass it may discard the private main depth and multisampled
+color source. Shared attachments, order-independent transparency, and views with
+per-frame `PreserveMainPassAttachments` flags (set before
+`Core3dSystems::MainPass` by downstream attachment loaders or depth readers such
+as `imagespace::blur_pass`, `fsr::particle_layer`, `bevy_pbr`'s `wireframe_3d`,
+and `mip_generation::late_downsample_depth`, and reset in
+`RenderSystems::Specialize`) keep their stores; `TextureUsages::TEXTURE_BINDING`
+keeps main depth shader-bindable for frames that preserve it without forcing
+`StoreOp::Store` on idle frames. Earlier passes still preserve attachment
+contents for subsequent passes. wgpu 30.0.1 documents
+[`StoreOp::Discard`](https://docs.rs/wgpu/30.0.1/wgpu/enum.StoreOp.html#variant.Discard)
+and the single-pass restrictions on
+[`TRANSIENT_ATTACHMENT`](https://docs.rs/wgpu/30.0.1/wgpu/struct.TextureUsages.html#associatedconstant.TRANSIENT_ATTACHMENT).
+
 The thin surface buffer, slices S1 and S2 (#6151; docs/design/graphics-enhanced.md §3.28),
 marked `NVForever surface buffer`, in `src/core_3d/main_opaque_pass_3d_node.rs` [design]:
 `NVF_SURFACE_BUFFER_TARGETS` (the one list of the buffer's extra colour targets, a label, a
