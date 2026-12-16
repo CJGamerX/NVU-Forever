@@ -67,7 +67,9 @@ struct WaterParams {
     // per layer: uv velocity (per second), 1 / uv scale (per world unit), amplitude
     layers: array<vec4<f32>, 3>,
     // x = Bevy y of the plane the reflection texture shows, y = 1 when it is in use,
-    // z = 1 when screen-space reflections stand in where it is not (enhanced graphics)
+    // z = 1 when screen-space reflections stand in where it is not (enhanced graphics),
+    // w = 1 when the texture is looked up by reflection_clip_from_world (another camera
+    // than the one the mirror follows draws water: a scope's lens, a picture-in-picture)
     reflection_plane: vec4<f32>,
     // ripple grid: game x, y of its corner, units per cell, height scale (0: none)
     ripple: vec4<f32>,
@@ -77,6 +79,9 @@ struct WaterParams {
     seen_plane: vec4<f32>,
     // xyz = direction toward the sun (Bevy world), w = enabled daylight strength.
     water_sun: vec4<f32>,
+    // The mirror camera's lookup (the main view's unjittered clip-from-world), used in
+    // place of the drawing view's while reflection_plane.w is 1 (reflection.rs, #5071).
+    reflection_clip_from_world: mat4x4<f32>,
     shot_rings: array<ShotRing, 8>,
 };
 
@@ -757,15 +762,28 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         // above 0 keeps a straight-down R a direction for normalize().
         let R_level = normalize(vec3(R.x, max(R.y, 1.0e-3), R.z));
         let mirrored = pos + vec3(R_level.x, -R_level.y, R_level.z) * REFLECTION_SAMPLE_DISTANCE;
-        let clip = view.unjittered_clip_from_world * vec4(mirrored, 1.0);
+        //
+        // The texture holds the view of the camera the mirror follows (the main view). A
+        // camera with another projection or place (the 3D scope's lens, a picture in
+        // picture) looks it up by that view's matrix, passed in the material while one is
+        // on (#5071); a point outside that view is not in the texture, and the sky or
+        // the screen-space trace stands in.
+        let other_view = water.reflection_plane.w > 0.5;
+        // (WGSL's select takes no matrices.)
+        var lookup = view.unjittered_clip_from_world;
+        if other_view {
+            lookup = water.reflection_clip_from_world;
+        }
+        let clip = lookup * vec4(mirrored, 1.0);
         // Behind the camera (no projection): this pixel's own point, also without jitter.
-        let here = view.unjittered_clip_from_world * vec4(pos, 1.0);
+        let here = lookup * vec4(pos, 1.0);
         var uv = ndc_to_uv(here.xy / here.w);
         if clip.w > 0.0 {
             uv = ndc_to_uv(clip.xy / clip.w);
         }
         let world_reflection = textureSampleLevel(reflection_texture, reflection_sampler, clamp(uv, vec2(0.0), vec2(1.0)), 0.0).rgb;
-        let mirror_here = water.reflection_plane.y > 0.5 && abs(pos.y - water.reflection_plane.x) < 2.0;
+        let in_texture = here.w > 0.0 && all(uv >= vec2(0.0)) && all(uv <= vec2(1.0));
+        let mirror_here = water.reflection_plane.y > 0.5 && abs(pos.y - water.reflection_plane.x) < 2.0 && (!other_view || in_texture);
         sky = select(sky_colour(R.y), world_reflection, mirror_here);
         // Discarded lanes can keep running as helpers. They need no reflection ray.
         if !hidden && !mirror_here && water.reflection_plane.z > 0.5 && water.reflection.a > 0.5 {

@@ -124,6 +124,33 @@ const CLIP_MARGIN: f32 = 1.0;
 #[derive(Component)]
 pub struct ReflectionCamera;
 
+/// Whether a camera with these layers draws water: any place slot's water layer
+/// (place_layers.rs; the cameras that follow the player move between slots).
+fn draws_water(layers: Option<&RenderLayers>) -> bool {
+    let layers = layers.cloned().unwrap_or_default();
+    crate::place_layers::Slot::ALL.iter().any(|slot| layers.intersects(&RenderLayers::layer(slot.layers().1)))
+}
+
+/// What the water materials are told about the mirror's texture: the plane row
+/// ([`crate::water::WaterParams::reflection_plane`]) and the matrix its lookup takes.
+///
+/// The mirror follows the main camera, so its texture holds the main view: a point's
+/// place in it is where the main camera's unjittered clip-from-world puts the point's
+/// mirror image. The main view finds it by its own matrix (w = 0, as before). Another
+/// camera drawing water (the 3D scope's lens, with its narrow square view; a picture in
+/// picture) found it by its own projection, so the reflection seen through it was
+/// stretched and shifted from the scenery it mirrors (#5071). While one is on, w = 1 and
+/// every view takes the main view's matrix [design: one uniform, no second mirror; the
+/// main view reads the same matrix its own would give]. With no other camera the row
+/// and the matrix (identity) stay as they are, so the materials do not change each frame.
+pub(crate) fn reflection_lookup(height: Option<f32>, ssr: f32, main_clip_from_world: Option<Mat4>, other_viewer: bool) -> (Vec4, Mat4) {
+    match (height, main_clip_from_world) {
+        (Some(h), Some(m)) if other_viewer => (Vec4::new(h, 1.0, ssr, 1.0), m),
+        (Some(h), _) => (Vec4::new(h, 1.0, ssr, 0.0), Mat4::IDENTITY),
+        (None, _) => (Vec4::new(0.0, 0.0, ssr, 0.0), Mat4::IDENTITY),
+    }
+}
+
 #[derive(Resource)]
 pub struct Reflection {
     pub image: Handle<Image>,
@@ -463,6 +490,13 @@ type PlacedWater<'w, 's> = Query<
     (With<MeshMaterial3d<WaterMaterial>>, Without<ReflectionCamera>),
 >;
 
+/// Whether the camera is under water, and the other cameras (a 3D scope's lens, a picture
+/// in picture) with their render layers: whether one draws water.
+type SubmergedViewers<'w, 's> = (
+    Option<Res<'w, crate::underwater::CameraSubmerged>>,
+    Query<'w, 's, (&'static Camera, Option<&'static RenderLayers>), (Without<ReflectionCamera>, Without<crate::fly::FlyCam>)>,
+);
+
 /// What put water on screen (module notes, "Only when water is seen").
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SeenWater {
@@ -742,7 +776,8 @@ fn update_reflection(
     probe: ResMut<WaterProbe>,
     pixels: ResMut<WaterPixels>,
     gate: ResMut<ReflectionGate>,
-    submerged: Option<Res<crate::underwater::CameraSubmerged>>,
+    // The other cameras (a 3D scope's lens, a picture in picture): whether one draws water.
+    submerged_viewers: SubmergedViewers,
 ) {
     update_reflection_with_readback(
         world,
@@ -760,7 +795,7 @@ fn update_reflection(
         probe,
         pixels,
         gate,
-        submerged,
+        submerged_viewers,
         crate::water::water_seen_buffer_enabled(),
     );
 }
@@ -785,7 +820,8 @@ fn update_reflection_with_readback(
     mut probe: ResMut<WaterProbe>,
     mut pixels: ResMut<WaterPixels>,
     mut gate: ResMut<ReflectionGate>,
-    submerged: Option<Res<crate::underwater::CameraSubmerged>>,
+    // The other cameras (a 3D scope's lens, a picture in picture): whether one draws water.
+    (submerged, viewers): SubmergedViewers,
     readback_written_by_shader: bool,
 ) {
     let Ok((mut camera, mut t, mut gt, mut proj, mut fog)) = refl.single_mut() else { return };
@@ -851,11 +887,10 @@ fn update_reflection_with_readback(
     let height = near_water.filter(|_| keep_active || start);
     // z: screen-space reflections stand in where this plane is not (graphics.rs).
     let ssr = if graphics.is_some_and(|g| g.water_reflections) { 1.0 } else { 0.0 };
-    let plane = match height {
-        Some(h) => Vec4::new(h, 1.0, ssr, 0.0),
-        None => Vec4::new(0.0, 0.0, ssr, 0.0),
-    };
-    cache.set_reflection_plane(&mut materials, plane);
+    let other_viewer = height.is_some() && viewers.iter().any(|(c, layers)| c.is_active && draws_water(layers));
+    let main_clip_from_world = main.map(|(_, main_gt, main_proj, _)| main_proj.get_clip_from_view() * main_gt.to_matrix().inverse());
+    let (plane, lookup) = reflection_lookup(height, ssr, main_clip_from_world, other_viewer);
+    cache.set_reflection_plane(&mut materials, plane, lookup);
     if camera.is_active != height.is_some() {
         camera.is_active = height.is_some();
         match (height, seen) {
@@ -1268,6 +1303,131 @@ mod tests {
         deliver(&mut app, drawn);
         tick(&mut app, 0.25);
         assert_reflection(&mut app, true);
+    }
+
+    /// The texture coordinate (0..1, y down) of a clip-space point.
+    fn uv(clip_from_world: Mat4, p: Vec3) -> Vec2 {
+        let c = clip_from_world * p.extend(1.0);
+        let ndc = c.truncate().truncate() / c.w;
+        Vec2::new(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5)
+    }
+
+    /// The mirror camera's own clip-from-world, built as [`update_reflection`] builds it
+    /// from a main camera at `eye` turned `pitch` degrees, for the plane y = h.
+    fn mirror_view(eye: Vec3, pitch: f32, h: f32) -> Mat4 {
+        let rotation = Quat::from_rotation_x(pitch.to_radians());
+        let normal = (rotation.inverse() * Vec3::NEG_Y).normalize();
+        let proj = PerspectiveProjection { fov: 75f32.to_radians(), aspect_ratio: 16.0 / 9.0, near: 5.0, near_clip_plane: normal.extend(h - CLIP_MARGIN - eye.y), ..default() };
+        let main = Transform::from_translation(eye).with_rotation(rotation).to_matrix();
+        let mirror = Mat4::from_translation(Vec3::Y * h) * Mat4::from_mat3a(reflection_matrix(Vec3::Y)) * Mat4::from_translation(Vec3::NEG_Y * h);
+        Projection::Perspective(proj).get_clip_from_view() * (mirror * main).inverse()
+    }
+
+    /// A scope lens camera at the main camera's eye and turn: the 3D scope's narrow,
+    /// square view (scope_view.rs `draw_lens`).
+    fn lens_view(eye: Vec3, pitch: f32) -> Mat4 {
+        let proj = PerspectiveProjection { fov: 0.1, aspect_ratio: 1.0, near: 5.0, ..default() };
+        let world_from_view = Transform::from_translation(eye).with_rotation(Quat::from_rotation_x(pitch.to_radians())).to_matrix();
+        Projection::Perspective(proj).get_clip_from_view() * world_from_view.inverse()
+    }
+
+    /// The water shader's lookup (water.wesl): the mirror image of a point above the
+    /// plane, projected by the view's own matrix or, with w = 1, the material's.
+    fn lookup_uv(plane: Vec4, material: Mat4, drawing_view: Mat4, point: Vec3) -> Vec2 {
+        let h = plane.x;
+        let mirrored = Vec3::new(point.x, 2.0 * h - point.y, point.z);
+        uv(if plane.w > 0.5 { material } else { drawing_view }, mirrored)
+    }
+
+    #[test]
+    fn the_scope_lens_finds_the_reflection_where_the_mirror_drew_it() {
+        // #5071: a hill top 10,000 units ahead of a camera 200 units above a lake at 0,
+        // looking 3° down, its reflection seen in the water through the 3D scope's lens.
+        let (eye, pitch, h) = (Vec3::new(0.0, 200.0, 0.0), -3.0, 0.0);
+        let hill = Vec3::new(200.0, 300.0, -10000.0);
+        let main = view(eye, pitch);
+        let lens = lens_view(eye, pitch);
+        let drawn_at = uv(mirror_view(eye, pitch, h), hill);
+        assert!(drawn_at.cmpge(Vec2::ZERO).all() && drawn_at.cmple(Vec2::ONE).all(), "{drawn_at}");
+        let in_lens = uv(lens, Vec3::new(hill.x, 2.0 * h - hill.y, hill.z));
+        assert!(in_lens.cmpge(Vec2::ZERO).all() && in_lens.cmple(Vec2::ONE).all(), "the reflection is inside the lens: {in_lens}");
+        // The main view finds it by its own matrix, as before (no other camera: w = 0).
+        let (plane, m) = reflection_lookup(Some(h), 1.0, Some(main), false);
+        assert_eq!((plane, m), (Vec4::new(h, 1.0, 1.0, 0.0), Mat4::IDENTITY));
+        assert!(lookup_uv(plane, m, main, hill).distance(drawn_at) < 1e-4, "the main view's lookup");
+        // The lens by its own projection lands elsewhere in the texture (the bug).
+        assert!(in_lens.distance(drawn_at) > 0.05, "the lens's own projection is the wrong lookup: {in_lens} against {drawn_at}");
+        // With the lens on, every view takes the main view's matrix: the lens and the
+        // main view both find the hill where the mirror drew it.
+        let (plane, m) = reflection_lookup(Some(h), 1.0, Some(main), true);
+        assert_eq!((plane, m), (Vec4::new(h, 1.0, 1.0, 1.0), main));
+        for drawing in [lens, main] {
+            assert!(lookup_uv(plane, m, drawing, hill).distance(drawn_at) < 1e-4, "lookup through {drawing:?}");
+        }
+    }
+
+    #[test]
+    fn the_lookup_matrix_is_left_alone_without_a_mirror_or_another_camera() {
+        let main = view(Vec3::new(0.0, 200.0, 0.0), -3.0);
+        // No plane: nothing to look up, whatever cameras are on.
+        assert_eq!(reflection_lookup(None, 0.0, Some(main), true), (Vec4::ZERO, Mat4::IDENTITY));
+        assert_eq!(reflection_lookup(None, 1.0, None, false), (Vec4::new(0.0, 0.0, 1.0, 0.0), Mat4::IDENTITY));
+        // No main camera to take the matrix from: the drawing view's own (w = 0).
+        assert_eq!(reflection_lookup(Some(5.0), 0.0, None, true), (Vec4::new(5.0, 1.0, 0.0, 0.0), Mat4::IDENTITY));
+    }
+
+    #[test]
+    fn cameras_on_any_slots_water_layer_draw_water() {
+        use crate::place_layers::Slot;
+        assert!(!draws_water(None), "the default layer is the world's alone");
+        assert!(!draws_water(Some(&RenderLayers::from_layers(&[0, crate::decals::DECAL_LAYER]))));
+        assert!(!draws_water(Some(&RenderLayers::layer(crate::sky::ARMS_LAYER))));
+        for slot in Slot::ALL {
+            let (place, water, decal) = slot.layers();
+            assert!(draws_water(Some(&RenderLayers::from_layers(&[place, water, decal]))), "{slot:?}");
+        }
+    }
+
+    #[test]
+    fn a_water_drawing_camera_switches_the_lookup_to_the_main_views_matrix() {
+        let (mut app, main, _data) = scheduled_reflection();
+        tick(&mut app, 0.25);
+        let drawn = probe_sample(&app, 25);
+        deliver(&mut app, drawn);
+        tick(&mut app, 0.25);
+        assert_reflection(&mut app, true);
+        let lookup = |app: &App| {
+            let materials = app.world().resource::<Assets<WaterMaterial>>();
+            let (_, m) = materials.iter().next().unwrap();
+            (m.params.reflection_plane, m.params.reflection_clip_from_world)
+        };
+        // A scope lens camera under the main camera, drawing water.
+        let lens = app
+            .world_mut()
+            .spawn((
+                Camera3d::default(),
+                Camera { order: -4, ..default() },
+                Projection::Perspective(PerspectiveProjection { fov: 0.1, aspect_ratio: 1.0, near: 5.0, ..default() }),
+                RenderLayers::from_layers(&[0, WATER_LAYER]),
+                Transform::IDENTITY,
+                ChildOf(main),
+            ))
+            .id();
+        let drawn = probe_sample(&app, 25);
+        deliver(&mut app, drawn);
+        tick(&mut app, 0.25);
+        let (plane, m) = lookup(&app);
+        assert_eq!(plane.w, 1.0);
+        let world = app.world_mut();
+        let (gt, proj) = world.query::<(&GlobalTransform, &Projection)>().get(world, main).unwrap();
+        let expected = proj.get_clip_from_view() * gt.to_matrix().inverse();
+        assert!(m.abs_diff_eq(expected, 1e-6), "{m:?} against {expected:?}");
+        // The lens put away: back to each view's own matrix, the materials as before.
+        app.world_mut().get_mut::<Camera>(lens).unwrap().is_active = false;
+        let drawn = probe_sample(&app, 25);
+        deliver(&mut app, drawn);
+        tick(&mut app, 0.25);
+        assert_eq!(lookup(&app), (Vec4::new(100.0, 1.0, 1.0, 0.0), Mat4::IDENTITY));
     }
 
     #[test]
@@ -1690,7 +1850,7 @@ mod tests {
                  probe: ResMut<WaterProbe>,
                  pixels: ResMut<WaterPixels>,
                  gate: ResMut<ReflectionGate>,
-                 submerged: Option<Res<crate::underwater::CameraSubmerged>>| {
+                 submerged_viewers: SubmergedViewers| {
                     update_reflection_with_readback(
                         world,
                         streamer,
@@ -1707,7 +1867,7 @@ mod tests {
                         probe,
                         pixels,
                         gate,
-                        submerged,
+                        submerged_viewers,
                         false,
                     );
                 },
