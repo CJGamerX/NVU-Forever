@@ -484,6 +484,22 @@ fn on_screen(cam: &Camera, t: &GlobalTransform, size: Vec2, p: [f32; 3]) -> Opti
 /// The name tags' switches: on, the hidden ones, and the drinking contest's screen and stage.
 type TagParams<'w> = (Res<'w, NameTags>, Res<'w, HiddenTags>, Option<Res<'w, crate::drink_contest::DrinkScreen>>, Option<Res<'w, crate::drink_world::DrinkWorld>>);
 
+/// The local player has no stand-in to hang a tag on. Show the public text the host
+/// sent back, above the crosshair and below the top edge [design]. It goes through the
+/// same wrapping, lifetime and HUD safe-zone checks as the other players' bubbles.
+fn own_bubble(me: Option<u8>, chat: Option<&crate::coop_chat::Chat>, now: f64) -> Option<(Shown, Vec2)> {
+    let text = chat?.bubble(me?, now)?;
+    let shown = Shown {
+        kind: MarkKind::NameTag,
+        label: String::new(),
+        distance: None,
+        focus: true,
+        fade: (1.0, 1.0),
+        bubble: Some(text.to_owned()),
+    };
+    Some((shown, Vec2::new(0.5, 0.24)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw(
     mut commands: Commands,
@@ -523,6 +539,9 @@ fn draw(
         // its result banner), nor under its win shot, which outlasts the loser's screen a moment.
         let contest = drink.as_deref().is_some_and(|d| d.0.is_some()) || stage.as_deref().is_some_and(|w| w.stage.is_some());
         let now = real.elapsed_secs_f64();
+        if !contest {
+            want.extend(own_bubble(mates.me, chat.as_deref(), now));
+        }
         let bubble_of = |id: u8| chat.as_deref().and_then(|c| c.bubble(id, now)).map(str::to_string);
         let any_bubble = mates.mates.iter().any(|m| bubble_of(m.id).is_some());
         if (tags.on || any_bubble) && !contest {
@@ -767,6 +786,27 @@ mod tests {
         let top = head_top(Some(&[10.0, 20.0, 130.0]), [10.0, 20.0, 0.0]);
         assert_eq!(top, [10.0, 20.0, 144.0]);
         assert_eq!(head_top(None, [10.0, 20.0, 0.0]), top, "a puppet not drawn yet: about the same");
+    }
+
+    #[test]
+    fn the_sender_sees_only_the_public_text_the_host_returned() {
+        use crate::coop_chat::{Chat, HostChat, Kind, Room};
+        let room = Room { players: vec![0, 1], ..Room::default() };
+        for me in [0, 1] {
+            let mut chat = Chat::default();
+            let mut host = HostChat::default();
+            let sent = chat.say("hello from a player", Kind::Public, None, 256);
+            assert!(own_bubble(Some(me), Some(&chat), 1.0).is_none());
+            let accepted = host.take(me, &sent[0].1, 1.0, 10, &room);
+            let echo = accepted.iter().find(|d| d.to == me).unwrap();
+            chat.receive(&echo.blobs[0], 1.0).unwrap();
+            let (mark, _) = own_bubble(Some(me), Some(&chat), 2.0).unwrap();
+            assert_eq!(mark.bubble.as_deref(), Some("hello from"));
+            assert!(mark.label.is_empty());
+            assert!(own_bubble(None, Some(&chat), 2.0).is_none());
+            assert!(own_bubble(Some(1 - me), Some(&chat), 2.0).is_none());
+            assert!(own_bubble(Some(me), Some(&chat), 20.0).is_none());
+        }
     }
 
     #[test]

@@ -130,7 +130,8 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   only ever drawn as plain text.
 - A public message shows over its sender's head for 4 s and a little more for each
   character (at most 12 s), wrapped and at most 6 lines, ending in "..."; the name tag
-  stands above it while it shows.
+  stands above it while it shows. The sender has no stand-in on their own screen, so
+  their copy appears above the crosshair once the host returns the accepted text [design].
 - Negotiated per link as optional feature `8124` (`engine/nvf-coop/features/coop-chat.wire`):
   unpatched peers still join and play normally; `game::CHAT` is gated per peer on agreement.
 
