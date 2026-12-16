@@ -773,6 +773,24 @@ fn stop_filtering(state: &mut SceneCube, commands: &mut Commands) {
     }
 }
 
+/// Abort an in-flight capture or filter on a recoverable early return (`FlyCam` or its
+/// synthetic cube temporarily missing): drop any active filter light, return to
+/// [`Stage::Idle`] so partial faces are never resumed later, and re-arm `room_pending` when
+/// no capture of this room has finished yet so capture resumes once the camera or synthetic
+/// cube returns.
+fn abort_in_flight(state: &mut SceneCube, commands: &mut Commands) {
+    match state.stage {
+        Stage::Capturing { .. } | Stage::Filtering { .. } => {
+            stop_filtering(state, commands);
+            state.stage = Stage::Idle;
+            if !state.has_result {
+                state.room_pending = true;
+            }
+        }
+        Stage::Idle | Stage::Fading => {}
+    }
+}
+
 /// The main world's part (module notes): wait for the synthetic cube, then schedule faces,
 /// start the filter and bind its result.
 #[allow(clippy::too_many_arguments)]
@@ -898,14 +916,14 @@ fn drive(
     }
     let Some((fly_entity, gt, _, env, fly_projection, fly_fog)) = fly else {
         camera.is_active = false;
-        stop_filtering(&mut state, &mut commands);
+        abort_in_flight(&mut state, &mut commands);
         return;
     };
     let Some((cube, attached)) = synthetic else {
         // The world camera lost its synthetic cube (replaced, or a new camera): drop ours too
         // until the synthetic one is back.
         camera.is_active = false;
-        stop_filtering(&mut state, &mut commands);
+        abort_in_flight(&mut state, &mut commands);
         if state.bound.is_some() {
             state.bound = None;
             state.fallbacks += 1;
@@ -1687,6 +1705,24 @@ mod tests {
         assert_eq!(copied_mask(3 << 8 | 0b101, 4), 0);
     }
 
+    /// Spawn a world camera holding a ready synthetic reflection cube.
+    fn spawn_fly_cam(world: &mut World) -> Entity {
+        let mut cube = ReflectionCube::new(&mut world.resource_mut::<Assets<Image>>());
+        cube.set_levels(Vec::new());
+        reflection_cube::test_support::mark_uploaded(&cube);
+        let light = cube.light();
+        world
+            .spawn((
+                FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 },
+                Camera3d::default(),
+                GlobalTransform::IDENTITY,
+                Projection::Perspective(PerspectiveProjection::default()),
+                cube,
+                light,
+            ))
+            .id()
+    }
+
     /// A minimal app running [`drive`] with a world camera holding a ready synthetic cube.
     fn drive_app(initial_slot: crate::place_layers::Slot) -> (App, Entity) {
         let mut app = App::new();
@@ -1698,41 +1734,48 @@ mod tests {
             .init_resource::<Time<Real>>()
             .insert_resource(crate::place_layers::PlaceSlots { current: initial_slot, staged: None })
             .add_systems(Update, drive);
-        let mut cube = ReflectionCube::new(&mut app.world_mut().resource_mut::<Assets<Image>>());
-        cube.set_levels(Vec::new());
-        reflection_cube::test_support::mark_uploaded(&cube);
-        let light = cube.light();
-        let fly = app
-            .world_mut()
-            .spawn((
-                FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 },
-                Camera3d::default(),
-                GlobalTransform::IDENTITY,
-                Projection::Perspective(PerspectiveProjection::default()),
-                cube,
-                light,
-            ))
-            .id();
+        let fly = spawn_fly_cam(app.world_mut());
         (app, fly)
     }
 
-    /// Start a capture app and place it in `Stage::Filtering` with a live
-    /// `GeneratedEnvironmentMapLight` on `filters[into]`.
-    fn filtering_app(into: usize) -> (App, Entity, Entity) {
+    /// Start a capture app with a filled outdoor `ReflectionSky` and place it in `stage`
+    /// (`!has_result`, `settle_at = None`, `room_pending = false`, `refresh = 1`). When
+    /// `stage` is `Stage::Filtering { into, .. }`, installs `GeneratedEnvironmentMapLight` on
+    /// `filters[into]` and returns that filter entity.
+    fn in_flight_app(stage: Stage) -> (App, Entity, Option<Entity>) {
         let (mut app, fly) = drive_app(crate::place_layers::Slot::A);
+        let mut sky = crate::reflection_sky::ReflectionSky::default();
+        sky.set_shown_for_test(crate::reflection_sky::ShownFill {
+            fills: 1,
+            indoors: false,
+            cell: None,
+            room: None,
+            light: LightKey { colours: [Vec3::splat(0.5); 5], dir: Vec3::Y, lit: true },
+        });
+        app.insert_resource(sky);
         app.update();
-        let (filter, raw) = {
+        let filter_and_raw = {
             let mut state = app.world_mut().resource_mut::<SceneCube>();
             assert_eq!(state.phase, Phase::On);
-            state.stage = Stage::Filtering { since: state.frame, into };
-            (state.filters.expect("filter entities")[into], state.raw.clone())
+            state.room_pending = false;
+            state.has_result = false;
+            state.settle_at = None;
+            state.refresh = 1;
+            state.stage = stage;
+            match stage {
+                Stage::Filtering { into, .. } => Some((state.filters.expect("filter entities")[into], state.raw.clone())),
+                _ => None,
+            }
         };
-        app.world_mut().entity_mut(filter).insert(GeneratedEnvironmentMapLight {
-            environment_map: raw,
-            intensity: reflection_cube::light_unit(),
-            ..default()
+        let filter = filter_and_raw.map(|(entity, raw)| {
+            app.world_mut().entity_mut(entity).insert(GeneratedEnvironmentMapLight {
+                environment_map: raw,
+                intensity: reflection_cube::light_unit(),
+                ..default()
+            });
+            assert!(app.world().get::<GeneratedEnvironmentMapLight>(entity).is_some());
+            entity
         });
-        assert!(app.world().get::<GeneratedEnvironmentMapLight>(filter).is_some());
         (app, fly, filter)
     }
 
@@ -1771,30 +1814,72 @@ mod tests {
         }
     }
 
-    /// Early returns during `Stage::Filtering` (`blend_failed`, missing `FlyCam`, missing
-    /// synthetic cube) remove `GeneratedEnvironmentMapLight` and reset to `Stage::Idle` (#8334).
+    /// Early returns during `Stage::Filtering` (`blend_failed`) and during `Stage::Capturing`
+    /// or `Stage::Filtering` (missing `FlyCam`, missing synthetic cube) remove
+    /// `GeneratedEnvironmentMapLight`, reset to `Stage::Idle` without resuming stale partial
+    /// faces, and re-arm `room_pending` when `!has_result` so capture resumes once the camera
+    /// or synthetic cube returns (#8334).
     #[test]
-    fn early_returns_during_filtering_remove_generated_env_map_and_reset_stage() {
-        // Blend pipeline failure.
-        let (mut app, _, filter) = filtering_app(0);
+    fn early_returns_during_capture_or_filtering_clean_up_and_rearm_room_pending() {
+        // Blend pipeline failure during filtering enters Phase::Off and drops the filter.
+        let (mut app, _, filter) = in_flight_app(Stage::Filtering { since: 1, into: 0 });
+        let filter = filter.expect("filter entity");
         app.world().resource::<SceneCube>().shared.blend_failed.store(true, Ordering::Release);
         app.update();
         assert!(app.world().get::<GeneratedEnvironmentMapLight>(filter).is_none(), "blend failure drops the filter");
         assert_eq!(app.world().resource::<SceneCube>().stage, Stage::Idle);
         assert!(matches!(app.world().resource::<SceneCube>().phase, Phase::Off(_)));
 
-        // Missing FlyCam.
-        let (mut app, fly, filter) = filtering_app(1);
-        app.world_mut().despawn(fly);
-        app.update();
-        assert!(app.world().get::<GeneratedEnvironmentMapLight>(filter).is_none(), "missing FlyCam drops the filter");
-        assert_eq!(app.world().resource::<SceneCube>().stage, Stage::Idle);
+        // Recoverable interruptions while `!has_result && settle_at.is_none()`:
+        // both Stage::Capturing and Stage::Filtering reset to Idle, clear any active filter
+        // light, re-arm room_pending, and resume a fresh capture when FlyCam / synthetic cube
+        // returns.
+        for (label, stage) in [
+            ("capturing", Stage::Capturing { scheduled: 0b00_0111, last: 1 }),
+            ("filtering", Stage::Filtering { since: 1, into: 1 }),
+        ] {
+            // Missing FlyCam.
+            let (mut app, fly, filter) = in_flight_app(stage);
+            app.world_mut().despawn(fly);
+            app.update();
+            if let Some(f) = filter {
+                assert!(app.world().get::<GeneratedEnvironmentMapLight>(f).is_none(), "{label}: missing FlyCam drops filter");
+            }
+            {
+                let state = app.world().resource::<SceneCube>();
+                assert_eq!(state.stage, Stage::Idle, "{label}: missing FlyCam resets to Idle");
+                assert!(state.room_pending, "{label}: missing FlyCam re-arms room_pending");
+            }
+            spawn_fly_cam(app.world_mut());
+            app.update();
+            {
+                let state = app.world().resource::<SceneCube>();
+                assert!(matches!(state.stage, Stage::Capturing { scheduled: 1, .. }), "{label}: fresh capture resumes after FlyCam returns, got {:?}", state.stage);
+                assert_eq!(state.refresh, 2, "{label}: new refresh started");
+                assert!(!state.room_pending, "{label}: room_pending consumed on resume");
+            }
 
-        // Missing synthetic cube on FlyCam.
-        let (mut app, fly, filter) = filtering_app(0);
-        app.world_mut().entity_mut(fly).remove::<ReflectionCube>();
-        app.update();
-        assert!(app.world().get::<GeneratedEnvironmentMapLight>(filter).is_none(), "missing synthetic cube drops the filter");
-        assert_eq!(app.world().resource::<SceneCube>().stage, Stage::Idle);
+            // Missing synthetic cube on FlyCam.
+            let (mut app, fly, filter) = in_flight_app(stage);
+            let saved_cube = app.world().get::<ReflectionCube>(fly).expect("synthetic cube").clone();
+            app.world_mut().entity_mut(fly).remove::<ReflectionCube>();
+            app.update();
+            if let Some(f) = filter {
+                assert!(app.world().get::<GeneratedEnvironmentMapLight>(f).is_none(), "{label}: missing synthetic cube drops filter");
+            }
+            {
+                let state = app.world().resource::<SceneCube>();
+                assert_eq!(state.stage, Stage::Idle, "{label}: missing synthetic cube resets to Idle");
+                assert!(state.room_pending, "{label}: missing synthetic cube re-arms room_pending");
+            }
+            app.world_mut().entity_mut(fly).insert(saved_cube);
+            app.update();
+            {
+                let state = app.world().resource::<SceneCube>();
+                assert!(matches!(state.stage, Stage::Capturing { scheduled: 1, .. }), "{label}: fresh capture resumes after synthetic cube returns, got {:?}", state.stage);
+                assert_eq!(state.refresh, 2, "{label}: new refresh started");
+                assert!(!state.room_pending, "{label}: room_pending consumed on resume");
+            }
+        }
     }
 }

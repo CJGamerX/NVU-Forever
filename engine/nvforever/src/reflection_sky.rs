@@ -1224,6 +1224,11 @@ impl ReflectionSky {
         self.shown.as_ref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_shown_for_test(&mut self, fill: ShownFill) {
+        self.shown = Some(fill);
+    }
+
     /// The summary line (without its prefix).
     pub fn line(&self) -> String {
         match self.phase {

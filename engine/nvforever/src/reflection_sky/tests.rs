@@ -1137,8 +1137,9 @@ fn room_probes_follow_the_current_slot_and_spawn_on_slots_b_and_c() {
     }
 }
 
-/// Staged-place lamps (under a Slot B `PlaceRoot` while Slot A is current, and under a Slot
-/// A `PlaceRoot` while Slot B is current) are excluded from the gathered lamps (#8334).
+/// Staged-place lamps (under a Slot B `PlaceRoot` while Slot A is current, under a Slot A
+/// `PlaceRoot` while Slot B is current, and across interior-to-interior Slot B <-> Slot C)
+/// are excluded from the gathered lamps (#8334).
 #[test]
 fn staged_place_lamps_are_excluded_from_gathered_lamps() {
     use crate::place_layers::{tag, PlaceLayered, PlaceRoot, PlaceSlots, Slot};
@@ -1201,4 +1202,26 @@ fn staged_place_lamps_are_excluded_from_gathered_lamps() {
     app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(1));
     settle(&mut app);
     assert_eq!(lamp_ids(&app), vec![lamp_a.to_bits()], "tagged staged Slot B lamp excluded while Slot A is current");
+
+    // Interior-to-interior: stage a Slot C place alongside Slot B and verify exclusion both ways.
+    let root_c = app.world_mut().spawn(PlaceRoot { slot: Slot::C }).id();
+    let cell_c = app.world_mut().spawn(ChildOf(root_c)).id();
+    let lamp_c = spawn_lamp(app.world_mut(), cell_c, Vec3::new(0.0, 50.0, 100.0), [0.3, 1.0, 0.4]);
+    tag_schedule.run(app.world_mut());
+    assert_eq!(app.world().get::<PlaceLayered>(lamp_c), Some(&PlaceLayered(Slot::C)));
+
+    app.insert_resource(PlaceSlots { current: Slot::B, staged: Some(Slot::C) });
+    app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(1));
+    settle(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp_b.to_bits()], "staged Slot C lamp excluded while Slot B is current");
+
+    app.insert_resource(PlaceSlots { current: Slot::C, staged: Some(Slot::B) });
+    app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(1));
+    settle(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp_c.to_bits()], "staged Slot B lamp excluded while Slot C is current");
+
+    app.insert_resource(PlaceSlots { current: Slot::B, staged: Some(Slot::C) });
+    app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(1));
+    settle(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp_b.to_bits()], "crossing back from Slot C to Slot B excludes Slot C lamp");
 }
