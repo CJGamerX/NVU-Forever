@@ -4,9 +4,10 @@
 //! `--pos` and the other world arguments without `--play`, open the free-camera explorer:
 //! terrain and objects of a worldspace from the user's own game data, streamed around the
 //! camera (docs/design/layer3.md). Read-only: plugins and archives are only read.
-//! Without `--esm-schema`, `--nif-schema` and NVF_PLAY_SCRIPT_FUNCTIONS the schemas are
-//! looked for in `schemas/` beside the program (the release archive's layout,
-//! tools/release/README-release.md), else in the build's checkout.
+//! Without `--esm-schema` and `--nif-schema` the schemas are looked for in `schemas/`
+//! beside the program (the release archive's layout, tools/release/README-release.md),
+//! else in the build's checkout. The script function catalogue is built into the program;
+//! NVF_PLAY_SCRIPT_FUNCTIONS overrides it (#7897).
 //!
 //! Keys: W/A/S/D move, Q/E down/up, Shift faster, right mouse drag look, wheel speed,
 //! F12 screenshot, Esc quit. With `--play` the camera is the player instead (Layer 4,
@@ -58,11 +59,14 @@ mod nif_mirror;
 mod codemod_anim;
 mod codemod_anim_ik;
 mod codemod_motion;
+mod codemod_motion_debug;
 mod codemod_rig;
 mod codemod_ui_menus;
 mod codemod_devtools;
 mod codemod_world_sim;
 mod codemod_gltf;
+mod codemod_gltf_pbr;
+mod codemod_gltf_prep;
 mod codemod_content;
 mod codemod_hud;
 mod codemod_probe;
@@ -183,6 +187,7 @@ mod head_look;
 mod rigid_head_probe;
 mod idles;
 mod light_shadow_casters;
+mod anim_probe;
 mod lamp_probe;
 mod light_shadow_detail;
 mod light_shadows;
@@ -338,6 +343,8 @@ mod upscaler;
 mod speech_look;
 mod stream_pace;
 mod stress_sample;
+mod texture_swap_aid;
+mod texture_streaming;
 mod profile;
 mod perf_overlay;
 mod place_layers;
@@ -1634,12 +1641,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     let launched = std::time::Instant::now();
     let mut line = with_default_mode(line);
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)) {
+        // The function catalogue is built into the program (fnv_script::table::FUNCTIONS_JSON):
+        // a `schemas/script/functions.json` beside it is not taken, as it may be another
+        // build's (#7897); NVF_PLAY_SCRIPT_FUNCTIONS still names one explicitly.
         line = with_schemas_beside(line, &dir);
-        let functions = dir.join("schemas").join("script").join("functions.json");
-        if std::env::var_os("NVF_PLAY_SCRIPT_FUNCTIONS").is_none() && functions.is_file() {
-            // Before any thread starts; read by the script engines (nvf_play::script, residents.rs).
-            std::env::set_var("NVF_PLAY_SCRIPT_FUNCTIONS", &functions);
-        }
     }
     let parsed = Args::try_parse_from(&line);
     // Even help, version and parse errors need their standard streams before printing.
@@ -2541,6 +2546,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     app.add_systems(Startup, move || info!("texture size: {}", texture_size::describe(mip_skip)));
     // The screen-space skin pass's developer aid (`NVF_SSSS=0`, only in a build with the aids).
     nvf_assets::authored::set_screen_sss_off(nvf_assets::authored::screen_sss_env_off(dev_aids::var(nvf_assets::authored::SCREEN_SSS_ENV).as_deref()));
+    // The additive shapes' check of the frame copy they read (`NVF_ADD_DISPLAY=copy|linear`,
+    // #6248; only in a build with the aids), fixed before the first pipeline.
+    let add_display_aid = nvf_assets::nif_material::AddDisplayAid::parse(dev_aids::var(nvf_assets::nif_material::ADD_DISPLAY_ENV).as_deref());
+    nvf_assets::nif_material::set_add_display_aid(add_display_aid);
+    if add_display_aid != nvf_assets::nif_material::AddDisplayAid::Off {
+        app.add_systems(Startup, move || info!("additive shapes: developer aid {}={add_display_aid:?}", nvf_assets::nif_material::ADD_DISPLAY_ENV));
+    }
     app.add_systems(Startup, move || info!("subsurface scattering: {}", if !sss { "off" } else if nvf_assets::authored::sss_enabled() { "on" } else { "off (needs Physical lighting)" }));
     app.add_systems(Startup, move || info!("physical PBR: {physical_words}"));
     // The ray-traced lighting rows (rt_settings.rs, #3009): the run's choice by the same rule,
@@ -2644,6 +2656,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // The GPU row (#6636): decided before the DLSS loader (which pins no GPU over the
     // player's) and the renderer (which is asked for it, gpu_choice.rs).
     gpu_choice::at_start(play_settings || benchmark_reads_ini);
+    // The player's override of the ray-traced rows' known-crash rule (#8069), read the same way
+    // (rtgi_volume.rs `known_crash_key_at_start`), before the renderer asks the rule; a value it
+    // does not understand is warned of once the log is up.
+    let known_crash_warning = rtgi_volume::known_crash_key_at_start(play_settings || benchmark_reads_ini);
     if startup.loads_streamline() {
         app.add_plugins(dlss::DlssInitPlugin);
     }
@@ -2999,6 +3015,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_systems(PostUpdate, sky::log_sun_cascades.after(bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades).before(shadow_anchor::anchor_cascades))
     .add_systems(Startup, (crash::report_start, report_archives, forget_missing_mod_models))
     .add_systems(Startup, move || cpu_placed.report())
+    .add_systems(Startup, move || {
+        if let Some(w) = &known_crash_warning {
+            warn!("{w}");
+        }
+    })
     .add_plugins(start_times::StartTimesPlugin);
     // Android keeps local crash logs but exposes neither player-report collection nor its form.
     if !cfg!(target_os = "android") {
@@ -3076,6 +3097,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             install_code_mods(&mut app, &args, fnv_install::EngineHome::user);
         }
         app.add_plugins(nvf_play::PlayPlugin(data))
+            .init_resource::<world::ZeroEspClimateBackup>()
             .add_systems(Update, (worldspace::switch, world::travel, world::cell_image_space, world::cell_lighting).chain().after(nvf_play::PlaySet::Input).before(world::stream).before(sky::weather_region))
             // Seamless doors' render side: the staged place, its swap (#5771).
             .add_plugins(world::SeamlessWorldPlugin)
@@ -3088,6 +3110,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         // Animation groups scripts play on objects (object_anims.rs).
         app.add_plugins(object_anims::ObjectAnimsPlugin);
         // Owned Code Mods 0.2 Phase 2B animation clip layers, bone-attached props, and weather-tick observer.
+        app.add_plugins(codemod_gltf_pbr::CodemodPbrPlugin);
         app.add_plugins(codemod_anim::CodemodAnimPlugin);
         // The flashlight's light on the front of the player's body (flashlight.rs).
         app.add_plugins(flashlight::FlashlightPlugin);
@@ -3189,6 +3212,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(split::SplitPlugin(split::SplitArgs { start: args.split, p2: args.split_p2.clone() }));
             // The stress tests' samples (NVF_PLAY_TEST_SAMPLE; nothing without it).
             app.add_plugins(stress_sample::StressSamplePlugin);
+            // Textures changed in resolution in place and back, with what it cost
+            // (NVF_PLAY_TEST_TEXTURE_SWAP; nothing without it; texture_swap_aid.rs).
+            app.add_plugins(texture_swap_aid::TextureSwapAidPlugin);
+            // World textures start low and reload sharper where seen big: the Graphics row
+            // Texture streaming, read once at the start, a `--play` run's only (the test aid
+            // NVF_TEXTURE_STREAMING overrides it; nothing while off; texture_streaming.rs).
+            app.add_plugins(texture_streaming::TextureStreamingPlugin { read_ini: play_settings });
             // The span profile (NVF_PLAY_TEST_PROFILE; nothing without it; profile.rs).
             app.add_plugins(profile::ProfilePlugin);
             app.add_plugins(frame_telemetry::FrameTelemetryPlugin(args.data().to_path_buf()));
@@ -3536,6 +3566,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         );
         register_codemod_devtools(&mut app, dev_cfg);
     }
+
     if play_settings {
         settings::register(&mut app);
         dlss_download::add(&mut app);
@@ -3818,6 +3849,13 @@ fn install_code_mods(
             .unwrap_or_default();
         launch.set_phase2d_bridge(bridge2d.clone());
         app.insert_resource(bridge2d);
+        let bridge3a = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3a::Phase3aBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3a_bridge(bridge3a.clone());
+        app.insert_resource(bridge3a);
         let bridge3b = app
             .world()
             .get_resource::<nvf_play::codemod_p3b::Phase3bBridge>()
@@ -3833,6 +3871,14 @@ fn install_code_mods(
             }
         }
         app.insert_resource(bridge3b);
+        let bridge3_1_assets = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3_1_assets::Phase3_1AssetsBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3_1_assets_bridge(bridge3_1_assets.clone());
+        app.insert_resource(bridge3_1_assets);
+        app.add_plugins(codemod_gltf_prep::CodemodAssetPrepPlugin);
         app.add_plugins(codemod_world_builder::WorldBuilderPlugin);
         let bridge3c = app
             .world()
@@ -3875,6 +3921,13 @@ fn install_code_mods(
             .unwrap_or_default();
         launch.set_phase3h_bridge(bridge3h.clone());
         app.insert_resource(bridge3h);
+        let bridge_audio_live = app
+            .world()
+            .get_resource::<nvf_play::codemod_audio_live::AudioLiveBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_audio_live_bridge(bridge_audio_live.clone());
+        app.insert_resource(bridge_audio_live);
         app.add_plugins(codemod_world_sim::CodemodWorldSimPlugin);
         let bridge4a = app
             .world()
@@ -4204,14 +4257,16 @@ pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky
                 warn!("game clock: {e}");
             }
         }
-    } else if let Ok(c) = sim.world.calendar() {
-        sky.follow_game_clock(c.hour, c.days_passed);
     }
-    // The clouds' time jumps read the date, which turns at midnight (#7797): noted on the
-    // frames the sky follows or sets the game clock (not while the time-lapse, a still sky or
-    // an hour preview holds the sky), the hand-set first frame of a run included.
+    // The clouds' time jumps and the climate's hour read the date, which turns at midnight
+    // (#7797, #7924): noted on the frames the sky follows or sets the game clock (not while the
+    // time-lapse, a still sky or an hour preview holds the sky), the hand-set first frame of a
+    // run included, and before the sky follows it, so a roll the step makes reads this frame's.
     if let Ok(c) = sim.world.calendar() {
         sky.note_calendar(&c, sim.world.instance_id());
+        if !set_by_hand {
+            sky.follow_game_clock(c.hour, c.days_passed);
+        }
     }
     *shown = Some(sky.hour);
 }

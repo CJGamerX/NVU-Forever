@@ -327,7 +327,23 @@ export type MeshInstanceSpec = {
     visible: boolean?,
 }
 
-export type SoundSource = string | FormId | { asset: string } | { form: FormId }
+export type SoundSource = string | FormId | { asset: string } | { form: FormId } | { vfs_path: string }
+
+export type InitialAudioDecision = {
+    send: number?,
+    no_reverb: boolean?,
+    level_db: number?,
+    muffle: number?,
+    lowpass_hz: number?,
+}
+
+export type PlaySoundOptions = {
+    category: string?,
+    initial_decision: InitialAudioDecision?,
+}
+
+export type RayFilter = "sound" | "sight" | "static-only"
+export type RaySegment = { from: Vec3, to: Vec3 }
 
 export type MusicLayerSpec = {
     name: string,
@@ -369,14 +385,19 @@ declare vfx: {
     update_mesh_instance: (handle: OwnedHandle, transform: Transform, visible: boolean) -> (boolean?, HostError?),
 }
 
+type AnimIkOwnedHandle = any
+
 declare audio: {
-    play_sound_2d: (source: SoundSource, volume: number?, pitch: number?) -> (OwnedHandle?, HostError?),
-    play_sound_3d: (source: SoundSource, pos: Vec3, volume: number, pitch: number, min_dist: number, max_dist: number) -> (OwnedHandle?, HostError?),
-    attach_sound_to_ref: (source: SoundSource, target: FormId, volume: number, pitch: number, min_dist: number, max_dist: number, loop_audio: boolean) -> (OwnedHandle?, HostError?),
+    play_voice_with_lip: (rig: AnimIkOwnedHandle, spec: { audio: string, lip: string?, jaw: string?, channels: {[string]: string}?, fade_ms: number? }) -> (OwnedHandle?, HostError?),
+    play_sound_2d: (source: SoundSource, volume: number?, pitch: number?, opts: PlaySoundOptions?) -> (OwnedHandle?, HostError?),
+    play_sound_3d: (source: SoundSource, pos: Vec3, volume: number, pitch: number, min_dist: number, max_dist: number, opts: PlaySoundOptions?) -> (OwnedHandle?, HostError?),
+    attach_sound_to_ref: (source: SoundSource, target: FormId, volume: number, pitch: number, min_dist: number, max_dist: number, loop_audio: boolean, opts: PlaySoundOptions?) -> (OwnedHandle?, HostError?),
     update_sound: (handle: OwnedHandle, volume: number, pitch: number, pos: Vec3?) -> (boolean?, HostError?),
     set_music_layer: (spec: MusicLayerSpec) -> (boolean?, HostError?),
     clear_music_layer: (name: string) -> (boolean?, HostError?),
     stop_sound: (handle: OwnedHandle) -> (boolean?, HostError?),
+    is_playing: (handle: OwnedHandle) -> boolean,
+    stop_sound_fade: (handle: OwnedHandle, fade_ms: number) -> (boolean?, HostError?),
 }
 
 export type SwingMode = "spring" | "pendulum"
@@ -473,8 +494,11 @@ declare input: {
     consume_control: (control_name: string) -> (boolean?, HostError?),
 }
 
+export type BodyVisibility = "inherit" | "hide-third-person" | "hide-all"
+
 declare camera: {
     set_layer: (spec: LayerSpec, patch: CameraLayerPatch) -> (boolean?, HostError?),
+    set_layer_with_body: (spec: LayerSpec, patch: CameraLayerPatch, visibility: BodyVisibility) -> (boolean?, HostError?),
     clear_layer: (name: string) -> (boolean?, HostError?),
 }
 
@@ -491,6 +515,7 @@ declare spatial: {
     sample_terrain_height: (x: number, y: number) -> number?,
     get_biome: (pos: Vec3) -> string?,
     raycast: (from: Vec3, to: Vec3) -> (SweepHit?, HostError?),
+    raycast_batch: (rays: { RaySegment }, filter: RayFilter?) -> ({ SweepHit? }?, HostError?),
 }
 
 declare events_v02: {
@@ -689,8 +714,82 @@ declare vehicles: {
     set_winch_length: (handle: OwnedHandle, rest_length: number) -> (boolean?, HostError?),
 }
 
-type EventKindV03 = "portal-traversed" | "interop-topic" | "ui-menu"
-    | "sim-agent-tick" | "sim-agent-materialized" | "sim-agent-dematerialized"
+--- API 0.3 Pillar 1 (net.sync / events): Co-op & Multiplayer Mod Sync ---
+declare class NetOwnedHandle end
+
+type ModSyncStatus = "matching" | "missing" | "version-mismatch"
+type ReplicatedEntityKind = "weather" | "quest" | "vehicle" | "prop" | "custom"
+type EventKindV03 =
+    | "net-message"
+    | "replicated-state-changed"
+    | "replicated-entity-updated"
+    | "peer-joined"
+    | "peer-left"
+    | "portal-traversed"
+    | "interop-topic"
+    | "ui-menu"
+    | "sim-agent-tick"
+    | "sim-agent-materialized"
+    | "sim-agent-dematerialized"
+
+type PeerInfo = {
+    peer_id: number,
+    name: string,
+    is_host: boolean,
+    ping_ms: number,
+}
+
+type ModSyncEntry = {
+    peer_id: number,
+    mod_id: string,
+    version: string,
+    sha256: string,
+    status: ModSyncStatus,
+}
+
+type LobbyStatus = {
+    connected: boolean,
+    is_host: boolean,
+    local_peer_id: number,
+    peers: { PeerInfo },
+    mod_sync: { ModSyncEntry },
+}
+
+type ReplicatedEntitySpec = {
+    entity_key: string,
+    kind: ReplicatedEntityKind,
+    pos: Vec3,
+    rot: { x: number, y: number, z: number, w: number },
+    vel: Vec3?,
+    meta: string?,
+}
+
+type ReplicatedEntityState = {
+    entity_key: string,
+    owner_mod: string,
+    kind: ReplicatedEntityKind,
+    pos: Vec3,
+    rot: { x: number, y: number, z: number, w: number },
+    vel: Vec3,
+    meta: string,
+    seq: number,
+}
+
+declare coop_net: {
+    get_lobby_status: () -> LobbyStatus,
+    send_to_peer: (peer_id: number, channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
+    send_to_host: (channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
+    broadcast: (channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
+    set_replicated_state: (table_key: string, entry_key: string, value: string) -> (boolean?, HostError?),
+    delete_replicated_state: (table_key: string, entry_key: string) -> (boolean?, HostError?),
+    get_replicated_state: (table_key: string, entry_key: string) -> string?,
+    list_replicated_keys: (table_key: string) -> { string },
+    register_replicated_entity: (spec: ReplicatedEntitySpec) -> (NetOwnedHandle?, HostError?),
+    update_replicated_entity: (handle: NetOwnedHandle, pos: Vec3, rot: { x: number, y: number, z: number, w: number }, vel: Vec3, meta: string?) -> (boolean?, HostError?),
+    remove_replicated_entity: (handle: NetOwnedHandle) -> (boolean?, HostError?),
+    get_replicated_entity: (entity_key: string) -> ReplicatedEntityState?,
+    list_replicated_entities: () -> { ReplicatedEntityState },
+}
 
 declare events_v03: {
     subscribe: (kind: EventKindV03) -> (),
@@ -752,7 +851,63 @@ type TerrainSculptSpec = {
     splat_color: Rgba?,
 }
 
+export type AssetTicket = typeof(newproxy())
+export type TravelTicket = typeof(newproxy())
+export type AssetKind = "static-gltf" | "skinned-gltf" | "pcm-voice" | "lip"
+export type FailureReason =
+    "invalid-asset"
+    | "unsupported-format"
+    | "budget"
+    | "timeout"
+    | "no-support"
+    | "no-path"
+    | "retired"
+    | "internal"
+
+export type AssetRequest = {
+    path: string,
+    kind: AssetKind,
+}
+
+export type AssetState = {
+    state: "queued" | "preparing" | "uploading" | "ready" | "cancelled" | "failed",
+    reason: FailureReason?,
+}
+
+export type AssetBudgetSnapshot = {
+    cpu_staging_bytes: number,
+    gpu_resident_bytes: number,
+    cpu_staging_cap_bytes: number,
+    gpu_resident_cap_bytes: number,
+    pending_jobs: number,
+    pending_job_cap: number,
+    cache_hits: number,
+    budget_denials: number,
+}
+
+export type EnvironmentKind = "interior" | "exterior" | "sheltered-exterior"
+export type EnvironmentSpec = {
+    kind: EnvironmentKind,
+    climate: number?,
+}
+
+export type TravelArrival = {
+    cell: WorldOwnedHandle,
+    feet: Vec3,
+    heading_deg: number,
+}
+
+export type TravelState = {
+    state: "pending" | "committed" | "cancelled" | "superseded" | "failed",
+    arrival: TravelArrival?,
+    reason: FailureReason?,
+}
+
+export type ExtensionEventKind = "travel-finished" | "asset-finished" | "interactable-activated"
+
 declare world_builder: {
+    register_interactable: (spec: { key: string, label: string, action: string, world: FormId, interior: FormId?, rig: AnimIkOwnedHandle?, position: Vec3, radius: number }) -> (number?, HostError?),
+    unregister_interactable: (handle: number) -> (boolean?, HostError?),
     define_interior_cell: (spec: InteriorCellSpec) -> (WorldOwnedHandle?, HostError?),
     register_door_portal: (spec: DoorPortalSpec) -> (WorldOwnedHandle?, HostError?),
     teleport_to_interior: (cell_key: string, pos: Vec3?, yaw: number?) -> (boolean?, HostError?),
@@ -761,6 +916,25 @@ declare world_builder: {
     clear_navmesh_region: (handle: WorldOwnedHandle) -> (boolean?, HostError?),
     set_terrain_sculpt_layer: (layer: string, spec: TerrainSculptSpec) -> (boolean?, HostError?),
     clear_terrain_sculpt_layer: (layer: string) -> (boolean?, HostError?),
+    -- API 0.3.1 extensions
+    set_cell_environment: (cell: WorldOwnedHandle, spec: EnvironmentSpec) -> (boolean?, HostError?),
+    request_travel: (cell: WorldOwnedHandle, feet: Vec3?, heading_deg: number?) -> (TravelTicket?, HostError?),
+    travel_status: (ticket: TravelTicket) -> (TravelState?, HostError?),
+    cancel_travel: (ticket: TravelTicket) -> (boolean?, HostError?),
+    release_travel: (ticket: TravelTicket) -> (boolean?, HostError?),
+}
+
+declare assets: {
+    preload: (request: AssetRequest) -> (AssetTicket?, HostError?),
+    get_status: (ticket: AssetTicket) -> (AssetState?, HostError?),
+    cancel: (ticket: AssetTicket) -> (boolean?, HostError?),
+    release: (ticket: AssetTicket) -> (boolean?, HostError?),
+    budget_snapshot: () -> (AssetBudgetSnapshot?, HostError?),
+}
+
+declare events_v031: {
+    subscribe_v031: (kind: ExtensionEventKind) -> (),
+    unsubscribe_v031: (kind: ExtensionEventKind) -> (),
 }
 
 --- API 0.3 Render FX: render.rtt cameras and render.material overrides; render.shader requires API 0.3.1 and its own grant. ---
@@ -854,7 +1028,6 @@ declare mod_interop: {
 
 --- API 0.3 Pillar 5 (anim.rig): Skinned glTF Rigs, Procedural IK & Active Ragdolls ---
 
-type AnimIkOwnedHandle = any
 
 type SkinnedRigSpec = {
     asset_path: string,
@@ -895,6 +1068,11 @@ type ActiveRagdollSpec = {
 }
 
 declare anim_ik: {
+    move_rig_to: (rig: AnimIkOwnedHandle, destination: Vec3, speed: number, ground: boolean?) -> (number?, HostError?),
+    motion_status: (ticket: number) -> (("moving" | "arrived" | "cancelled" | "blocked" | "no-support")?, HostError?),
+    cancel_motion: (ticket: number) -> (boolean?, HostError?),
+    set_rig_morph: (rig: AnimIkOwnedHandle, name: string, weight: number) -> (boolean?, HostError?),
+    clear_rig_morph: (rig: AnimIkOwnedHandle, name: string) -> (boolean?, HostError?),
     spawn_skinned_rig: (spec: SkinnedRigSpec) -> (AnimIkOwnedHandle?, HostError?),
     set_rig_transform: (handle: AnimIkOwnedHandle, pos: Vec3, rot: Quat, scale: number) -> (boolean?, HostError?),
     play_rig_clip: (handle: AnimIkOwnedHandle, clip_name: string, weight: number, speed: number, looping: boolean, blend_secs: number) -> (boolean?, HostError?),
@@ -1068,13 +1246,28 @@ type SimAgentSnapshot = {
     payload: string,
 }
 
+type ReverbPresetParams = {
+    room: number?,
+    room_hf: number?,
+    room_rolloff: number?,
+    decay_time: number?,
+    decay_hf_ratio: number?,
+    reflections: number?,
+    reflections_delay: number?,
+    reverb: number?,
+    reverb_delay: number?,
+    diffusion: number?,
+    density: number?,
+    hf_reference: number?,
+}
+
 type ReverbZoneSpec = {
     world_id: number?,
     cell_id: number?,
     center: Vec3,
     half_extents: Vec3,
     shape: ReverbZoneShape?,
-    preset: ReverbPreset,
+    preset: ReverbPreset | ReverbPresetParams,
     wet_scale: number?,
     occlusion_boost: number?,
     priority: number?,
@@ -1100,4 +1293,65 @@ declare world_sim: {
     clear_reverb_zone: (layer: string) -> (boolean?, HostError?),
     clear_all_reverb_zones: () -> (boolean?, HostError?),
     get_active_reverb_zone: () -> ActiveReverbInfo?,
+    set_listener_override: (preset: ReverbPresetParams?, fade_ms: number?) -> (boolean?, HostError?),
+    preset_at: (pos: Vec3) -> ReverbPresetParams?,
+}
+
+-- API 0.3.1 (audio.control): Live Sound Control, Declarative Rules & Batched Hooks
+export type SoundInfo = {
+    id: number,
+    form: FormId?,
+    path: string,
+    category: string,
+    source: FormId?,
+    position: Vec3?,
+    looping: boolean,
+    reverb_control: number,
+    min_distance: number,
+    max_distance: number,
+    distance_gain: number,
+}
+
+export type ListenerInfo = {
+    position: Vec3,
+    forward: Vec3,
+    up: Vec3,
+    cell: FormId?,
+    interior: boolean,
+}
+
+export type AudioDecision = {
+    send: number?,
+    preset: ReverbPresetParams?,
+    no_reverb: boolean?,
+    level_db: number?,
+    lift: number?,
+    muffle: number?,
+    lowpass_hz: number?,
+}
+
+export type SoundStartItem = {
+    info: SoundInfo,
+    built_in: AudioDecision,
+}
+
+export type CategoryAudioRule = {
+    send_scale: number?,
+    muffle_scale: number?,
+    level_db: number?,
+    lowpass_hz: number?,
+    no_reverb: boolean?,
+}
+
+declare audio_live: {
+    set_category_rule: (category: string, rule: CategoryAudioRule) -> (boolean?, HostError?),
+    clear_category_rule: (category: string) -> (boolean?, HostError?),
+    register_sound_hook: (categories: { string }) -> (boolean?, HostError?),
+    active_sounds: () -> { SoundInfo },
+    listener: () -> ListenerInfo,
+    set_muffle: (id: number, k: number, ease_ms: number?) -> (boolean?, HostError?),
+    set_send: (id: number, send: number, ease_ms: number?) -> (boolean?, HostError?),
+    set_gain: (id: number, db: number, ease_ms: number?) -> (boolean?, HostError?),
+    set_lowpass: (id: number, hz: number, ease_ms: number?) -> (boolean?, HostError?),
+    clear: (id: number) -> (boolean?, HostError?),
 }

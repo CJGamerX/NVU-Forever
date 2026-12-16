@@ -419,12 +419,17 @@ struct LiveHudRtt {
     cam_token: HandleToken,
 }
 
+enum RttOrigMaterial {
+    Standard(Handle<StandardMaterial>),
+    Pbr(Handle<crate::codemod_gltf_pbr::CodemodPbrMaterial>),
+}
+
 struct MeshRttBinding {
     owner: OwnerScope,
     cam_token: HandleToken,
     mesh_token: HandleToken,
     part_name: Option<String>,
-    applied_entities: Vec<(Entity, Handle<StandardMaterial>)>,
+    applied_entities: Vec<(Entity, RttOrigMaterial)>,
 }
 
 /// Unpatched original `StandardMaterial` fields snapshotted before any override
@@ -433,6 +438,8 @@ struct MeshRttBinding {
 pub struct MaterialSnapshot {
     pub orig_handle: Handle<StandardMaterial>,
     pub cloned_handle: Handle<StandardMaterial>,
+    pub orig_pbr_handle: Option<Handle<crate::codemod_gltf_pbr::CodemodPbrMaterial>>,
+    pub cloned_pbr_handle: Option<Handle<crate::codemod_gltf_pbr::CodemodPbrMaterial>>,
     pub base_color: Color,
     pub perceptual_roughness: f32,
     pub metallic: f32,
@@ -609,6 +616,7 @@ fn collect_mesh_descendants(
     children_q: &Query<&Children>,
     names_q: &Query<&Name>,
     mesh_mats: &Query<&MeshMaterial3d<StandardMaterial>>,
+    mesh_pbr_mats: &Query<&MeshMaterial3d<crate::codemod_gltf_pbr::CodemodPbrMaterial>>,
 ) -> Vec<Entity> {
     let mut start_roots = Vec::new();
     if let Some(target_part) = part_name {
@@ -627,7 +635,7 @@ fn collect_mesh_descendants(
     let mut out = Vec::new();
     let mut stack = start_roots;
     while let Some(e) = stack.pop() {
-        if mesh_mats.get(e).is_ok() {
+        if mesh_mats.get(e).is_ok() || mesh_pbr_mats.get(e).is_ok() {
             out.push(e);
         }
         if let Ok(ch) = children_q.get(e) {
@@ -643,7 +651,15 @@ fn restore_mesh_rtt_binding(
 ) {
     for (entity, orig_mat) in binding.applied_entities.drain(..) {
         if let Ok(mut ec) = commands.get_entity(entity) {
-            ec.insert(MeshMaterial3d(orig_mat));
+            match orig_mat {
+                RttOrigMaterial::Standard(h) => {
+                    ec.insert(MeshMaterial3d(h));
+                }
+                RttOrigMaterial::Pbr(h) => {
+                    ec.remove::<MeshMaterial3d<StandardMaterial>>();
+                    ec.insert(MeshMaterial3d(h));
+                }
+            }
         }
     }
 }
@@ -663,6 +679,10 @@ fn sync_render_fx(
     mut shaders: ResMut<Assets<Shader>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    (mut pbr_materials, mesh_pbr_mats): (
+        Option<ResMut<Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>>,
+        Query<&MeshMaterial3d<crate::codemod_gltf_pbr::CodemodPbrMaterial>>,
+    ),
     windows: Query<&Window, With<PrimaryWindow>>,
     mut main_cams: Query<
         (Entity, Option<&mut CodemodPostShaders>, Option<&DistanceFog>),
@@ -1052,6 +1072,7 @@ fn sync_render_fx(
                 &children_q,
                 &names_q,
                 &mesh_mats,
+                &mesh_pbr_mats,
             );
             if !targets.is_empty() {
                 to_bind.push((idx, cam_image, targets));
@@ -1061,7 +1082,7 @@ fn sync_render_fx(
             let mut applied = Vec::new();
             for entity in targets {
                 if let Ok(mat_comp) = mesh_mats.get(entity) {
-                    let orig = mat_comp.0.clone();
+                    let orig = RttOrigMaterial::Standard(mat_comp.0.clone());
                     let rtt_mat = materials.add(StandardMaterial {
                         base_color: Color::WHITE,
                         base_color_texture: Some(cam_image.clone()),
@@ -1073,6 +1094,23 @@ fn sync_render_fx(
                         ..default()
                     });
                     commands.entity(entity).insert(MeshMaterial3d(rtt_mat));
+                    applied.push((entity, orig));
+                } else if let Ok(pbr_comp) = mesh_pbr_mats.get(entity) {
+                    let orig = RttOrigMaterial::Pbr(pbr_comp.0.clone());
+                    let rtt_mat = materials.add(StandardMaterial {
+                        base_color: Color::WHITE,
+                        base_color_texture: Some(cam_image.clone()),
+                        emissive: LinearRgba::rgb(0.85, 0.85, 0.85),
+                        emissive_texture: Some(cam_image.clone()),
+                        perceptual_roughness: 0.25,
+                        metallic: 0.05,
+                        unlit: false,
+                        ..default()
+                    });
+                    commands
+                        .entity(entity)
+                        .remove::<MeshMaterial3d<crate::codemod_gltf_pbr::CodemodPbrMaterial>>()
+                        .insert(MeshMaterial3d(rtt_mat));
                     applied.push((entity, orig));
                 }
             }
@@ -1155,11 +1193,17 @@ fn sync_render_fx(
         .material_snapshots
         .keys()
         .copied()
-        .filter(|&e| mesh_mats.get(e).is_err())
+        .filter(|&e| mesh_mats.get(e).is_err() && mesh_pbr_mats.get(e).is_err())
         .collect();
     for dead in dead_snapshots {
         if let Some(snap) = state.material_snapshots.remove(&dead) {
-            materials.remove(snap.cloned_handle.id());
+            if let Some(cloned_pbr) = snap.cloned_pbr_handle {
+                if let Some(ref mut pbr_mats) = pbr_materials {
+                    pbr_mats.remove(cloned_pbr.id());
+                }
+            } else {
+                materials.remove(snap.cloned_handle.id());
+            }
         }
     }
 
@@ -1192,6 +1236,7 @@ fn sync_render_fx(
                                 &children_q,
                                 &names_q,
                                 &mesh_mats,
+                                &mesh_pbr_mats,
                             ));
                         }
                     }
@@ -1209,6 +1254,7 @@ fn sync_render_fx(
                                 &children_q,
                                 &names_q,
                                 &mesh_mats,
+                                &mesh_pbr_mats,
                             ));
                         }
                     }
@@ -1227,6 +1273,7 @@ fn sync_render_fx(
                                     &children_q,
                                     &names_q,
                                     &mesh_mats,
+                                    &mesh_pbr_mats,
                                 ));
                             }
                         }
@@ -1240,6 +1287,7 @@ fn sync_render_fx(
                             &children_q,
                             &names_q,
                             &mesh_mats,
+                            &mesh_pbr_mats,
                         ));
                     }
                 }
@@ -1258,10 +1306,21 @@ fn sync_render_fx(
             .collect();
         for entity in to_restore {
             if let Some(snap) = state.material_snapshots.remove(&entity) {
-                if let Ok(mut ec) = commands.get_entity(entity) {
-                    ec.insert(MeshMaterial3d(snap.orig_handle));
+                if let (Some(orig_pbr), Some(cloned_pbr)) =
+                    (snap.orig_pbr_handle, snap.cloned_pbr_handle)
+                {
+                    if let Ok(mut ec) = commands.get_entity(entity) {
+                        ec.insert(MeshMaterial3d(orig_pbr));
+                    }
+                    if let Some(ref mut pbr_mats) = pbr_materials {
+                        pbr_mats.remove(cloned_pbr.id());
+                    }
+                } else {
+                    if let Ok(mut ec) = commands.get_entity(entity) {
+                        ec.insert(MeshMaterial3d(snap.orig_handle));
+                    }
+                    materials.remove(snap.cloned_handle.id());
                 }
-                materials.remove(snap.cloned_handle.id());
             }
         }
 
@@ -1269,29 +1328,59 @@ fn sync_render_fx(
         let elapsed = state.elapsed_secs;
         for (entity, specs) in entity_layers {
             if let std::collections::hash_map::Entry::Vacant(e) = state.material_snapshots.entry(entity) {
-                let Ok(mat_comp) = mesh_mats.get(entity) else {
+                if let Ok(mat_comp) = mesh_mats.get(entity) {
+                    let orig_handle = mat_comp.0.clone();
+                    let Some(orig_mat) = materials.get(&orig_handle).cloned() else {
+                        continue;
+                    };
+                    let snap = MaterialSnapshot {
+                        base_color: orig_mat.base_color,
+                        perceptual_roughness: orig_mat.perceptual_roughness,
+                        metallic: orig_mat.metallic,
+                        emissive: orig_mat.emissive,
+                        alpha_mode: orig_mat.alpha_mode,
+                        orig_handle,
+                        cloned_handle: materials.add(orig_mat),
+                        orig_pbr_handle: None,
+                        cloned_pbr_handle: None,
+                    };
+                    commands
+                        .entity(entity)
+                        .insert(MeshMaterial3d(snap.cloned_handle.clone()));
+                    e.insert(snap);
+                } else if let (Ok(pbr_comp), Some(ref mut pbr_mats)) =
+                    (mesh_pbr_mats.get(entity), pbr_materials.as_deref_mut())
+                {
+                    let orig_pbr = pbr_comp.0.clone();
+                    let Some(orig_mat) = pbr_mats.get(&orig_pbr).cloned() else {
+                        continue;
+                    };
+                    let cloned_pbr = pbr_mats.add(orig_mat.clone());
+                    let snap = MaterialSnapshot {
+                        base_color: orig_mat.base.base_color,
+                        perceptual_roughness: orig_mat.base.perceptual_roughness,
+                        metallic: orig_mat.base.metallic,
+                        emissive: orig_mat.base.emissive,
+                        alpha_mode: orig_mat.base.alpha_mode,
+                        orig_handle: Handle::default(),
+                        cloned_handle: Handle::default(),
+                        orig_pbr_handle: Some(orig_pbr),
+                        cloned_pbr_handle: Some(cloned_pbr.clone()),
+                    };
+                    commands.entity(entity).insert(MeshMaterial3d(cloned_pbr));
+                    e.insert(snap);
+                } else {
                     continue;
-                };
-                let orig_handle = mat_comp.0.clone();
-                let Some(orig_mat) = materials.get(&orig_handle).cloned() else {
-                    continue;
-                };
-                let snap = MaterialSnapshot {
-                    base_color: orig_mat.base_color,
-                    perceptual_roughness: orig_mat.perceptual_roughness,
-                    metallic: orig_mat.metallic,
-                    emissive: orig_mat.emissive,
-                    alpha_mode: orig_mat.alpha_mode,
-                    orig_handle,
-                    cloned_handle: materials.add(orig_mat),
-                };
-                commands
-                    .entity(entity)
-                    .insert(MeshMaterial3d(snap.cloned_handle.clone()));
-                e.insert(snap);
+                }
             }
             if let Some(snap) = state.material_snapshots.get(&entity) {
-                if let Some(mut mat) = materials.get_mut(&snap.cloned_handle) {
+                if let Some(ref cloned_pbr) = snap.cloned_pbr_handle {
+                    if let Some(ref mut pbr_mats) = pbr_materials {
+                        if let Some(mut ext_mat) = pbr_mats.get_mut(cloned_pbr) {
+                            fold_material_from_snapshot(&mut ext_mat.base, snap, &specs, elapsed);
+                        }
+                    }
+                } else if let Some(mut mat) = materials.get_mut(&snap.cloned_handle) {
                     fold_material_from_snapshot(&mut mat, snap, &specs, elapsed);
                 }
             }
@@ -1384,6 +1473,8 @@ mod tests {
         let snap = MaterialSnapshot {
             orig_handle: Handle::default(),
             cloned_handle: Handle::default(),
+            orig_pbr_handle: None,
+            cloned_pbr_handle: None,
             base_color: orig.base_color,
             perceptual_roughness: orig.perceptual_roughness,
             metallic: orig.metallic,

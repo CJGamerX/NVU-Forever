@@ -1133,6 +1133,7 @@ pub(crate) const BENCHMARK_ABSENT: &[(&str, &str)] = &[
     ("head-tracking", "actors' animation, not the picture"),
     ("foot-ik", "actors' animation, not the picture"),
     ("npc-diagonal-movement", "actors' animation, not the picture"),
+    (crate::texture_streaming::KEY, "a benchmark measures fixed settings, and streaming changes the textures loaded while it measures"),
     ("sky-clock", "a benchmark's clock stands still"),
     ("monitor", "the window is the benchmark's own (--size)"),
     (nvf_play::settings_layout::gpu::KEY, "not a row there: the start reads the saved GPU itself (gpu_choice.rs), as a play run does"),
@@ -1502,6 +1503,9 @@ pub(crate) const MESH_BLEND_NOTE: &str = "On: softens where outdoor roads, rocks
 /// of them on, `vanilla` with none).
 pub(crate) fn register_graphics(app: &mut App) {
     register_graphics_rows(app, true);
+    // Texture streaming (texture_streaming.rs): read once at the start, as Texture size; the
+    // play mode's, not a benchmark's (`BENCHMARK_ABSENT`).
+    crate::texture_streaming::add_row(app, GROUP_GRAPHICS);
 }
 
 /// [`register_graphics`]; `frame_generation`: with the Frame generation and Generated frames
@@ -1595,14 +1599,14 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
             key: "anti-aliasing",
             group: GROUP_GRAPHICS,
             label: "Anti-aliasing",
-            note: "How edges are smoothed: multisampling 2x, 4x or 8x (dearer at each step) or FXAA, SMAA or TAA afterwards. Shown with Upscaler Off or Bilinear (FXAA and SMAA).",
+            note: "How edges are smoothed: multisampling 2x, 4x or 8x (dearer per step; 2x and 8x only where the device supports them) or FXAA, SMAA or TAA afterwards. Shown with Upscaler Off or Bilinear (FXAA/SMAA).",
             switches: "--msaa, --graphics-only",
             get: |_| false,
             set: |_, _| {},
             slider: None,
         },
         ChoiceList {
-            names: |_| graphics::AA_CHOICES.iter().map(|c| c.0.to_string()).collect(),
+            names: |w| graphics::aa_choice_names(w),
             chosen: |w| graphics::AA_CHOICES[graphics::aa_choice(w).min(graphics::AA_CHOICES.len() - 1)].0.to_string(),
             pick: take_aa,
             save: |w| graphics::AA_CHOICES[graphics::aa_choice(w).min(graphics::AA_CHOICES.len() - 1)].0.to_string(),

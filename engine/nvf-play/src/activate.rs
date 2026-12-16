@@ -386,6 +386,41 @@ pub(crate) fn find_target(
                 through: None,
             });
         }
+        // Native targets and portals always win. Check sight from the player, not a shoulder camera.
+        if new.is_none() {
+            if let (Some(loc), Some(p)) = (place.location.as_deref(), phys.as_deref_mut()) {
+                let origin = player.eye();
+                if let Some((form_id, name, verb, distance)) =
+                    bridge3b.pick_interaction(*loc, eye, dir, REACH, |at| {
+                        let delta = Vec3::from_array(at) - Vec3::from_array(origin);
+                        let mut filter = p
+                            .player
+                            .as_ref()
+                            .map_or_else(Filter::default, |c| Filter::excluding(c.key()));
+                        filter.exclude_layers.insert(layers::TRIGGER);
+                        delta.length() <= REACH
+                            && p.ray(
+                                origin,
+                                delta.normalize_or_zero().to_array(),
+                                (delta.length() - 0.1).max(0.),
+                                filter,
+                            )
+                            .is_none()
+                    })
+                {
+                    new = Some(Targeted {
+                        form_id,
+                        name,
+                        action: Action::Custom(verb),
+                        distance,
+                        source: Source::Bounds,
+                        crime: false,
+                        empty: false,
+                        through: None,
+                    });
+                }
+            }
+        }
     }
     // Logged when what this pick finds changes (the reference, its action, owned, empty,
     // seen through), not whenever the target differs: co-op's social targeting
@@ -605,6 +640,9 @@ impl TargetPicker<'_,'_,'_>{
             .collect(),
         _ => HashMap::new(),
     };
+    // The placed doors, read through the run's tables (`pick::to_load_twin`, #2528).
+    let (refs, forms) = (sim.refs, sim.forms);
+    let is_door = move |id: u32| refs.get(FormId(id)).and_then(|p| forms.get(p.base)).is_some_and(|f| matches!(f.data, BaseData::Door(_)));
     let mut described: HashMap<u32, Option<(String, Action)>> = HashMap::new();
     // A dead actor is searched rather than talked to (combat C5); a living one is talked
     // to only when it may be ([`actor_action`]). Actors are named by their template's
@@ -711,6 +749,18 @@ impl TargetPicker<'_,'_,'_>{
             .reduce(f32::min)
     };
     let picked = pick::to_occupant(picked, |id| sleepers.get(&id).and_then(|&a| Some((a, body_distance(a)?))), REACH, |id| describe_once(id).is_some());
+    // A door leading nowhere yields to a load door standing in its place: the Hoover Dam
+    // helipad's ladder pair (`pick::to_load_twin`, #2528).
+    let plain = |id: u32| is_door(id) && refs.get(FormId(id)).is_some_and(|p| p.teleport.is_none());
+    let twin = |id: u32| {
+        let p = refs.get(FormId(id))?;
+        let doors = refs.by_cell.get(&p.cell?)?.iter().filter_map(|&d| {
+            let q = refs.get(d)?;
+            Some((d.0, Vec3::from_array(q.pos), q.teleport.is_some() && is_door(d.0)))
+        });
+        pick::load_twin(id, Vec3::from_array(p.pos), doors)
+    };
+    let picked = pick::to_load_twin(picked, plain, twin, |id| describe_once(id).is_some());
     // Nothing offered and the ray stopped on bars: talk to whoever stands behind them
     // (#3233). Only Talk passes; GetCrosshairRef (above) stays the first collision hit.
     let (picked, through) = see_through::talk_through(picked, through, REACH, |id| matches!(describe_once(id), Some((_, Action::Talk))));
@@ -1262,15 +1312,19 @@ pub(crate) fn activate(
                 world: 0x000D_A726,
                 interior: None,
             });
+            if let Some(p) = player.as_deref() {
+                if bridge3b.activate_interaction(t.form_id, loc, p.eye(), REACH) {
+                    return;
+                }
+            }
             let (feet, heading_deg) = player
                 .as_deref()
                 .map(|p| (p.feet, p.heading.to_degrees()))
                 .unwrap_or(([0.0; 3], 0.0));
-            if let Some((dest_travel, portal_event)) =
+            if let Some(dest_travel) =
                 bridge3b.activate_portal(t.form_id, loc, feet, heading_deg)
             {
                 travel.write(TravelRequest(dest_travel));
-                bridge3b.push_event(portal_event);
             }
             return;
         }

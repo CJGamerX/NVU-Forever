@@ -192,9 +192,11 @@ fn spawn_projectile_visual(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    pbr_materials: Option<&mut Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>,
+    asset_cache: Option<&mut crate::codemod_gltf_pbr::CodemodAssetCache>,
+    inverse_bindposes: Option<&mut Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
     images: &mut Assets<Image>,
     p2a: Option<&Phase2aBridge>,
-    asset_budget: Option<&crate::codemod_gltf::budget::AssetBudget>,
     mod_id: &str,
     spec: &ProjectileSpec,
     form_model: impl FnOnce(u32) -> Option<Option<String>>,
@@ -235,22 +237,22 @@ fn spawn_projectile_visual(
                 let lower = asset.to_ascii_lowercase();
                 lower.ends_with(".glb") || lower.ends_with(".gltf")
             }) {
-                match crate::codemod_gltf::load_mod_gltf(
+                match crate::codemod_gltf::load_and_spawn_gltf(
+                    commands,
                     p2a_bridge,
-                    asset_budget,
                     mod_id,
                     asset,
                     Some(tint_rgb),
+                    tf,
+                    Visibility::Inherited,
+                    asset_cache,
+                    meshes,
+                    materials,
+                    pbr_materials,
+                    images,
+                    inverse_bindposes,
                 ) {
-                    Ok(parsed) => crate::codemod_gltf::spawn_parsed_gltf(
-                        commands,
-                        meshes,
-                        materials,
-                        images,
-                        parsed,
-                        tf,
-                        Visibility::Inherited,
-                    ),
+                    Ok((root, _)) => root,
                     Err(e) => {
                         warn!("codemod[{mod_id}]: projectile glTF load failed ({asset:?}): {e}");
                         spawn_default_orb(commands, meshes, materials, tf, color)
@@ -388,7 +390,6 @@ pub fn drive_codemod_projectiles(
     mut commands: Commands,
     bridge: Option<Res<Phase2b1Bridge>>,
     p2a: Option<Res<Phase2aBridge>>,
-    asset_budget: Option<Res<crate::codemod_gltf::budget::AssetBudget>>,
     mut state: ResMut<CodemodProjectileState>,
     time: Res<Time>,
     sim: Option<Res<SimState>>,
@@ -397,6 +398,7 @@ pub fn drive_codemod_projectiles(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    (mut pbr_materials, mut asset_cache, mut inverse_bindposes): crate::codemod_gltf_pbr::CodemodGltfCacheParams,
     mut transforms: Query<&mut Transform>,
     combat: Option<Res<Combat>>,
 ) {
@@ -438,9 +440,11 @@ pub fn drive_codemod_projectiles(
                     &mut commands,
                     &mut meshes,
                     &mut materials,
+                    pbr_materials.as_deref_mut(),
+                    asset_cache.as_deref_mut(),
+                    inverse_bindposes.as_deref_mut(),
                     &mut images,
                     p2a.as_deref(),
-                    asset_budget.as_deref(),
                     &owner.mod_id,
                     &spec,
                     |form| proj_model(combat.as_deref(), form),
@@ -784,7 +788,10 @@ mod tests {
                         ("procedural", ProjectileVisual::Asset("procedural:sphere".into())),
                     ];
                     for (name, visual) in cases {
-                        let e = spawn_projectile_visual(&mut commands, &mut meshes, &mut materials, &mut images, None, None, "test.mod", &spec(visual), forms);
+                        let e = spawn_projectile_visual(
+                            &mut commands, &mut meshes, &mut materials,
+                            None, None, None, &mut images, None, "test.mod", &spec(visual), forms,
+                        );
                         spawned.0.push((name, e));
                     }
                 },

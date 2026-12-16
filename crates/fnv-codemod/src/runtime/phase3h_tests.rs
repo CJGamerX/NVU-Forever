@@ -107,7 +107,8 @@ impl Phase3hHost for RecordingPhase3hHost {
                     }
                     Phase3hCommand::SetReverbZone { .. }
                     | Phase3hCommand::ClearReverbZone { .. }
-                    | Phase3hCommand::ClearAllReverbZones => {}
+                    | Phase3hCommand::ClearAllReverbZones
+                    | Phase3hCommand::SetListenerOverride { .. } => {}
                 },
                 Phase3hAction::Scope(ScopeEvent::OwnerRetired { owner, .. }) => {
                     agents.retain(|(o, _), _| o != owner);

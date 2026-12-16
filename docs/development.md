@@ -71,6 +71,14 @@ python -m unittest discover -s tools/codemods/tests
 python -m unittest discover -s tools/release/tests
 ```
 
+A property test (proptest) that fails writes its shrunk case's seed to a
+`*.proptest-regressions` file beside the test (`crates/fnv-esm/tests/synthetic.proptest-regressions`
+for `crates/fnv-esm/tests/synthetic.rs`), and every later run replays those seeds first.
+Commit that file with the fix, as proptest's own header in it recommends and as
+`crates/fnv-inflate/tests/vectors.proptest-regressions` and the other two are: then CI and
+every checkout replay the case that once failed (#7916). Never ignore or delete one; the
+seeds hold no game data.
+
 With the game installed, two more checks run against your own data:
 
 ```bash
@@ -91,6 +99,13 @@ python tools/stress --help
 cp parity-lab/lab.local.example.json parity-lab/lab.local.json   # then set your paths
 cd parity-lab && python -m fnvlab run                             # summary in runs/latest.md
 ```
+
+A smoke game starts as a player's fresh install does (#7903): a launch whose scenario names
+no home runs in `target/smoke/<launch>.home`, emptied before the launch, holding the
+`NVForever.ini` the launcher writes on a first start (`tools/smoke/fixtures/fresh-install.ini`,
+kept equal to `fnv_install::Config::to_ini` by a test). The game reads and writes it as a
+player's. Every way a smoke launch still differs from a player's start, and why, is listed in
+`DIFFERENCES` in `tools/smoke/smoke/player.py`.
 
 The checks every change runs before it is pushed are in [CLAUDE.md](../CLAUDE.md).
 Dependencies and the reasons for each: [design/dependencies.md](design/dependencies.md)

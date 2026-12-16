@@ -73,6 +73,9 @@ fn check_item(item: &[u8], guard: &mut Guard, now: Instant) -> Result<(), TestCa
     if let Some(b) = repl::unpack_blast(item) {
         prop_assert_eq!(repl::unpack_blast(&repl::pack_blast(&b)), Some(b));
     }
+    if let Some(t) = repl::unpack_trap(item) {
+        prop_assert_eq!(repl::unpack_trap(&repl::pack_trap(&t)), Some(t));
+    }
     if let Some(es) = repl::unpack_effects(item) {
         let back: Vec<_> = repl::pack_effects(&es, usize::MAX).iter().flat_map(|i| repl::unpack_effects(i).unwrap()).collect();
         prop_assert_eq!(back, es);

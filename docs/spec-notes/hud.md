@@ -497,15 +497,19 @@ what the HUD shows.)
 
 ## 10. In dialogue
 
-[owner, playtest list 5, item 74] While the player is in a conversation every HUD
-element goes: the corner pieces, the enemy bar and the sneak word (`PlayState::Dialogue`
-is not `Playing`), the crosshair (`reticle.rs`), and the messages at the top left — the
-corner messages and the quest messages (`corner_messages.rs`, `quest_messages.rs`)
-wait, their time held, and come back when the conversation ends [hypothesis: whether the
+[owner, playtest list 5, item 74] While the player is in a conversation the HUD elements
+go: the corner pieces, the enemy bar and the sneak word (`PlayState::Dialogue` is not
+`Playing`), and the crosshair (`reticle.rs`). At the top left, quest lines
+(`quest_messages.rs`) stay visible during plain dialogue (`PlayState::Dialogue` without a
+blocking message box or menu) [observed: quest-messages.md §4, the "Quest added"
+screenshot], advancing on `Time<Real>` [design] (nothing observed yet establishes whether
+the original's banner clock runs during dialogue), while corner messages
+(`corner_messages.rs`) and XP lines (`xp_meter.rs`) still wait, their time held, and
+come back when the conversation ends [hypothesis, observer check 5556; whether the
 original holds them or shows them over the dialogue screen is not checked; a player
-reports the original shows them (#5556), observer check 5556-messages-in-dialogue]. Other
-actors' lines (Joe Cobb's to Trudy while the player talks to her) and the radio's are
-not drawn as subtitles; they stay in the log's `subtitle:` lines with
+reports the original shows them (#5556), observer check 5556-messages-in-dialogue].
+Other actors' lines (Joe Cobb's to Trudy while the player talks to her) and the radio's
+are not drawn as subtitles; they stay in the log's `subtitle:` lines with
 `(not drawn: in dialogue)` after them. The conversation's own line is the dialogue
 menu's (`dialogue_menu.rs`).
 
@@ -1145,6 +1149,16 @@ every mark's `x` and `visible` under `compass_window/*:k/*:m`.]
   prompt heights in one run is untested. [design] Hold until another prompt or rebuild.
   One explicit name line uses 42, more use 80 [hypothesis]; automatic wrapping and
   further lines await font layout [design].
+- [design, #6229] With the game's font read, the tile HUD writes the name's height as
+  the name tile (`Info/*:7`) draws it: measured at the tile's own `font` (7 when it sets
+  none) and `wrapwidth`, the font's tallest glyph and a line pitch for each line after
+  the first (42 and 80 for one and two lines of font 7, menu-xml.md §3.1.2 [observed]).
+  A long name the tile wraps ("Sunset Sarsaparilla Crate") is so two lines high, and
+  what stands under it by that height (`[EMPTY]`, a mod's weight row, the subtitles)
+  is clear of its second line; the rule above stays the fallback without the tile or
+  the font (`tiles::draw::FontKit::prompt_name_height`). [hypothesis: that the original
+  wraps the name at the tile's `wrapwidth` and writes that height; observer check
+  6229-long-prompt-name-height]
 - [design] `engine/nvf-play/src/tiles.rs` supplies the latest `HudView` shares and
   `CompassView` marks, current weapon/ammo, accumulated radiation actor value and
   existing activation prompt. Drawing systems are unchanged; snapshots gathered

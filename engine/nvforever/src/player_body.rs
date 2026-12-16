@@ -1198,6 +1198,13 @@ struct Rig {
     carry: Option<Vec2>,
 }
 
+/// Whether `path` (under the data folder, `meshes\…`, as `Rig::clip_for` names a clip)
+/// is one of kNVSE's replacement files in `overrides` (their paths under meshes).
+fn is_replacement(overrides: &HashMap<String, Vec<String>>, path: &str) -> bool {
+    let Some(rest) = path.get(7..).filter(|_| path.get(..7).is_some_and(|h| h.eq_ignore_ascii_case("meshes\\"))) else { return false };
+    overrides.values().flatten().any(|p| p.eq_ignore_ascii_case(rest))
+}
+
 /// The node of a weapon model that shots are drawn from, by either of its names
 /// (animation.md §9.9).
 const MUZZLE_NODES: [&str; 2] = ["ProjectileNode", "##ProjectileNode"];
@@ -1226,6 +1233,10 @@ struct SightsLine {
     /// than they are held, and the gun was kept out instead (`keep_sights_ahead`); logged
     /// as the clip ends.
     kept_out: Option<f32>,
+    /// This frame: a kNVSE replacement of the down-the-sights clip is in. Only then may a
+    /// clip's own pose keep its distance from the eye (`iron_sights::kept_relief`, #6373):
+    /// the stock clips are lined up as they always were.
+    replaced_aim: bool,
 }
 
 type ScriptEditedQuery<'w, 's> = Query<'w, 's, (), Or<(With<crate::nif_mirror::InsertedNode>, With<crate::nif_mirror::ScriptTransformedNode>)>>;
@@ -1531,6 +1542,17 @@ impl Rig {
         }
     }
 
+    /// Whether a kNVSE replacement file (`overrides`) is the level down-the-sights clip of
+    /// this frame's stance and weapon type, and it is in (fading in, held or fading out)
+    /// (#6373).
+    fn replaced_aim_in(&mut self, ctx: &mut ActorCtx, f: &Frame) -> bool {
+        if self.overrides.is_empty() || !self.sights_clips(true) {
+            return false;
+        }
+        let Some(c) = self.clip(ctx, ClipKey::Aim(f.stance, f.prefix, Aim::Level, true)) else { return false };
+        is_replacement(&self.overrides, &c.path) && self.animator.layers.iter().any(|l| Arc::ptr_eq(&l.clip, &c.clip) && l.ease > 0.0)
+    }
+
     /// Whether an attack's, a reload's or a jam's clip is in.
     fn clip_moves_gun(&self) -> bool {
         self.animator.layers.iter().any(|l| ((TAG_ATTACK..TAG_ATTACK + 3).contains(&l.tag) || l.tag == TAG_RELOAD) && l.ease > 0.0)
@@ -1589,14 +1611,23 @@ impl Rig {
         let Some((sight, barrel, iron)) = self.sight_point((parents, transforms, script_edited)) else { return };
         let a = &self.animator;
         let eye: Vec3 = a.model_space(camera).translation.into();
+        // (The clip's own pose: the sights' change is not yet in `t`'s local this frame.)
         // Iron sights: the gun pushed on along the line of sight so the gripping hand is
-        // not at the eye (`iron_sights::eye_relief`); a 3D scope keeps its own eye point.
+        // not at the eye (`iron_sights::eye_relief`), and never pulled nearer the eye than
+        // a clip whose own pose is already down the sights holds it (a kNVSE pack's,
+        // `iron_sights::kept_relief`, #6373); a 3D scope keeps its own eye point.
         let busy = self.clip_moves_gun();
         if iron && (!busy || self.sight_relief.is_none()) {
             let grip = a.skel.by_name.get("Bip01 R Hand").map(|&h| Vec3::from(a.model_space(h).translation));
-            let relief = grip.map_or(0.0, |g| crate::iron_sights::eye_relief(sight, barrel, g));
+            let replaced = self.sights_line.replaced_aim;
+            let relief = if replaced { crate::iron_sights::kept_relief(eye, view, sight, barrel, grip) } else { grip.map_or(0.0, |g| crate::iron_sights::eye_relief(sight, barrel, g)) };
             if self.sight_relief.is_none_or(|r| (r - relief).abs() > 0.5) {
-                debug!("true iron sights: eye relief {relief:.1} units");
+                let authored = if replaced { crate::iron_sights::authored_share(eye, view, sight, barrel) } else { 0.0 };
+                if authored > 0.0 {
+                    info!("true iron sights: the clip holds the sights on the eye's line ({authored:.2}); kept {relief:.1} units out");
+                } else {
+                    debug!("true iron sights: eye relief {relief:.1} units");
+                }
             }
             self.sight_relief = Some(relief);
         }
@@ -2586,6 +2617,13 @@ impl Plugin for PlayerBodyPlugin {
             .add_systems(Update, toggle_iron_sights)
             .add_systems(PostUpdate, sync_dialogue_rig_visibility.before(VisibilitySystems::VisibilityPropagate))
             .add_systems(PostUpdate, sync_hidden_biped_slots.after(crate::nif_mirror::MirrorSystems).before(VisibilitySystems::VisibilityPropagate))
+            .add_systems(
+                PostUpdate,
+                sync_codemod_body_visibility_mask
+                    .after(sync_dialogue_rig_visibility)
+                    .after(sync_hidden_biped_slots)
+                    .before(VisibilitySystems::VisibilityPropagate),
+            )
             .add_systems(PostUpdate, follow_script_nodes.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, near_shade_casters.after(bevy::light::SimulationLightSystems::CheckLightVisibility))
             .add_systems(PostUpdate, sequence_pose_aid::observe.after(bevy::transform::TransformSystems::Propagate))
@@ -4695,7 +4733,8 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
         a.locals[l].rotation = Quat::from_rotation_x(look_pitch) * bind.rotation;
     }
     // This frame's measures start at nothing; the hold lasts while the sights are up.
-    rig.sights_line = SightsLine { held: rig.sights_line.held, held_turn: rig.sights_line.held_turn, kept_out: rig.sights_line.kept_out, ..default() };
+    let replaced_aim = sights.is_some() && rig.replaced_aim_in(ctx, f);
+    rig.sights_line = SightsLine { held: rig.sights_line.held, held_turn: rig.sights_line.held_turn, kept_out: rig.sights_line.kept_out, replaced_aim, ..default() };
     match (sights.filter(|(s, _)| *s > 0.0), rig.translate) {
         (Some((share, view)), Some(t)) => rig.line_up_sights(t, share, view, (parents, &*transforms, script_edited)),
         _ => rig.sights_line.held = None,
@@ -5333,6 +5372,90 @@ fn sync_dialogue_rig_visibility(body: Res<PlayerBody>, script: Option<Res<Script
     if visible.set_if_neq(if talking { Visibility::Hidden } else { Visibility::Inherited }) {
         debug!("player body: dialogue {} first-person rig (weapon {:?})", if talking { "hides" } else { "releases" }, body.motion.hands.phase);
     }
+}
+
+#[derive(Default)]
+struct CodemodBodyMaskBackup {
+    third_root: Option<(Entity, Visibility)>,
+    first_root: Option<(Entity, Visibility)>,
+}
+
+fn apply_root_hide_mask(
+    target: Option<Entity>,
+    hide: bool,
+    fallback_restore: Option<Visibility>,
+    saved: &mut Option<(Entity, Visibility)>,
+    visibility: &mut Query<&mut Visibility>,
+) {
+    if let Some((old_e, old_vis)) = *saved {
+        if !hide || target != Some(old_e) {
+            if let Ok(mut v) = visibility.get_mut(old_e) {
+                if *v == Visibility::Hidden {
+                    let want = if target == Some(old_e) {
+                        fallback_restore.unwrap_or(old_vis)
+                    } else {
+                        old_vis
+                    };
+                    *v = want;
+                }
+            }
+            *saved = None;
+        }
+    }
+    if hide {
+        if let Some(ent) = target {
+            if let Ok(mut v) = visibility.get_mut(ent) {
+                if *v != Visibility::Hidden {
+                    *saved = Some((ent, *v));
+                    *v = Visibility::Hidden;
+                } else if saved.is_none() {
+                    *saved = Some((ent, Visibility::Hidden));
+                }
+            }
+        }
+    }
+}
+
+/// Apply opt-in Code Mod camera-layer player visibility mask (`BodyVisibility`, A2 v0.3.1)
+/// right before `VisibilityPropagate`, auto-restoring the prior visibility when cleared.
+fn sync_codemod_body_visibility_mask(
+    body: Res<PlayerBody>,
+    cam_layers: Option<Res<nvf_play::codemod_p2b::CameraLayerState>>,
+    mut visibility: Query<&mut Visibility>,
+    mut backup: Local<CodemodBodyMaskBackup>,
+) {
+    let policy = cam_layers
+        .as_deref()
+        .map_or(nvf_play::codemod_p2b::BodyVisibility::Inherit, |c| {
+            c.resolved_body_visibility()
+        });
+    let third_target = body.body.as_ref().map(|b| b.third.root);
+    let first_target = body
+        .body
+        .as_ref()
+        .and_then(|b| b.first.as_ref().map(|f| f.root));
+    let first_vanilla_vis = body
+        .body
+        .as_ref()
+        .and_then(|b| b.first.as_ref())
+        .and_then(|f| f.shown)
+        .map(|s| if s { Visibility::Inherited } else { Visibility::Hidden });
+
+    let hide_third = matches!(
+        policy,
+        nvf_play::codemod_p2b::BodyVisibility::HideThirdPerson
+            | nvf_play::codemod_p2b::BodyVisibility::HideAll
+    );
+    let hide_first = matches!(policy, nvf_play::codemod_p2b::BodyVisibility::HideAll);
+
+    apply_root_hide_mask(third_target, hide_third, None, &mut backup.third_root, &mut visibility);
+    apply_root_hide_mask(
+        first_target,
+        hide_first,
+        first_vanilla_vis,
+        &mut backup.first_root,
+        &mut visibility,
+    );
 }
 
 /// What a conversation's close-up (`nvf_play::dialogue_zoom::DialogueZoom`,
@@ -6826,6 +6949,18 @@ fn should_suppress_first_person(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A kNVSE pack's `2hraimis.kf` is told from the stock clip of the same name (#6373).
+    #[test]
+    fn a_knvse_replacement_is_told_from_the_stock_clip() {
+        let overrides: HashMap<String, Vec<String>> =
+            [("2hraimis.kf".to_string(), vec!["AnimGroupOverride\\Rock_SingleShotgun\\_1stPerson\\2hrAimIS.kf".to_string()])].into_iter().collect();
+        assert!(is_replacement(&overrides, "meshes\\animgroupoverride\\rock_singleshotgun\\_1stperson\\2hraimis.kf"));
+        assert!(is_replacement(&overrides, "Meshes\\AnimGroupOverride\\Rock_SingleShotgun\\_1stPerson\\2hrAimIS.kf"));
+        assert!(!is_replacement(&overrides, "meshes\\characters\\_1stperson\\2hraimis.kf"));
+        assert!(!is_replacement(&overrides, "2hraimis.kf"));
+        assert!(!is_replacement(&HashMap::new(), "meshes\\animgroupoverride\\rock_singleshotgun\\_1stperson\\2hraimis.kf"));
+    }
 
     /// #6620: the player's third-person rig keeps the Pip-Boy light's glow shape that
     /// `part_uses` leaves out (spawned hidden, shown with the light), and leaves every
@@ -8671,6 +8806,79 @@ mod tests {
         assert!(should_suppress_first_person(Some(&on_2d), None));
         assert!(!should_suppress_first_person(Some(&on_3d), None));
         assert!(!should_suppress_first_person(Some(&on_2d), Some(&empty)));
+    }
+
+    #[test]
+    fn codemod_body_visibility_mask_hides_and_restores_rigs() {
+        let mut world = World::new();
+        let third_root = world.spawn(Visibility::Inherited).id();
+        let first_root = world.spawn(Visibility::Inherited).id();
+        let skel = Arc::new(PreparedSkeleton::default());
+        let make_rig = |root: Entity, view: View, shown: Option<bool>| Rig {
+            view, root, lens: None, folder: String::new(), skeleton: String::new(),
+            animator: Animator::new(skel.clone(), vec![root], None),
+            clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
+            eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None,
+            script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
+            weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false,
+            sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
+            sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
+            spawned_forms: Vec::new(), shown, seen: None, furniture: None, furniture_over: None,
+            since_attack: f32::INFINITY, attack_loop: None, wound_up: None, wound_hit: None,
+            sighting2: None, sighting2_entity: None, attack_eject: None, ejected: false, carry: None,
+        };
+        let pb = PlayerBody {
+            body: Some(Body {
+                worn: Vec::new(), biped_models: Default::default(), look: None, change: fnv_actor::Change::default(),
+                female: false, scale: 1.0,
+                third: make_rig(third_root, View::Third, None),
+                first: Some(make_rig(first_root, View::First, Some(true))),
+                first_addons: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        world.insert_resource(pb);
+        let mut cam = nvf_play::codemod_p2b::CameraLayerState::default();
+        cam.set_layer(
+            "mod_a",
+            "cutscene",
+            nvf_play::codemod_p2b::CameraLayerSpec {
+                priority: 10,
+                weight: 1.0,
+                body_visibility: nvf_play::codemod_p2b::BodyVisibility::HideThirdPerson,
+                ..default()
+            },
+        );
+        world.insert_resource(cam);
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(sync_codemod_body_visibility_mask);
+        schedule.run(&mut world);
+        assert_eq!(*world.get::<Visibility>(third_root).unwrap(), Visibility::Hidden);
+        assert_eq!(*world.get::<Visibility>(first_root).unwrap(), Visibility::Inherited);
+
+        // Escalate to HideAll -> both roots hidden.
+        world.resource_mut::<nvf_play::codemod_p2b::CameraLayerState>().set_layer(
+            "mod_a",
+            "cutscene",
+            nvf_play::codemod_p2b::CameraLayerSpec {
+                priority: 10,
+                weight: 1.0,
+                body_visibility: nvf_play::codemod_p2b::BodyVisibility::HideAll,
+                ..default()
+            },
+        );
+        schedule.run(&mut world);
+        assert_eq!(*world.get::<Visibility>(third_root).unwrap(), Visibility::Hidden);
+        assert_eq!(*world.get::<Visibility>(first_root).unwrap(), Visibility::Hidden);
+
+        // Clear layer -> both restore cleanly.
+        world
+            .resource_mut::<nvf_play::codemod_p2b::CameraLayerState>()
+            .clear_layer("mod_a", "cutscene");
+        schedule.run(&mut world);
+        assert_eq!(*world.get::<Visibility>(third_root).unwrap(), Visibility::Inherited);
+        assert_eq!(*world.get::<Visibility>(first_root).unwrap(), Visibility::Inherited);
     }
 
     #[test]

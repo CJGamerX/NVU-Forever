@@ -71,15 +71,17 @@ pub mod bindings {
             "nvforever:api/ui-menus@0.3.0": crate::v03::ui_menus,
             "nvforever:api/world-sim@0.3.0": crate::v03::world_sim,
             "nvforever:api/events-v03@0.3.0": crate::v03::events_v03,
+            "nvforever:api/pad-input@0.3.0": crate::v03::pad_input,
         },
     });
 }
 
 pub use anim_events::AnimKey;
 pub use bindings::nvforever::api0_4_0::{
-    anim_assets, anim_events, motion_kernels, motion_types, movement_control,
+    anim_assets, anim_events, motion_debug, motion_kernels, motion_types, movement_control,
     physical_rig, pose_control,
 };
+pub use motion_debug::Rgba;
 pub use motion_kernels::{FeatureMatrix, IndexKind, RowRange};
 pub use motion_types::{
     ActionFlags, ActorFrameIn, ActorPost, AnimEvent, BonePose, Foot, FrameFlags, GroundSample,

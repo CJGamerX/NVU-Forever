@@ -10,7 +10,7 @@ use fnv_esm::raw::Subrecord;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::coop_party::{Notice, Refusal, Reply, Request, Then, Told, GOODBYE_WAIT, MIN_GAP, WAIT};
 use fnv_game::data::{info_flag, topic_type};
-use fnv_game::game::{Game, GameConfig};
+use fnv_game::game::{menus, Game, GameConfig};
 use fnv_game::trace::EventKind;
 use fnv_game::GameData;
 use fnv_script::FunctionTable;
@@ -407,6 +407,84 @@ fn nobody_else_may_be_in_a_conversation_with_the_npc() {
     assert!(matches!(host.party_open(1, Some(guest), &items(&[]), clerk()).then, Then::Choices { .. }));
     // A pick with no talk open.
     assert_eq!(host.party_pick(3, Some(guest), &items(&[]), 0, FormId(I_CHAT)).then, Then::Refused(Refusal::NoTalk));
+}
+
+#[test]
+fn the_hosts_pip_boy_after_its_own_talk_does_not_hold_a_guests_talk() {
+    // #8167: the host talked to the NPC, left, and opened the Pip-Boy; the guest was
+    // refused as Busy ("someone else is talking") until the Pip-Boy closed.
+    let f = fixture();
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    host.start_dialogue(clerk(), None).unwrap();
+    assert!(host.end_dialogue());
+    assert!(host.dialogue.is_none(), "the host's talk is over");
+    for page in [menus::INVENTORY, menus::STATS, menus::MAP] {
+        host.open_menu(page);
+        assert!(!host.party_held(), "the Pip-Boy ({page}) holds no guest request");
+        let mark = host.events.len();
+        let r = open(&mut host, guest, &[]);
+        assert_eq!(r.lines, vec![(FormId(GREETING), FormId(I_HELLO))], "the greeting is said through under the host's Pip-Boy");
+        let at = choices(&r).iter().position(|i| *i == FormId(I_CHAT)).unwrap();
+        let r = host.party_pick(1, Some(guest), &items(&[]), at, FormId(I_CHAT));
+        assert_eq!(r.lines, vec![(FormId(T_CHAT), FormId(I_CHAT))], "a pick runs too");
+        assert!(matches!(r.then, Then::Choices { .. }));
+        assert_eq!(host.menu, Some(page), "the host's Pip-Boy is still open on the same page");
+        assert!(host.dialogue.is_none(), "the host's screen is not in a conversation");
+        assert!(
+            !host.events[mark..].iter().any(|e| matches!(e.kind, EventKind::MenuOpened { .. } | EventKind::MenuClosed { .. })),
+            "setting the Pip-Boy aside opens and closes nothing for the host"
+        );
+        assert!(host.party_leave(1));
+        host.close_menu();
+    }
+}
+
+#[test]
+fn a_host_in_another_menu_or_loading_is_busy_and_nobody_is_said_to_talk() {
+    let f = fixture();
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    // A talk is open before the host's menu opens.
+    let r = open(&mut host, guest, &[]);
+    let at = choices(&r).iter().position(|i| *i == FormId(I_CHAT)).unwrap();
+    host.open_menu(menus::SLEEP_WAIT);
+    assert!(host.party_held());
+    assert_eq!(open(&mut host, guest, &[]).then, Then::Refused(Refusal::HostBusy), "not Busy: nobody talks to the NPC");
+    assert_eq!(host.party_pick(1, Some(guest), &items(&[]), at, FormId(I_CHAT)).then, Then::Refused(Refusal::HostBusy));
+    assert!(host.party.talks.contains_key(&1), "a held pick keeps the guest's talk");
+    assert_eq!(host.menu, Some(menus::SLEEP_WAIT));
+    host.close_menu();
+    // Once it closes, the same pick runs.
+    assert!(!host.party_held());
+    let r = host.party_pick(1, Some(guest), &items(&[]), at, FormId(I_CHAT));
+    assert_eq!(r.lines, vec![(FormId(T_CHAT), FormId(I_CHAT))]);
+    // A loading screen holds as a menu does.
+    host.loading = true;
+    assert_eq!(open(&mut host, guest, &[]).then, Then::Refused(Refusal::HostBusy));
+    host.loading = false;
+    // The refusal crosses the wire by its own code.
+    assert_eq!(Refusal::from_code(Refusal::HostBusy.code()), Some(Refusal::HostBusy));
+    assert_ne!(Refusal::HostBusy.code(), Refusal::Busy.code());
+}
+
+#[test]
+fn a_guest_told_the_host_is_busy_keeps_its_talk_and_may_ask_again() {
+    let f = fixture();
+    let (mut host, stand_in) = host_with_guest(&f, 100.0);
+    let mut guest = talking(&f, &mut host, stand_in);
+    let before = shown(&guest);
+    let at = before.iter().position(|i| *i == FormId(I_CHAT)).unwrap();
+    guest.choose(at).unwrap();
+    guest.party_reply(Reply::refused(Refusal::HostBusy));
+    assert_eq!(shown(&guest), before, "the choices are back, none left out");
+    assert!(guest.party.guest.is_some(), "the talk is still open");
+    assert_eq!(guest.party.notice, Some(Notice::PickRefused(Refusal::HostBusy)));
+    // An opening the host is too busy for leaves the guest free, told why.
+    let mut guest = game(&f, true);
+    guest.party.remote = true;
+    guest.start_dialogue(clerk(), None).unwrap();
+    guest.party_reply(Reply::refused(Refusal::HostBusy));
+    assert!(guest.dialogue.is_none() && guest.party.guest.is_none());
+    assert_eq!(guest.party.refused, Some(Refusal::HostBusy));
 }
 
 #[test]

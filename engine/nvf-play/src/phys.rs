@@ -2029,11 +2029,31 @@ impl PhysState {
             self.repose_pending.remove(&id);
             return;
         }
-        if single.is_none() && dist <= REPOSE_NOW_DISTANCE && turn <= REPOSE_NOW_ANGLE {
+        // A made body a co-op guest follows (`follow_only`: the host's thrown mine) is
+        // moved by the host's stream while this game's physics lets it settle on its own
+        // floor, so a small gap between the two is no script's move to build at once: it
+        // is built again when the host's pose has rested, not at each pose that comes in
+        // (a thrown mine's collision was built again every frame, 2,200 log lines in one
+        // run) [design].
+        let followed = single.is_some() && self.follow_only.contains(&id);
+        if (single.is_none() || followed) && dist <= REPOSE_NOW_DISTANCE && turn <= REPOSE_NOW_ANGLE {
             self.repose_pending.insert(id, now);
             return;
         }
         self.rebuild_moved(ctx, id, dist);
+    }
+
+    /// The pose reference `id`'s collision stands at: its one dynamic body's (placed or
+    /// made), else where it was built.
+    fn collision_pose(&self, id: u32) -> Option<([f32; 3], [f32; 9])> {
+        let single = match self.created.get(&id) {
+            Some(cb) => cb.local.filter(|_| cb.dynamic).map(|l| (l, 1.0)),
+            None => self.placed_dynamic.get(&id).map(|p| (p.local, p.scale)),
+        };
+        match single {
+            Some((local, scale)) => Some(dropped::ref_pose_from_body(&self.world.ref_bodies(id).first().copied()?, &local, scale)),
+            None => self.built_at.get(&id).map(|&(pos, angles)| (pos, ref_rotation(angles))),
+        }
     }
 
     /// Build again the collision of the references [`Self::repose_ref`] held back that
@@ -2045,9 +2065,9 @@ impl PhysState {
             if !self.has_collision(id) {
                 continue;
             }
-            let (Some(s), Some(&(pos, angles))) = (ctx.sim.world.peek(FormId(id)), self.built_at.get(&id)) else { continue };
+            let (Some(s), Some((pos, rot))) = (ctx.sim.world.peek(FormId(id)), self.collision_pose(id)) else { continue };
             let dist = (0..3).map(|i| (pos[i] - s.pos[i]).powi(2)).sum::<f32>().sqrt();
-            if dist > MOVED_DISTANCE || max_diff(&ref_rotation(s.rot), &ref_rotation(angles)) > 1e-3 {
+            if dist > MOVED_DISTANCE || max_diff(&ref_rotation(s.rot), &rot) > 1e-3 {
                 self.rebuild_moved(ctx, id, dist);
             }
         }
@@ -3218,26 +3238,65 @@ fn travel(
     // travel; `crate::mem_status`).
     info!("travel: memory before it: {}", crate::mem_status::MemNow::read());
     phys.load_arrival(&ctx, t.feet);
+    let mut installed_shell_trimesh = false;
+    let mut shell_default_spawn: Option<[f32; 3]> = None;
     if let Some(ref bridge3b) = p3b {
         bridge3b.on_travel(to);
         if let Some(int_id) = to.interior {
             if let Some(cell) = bridge3b.interior_cell_by_form(int_id) {
-                // Ensure solid static floor slab exists before `arrive_player` snaps feet.
-                let cx = (cell.spec.bounds_min[0] + cell.spec.bounds_max[0]) * 0.5;
-                let cy = (cell.spec.bounds_min[1] + cell.spec.bounds_max[1]) * 0.5;
-                let hx = ((cell.spec.bounds_max[0] - cell.spec.bounds_min[0]) * 0.5).max(128.0);
-                let hy = ((cell.spec.bounds_max[1] - cell.spec.bounds_min[1]) * 0.5).max(128.0);
-                let floor_top = cell.spec.default_spawn.pos[2].min(t.feet[2]);
-                phys.world.add_static_box(
-                    int_id,
-                    [cx, cy, floor_top - 16.0],
-                    [hx, hy, 16.0],
-                );
+                shell_default_spawn = Some(cell.spec.default_spawn.pos);
+                if let Some(ref shell) = cell.spec.shell_asset {
+                    match bridge3b.get_prepared_shell_collision(&cell.owner.mod_id, shell) {
+                        Ok(Some(coll)) => {
+                            if !coll.indices.is_empty()
+                                && phys.world.add_static_trimesh(
+                                    crate::codemod_p3b::INTERIOR_SHELL_COLLIDER_FORM_ID,
+                                    &coll.verts,
+                                    &coll.indices,
+                                )
+                            {
+                                installed_shell_trimesh = true;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            warn!("world-builder: shell collision prep failed on travel to {int_id:08X} ({shell}): {err}");
+                            bridge3b.fail_travel_for_cell(
+                                int_id,
+                                crate::codemod_p3b::FailureReason::InvalidAsset,
+                            );
+                        }
+                    }
+                }
+                // Only synthesize a legacy groundless floor slab when no valid shell trimesh was installed.
+                if !installed_shell_trimesh {
+                    let cx = (cell.spec.bounds_min[0] + cell.spec.bounds_max[0]) * 0.5;
+                    let cy = (cell.spec.bounds_min[1] + cell.spec.bounds_max[1]) * 0.5;
+                    let hx = ((cell.spec.bounds_max[0] - cell.spec.bounds_min[0]) * 0.5).max(128.0);
+                    let hy = ((cell.spec.bounds_max[1] - cell.spec.bounds_min[1]) * 0.5).max(128.0);
+                    let floor_top = cell.spec.default_spawn.pos[2].min(t.feet[2]);
+                    phys.world.add_static_box(
+                        int_id,
+                        [cx, cy, floor_top - 16.0],
+                        [hx, hy, 16.0],
+                    );
+                }
             }
         }
     }
-    let hit = phys.arrive_player(t.feet).support;
+    let mut arrival = phys.arrive_player(t.feet);
+    if arrival.support.is_none() && installed_shell_trimesh {
+        if let Some(fallback_pos) = shell_default_spawn {
+            if fallback_pos != t.feet {
+                arrival = phys.arrive_player(fallback_pos);
+            }
+        }
+    }
+    let hit = arrival.support;
     let feet = phys.player.as_ref().map_or(t.feet, |c| c.feet);
+    if let Some(ref bridge3b) = p3b {
+        bridge3b.confirm_travel_committed(to, feet, t.heading_deg);
+    }
     player.feet = feet;
     player.placed = Some(feet);
     phys.placed_at = Some(feet);

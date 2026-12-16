@@ -990,10 +990,14 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `anti-aliasing`: Anti-aliasing
 
-- On the page: How edges are smoothed: multisampling 2x, 4x or 8x (dearer at each step) or
-  FXAA, SMAA or TAA afterwards. Shown with Upscaler Off or Bilinear (FXAA and SMAA).
+- On the page: How edges are smoothed: multisampling 2x, 4x or 8x (dearer per step; 2x and
+  8x only where the device supports them) or FXAA, SMAA or TAA afterwards. Shown with
+  Upscaler Off or Bilinear (FXAA/SMAA).
 - In full: How edges are smoothed: multisampling Off, 2x, 4x or 8x (--msaa; the cut-out
-  edges of plants too), or the picture smoothed afterwards: FXAA (cheapest, softest), SMAA
+  edges of plants too; 2x and 8x only where the device's adapter lists that sample count
+  for the view's colour and depth formats — WebGPU guarantees only 1 and 4 — and a saved
+  or --msaa count the device lacks is lowered to the nearest it supports, logged once),
+  or the picture smoothed afterwards: FXAA (cheapest, softest), SMAA
   (sharper, a little dearer) or TAA (over the frames; plants too, soft while moving;
   --graphics-only fxaa, smaa or taa). Multisampling is the dearest, more at each step: at
   1920x1080 on an RTX 4070, 2x added about 0.8 ms a frame, 4x about 1.3 ms and 8x about 2.3
@@ -1954,8 +1958,10 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
 
 - On the page: On: at a low sun, hills and mountains shade the land beyond the reach of the
   sun's shadows. Still being tuned. Not in the original.
-- In full: A height map of the land around you (32 by 32 cells, 256 units a texel) is
-  marched towards the sun on the GPU into a shadow-height map, which darkens the sun's (and
+- In full: A height map of the land around you (32 by 32 cells, 256 units a texel), and a
+  coarser one of the whole vista (128 by 128 cells, about 3 km each way, raised by the distant
+  object blocks: mesas, cliffs, large buildings), are
+  marched towards the sun on the GPU into shadow-height maps, which darken the sun's (and
   at night the moon's) direct light on everything below a ridge's shadow, softened with the
   ridge's distance. Near you the sun shadows already show the land's own shadows, and the
   darker of the two counts; beyond their reach the terrain's shade alone, and object
@@ -2187,19 +2193,23 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
 - On the page: On: light bounces around rooms; outdoors only with its own row on (not with
   Physical lighting yet). Needs ray tracing. Takes effect at the next start.
 - In full: Lamp and Pip-Boy light bounce around rooms. Indoors, each room's bounce light is
-  solved on the GPU by ray tracing under its
-  loading screen (the screen waits for it up to 1.5 s, else the visit keeps the stock
-  light), and a lamp switched, moved or recoloured, or the Pip-Boy light, lights the room
-  again in play. Outdoors, with Bounce light outdoors on, a grid around the camera measures
-  how much of the sky each spot sees and takes the sky's light away where it is hidden
-  (alleys, porches, under roofs); not under Physical lighting yet. Needs a GPU and driver
-  with ray queries; on one without them, or short of a limit, the run keeps the stock light
-  and the row says the reason for the rest of the run (nothing is saved of it): while on it
-  can still be turned off, and once off it is greyed, so it cannot be turned on again on that
-  GPU (the same for the other three rows). Under Physical lighting it acts
-  with Reflections on authored materials on or off, and leaves a pack's reflections as they
-  are; with them on, in a view with the reflection cube a NIF surface that is not an authored
-  material gets no indirect light under Physical lighting, hence no bounce either. Read at the start. Off by default and in every preset; the original has no bounce light.
+  solved on the GPU by ray tracing under its loading screen (the screen waits for it up to 1.5
+  s, else the visit keeps the stock light), and a lamp switched, moved or recoloured, or the
+  Pip-Boy light, lights the room again in play. Outdoors, with Bounce light outdoors on, a
+  grid around the camera measures how much of the sky each spot sees and takes the sky's light
+  away where it is hidden (alleys, porches, under roofs); not under Physical lighting yet.
+  Needs a GPU and driver with ray queries; on one without them, or short of a limit, the run
+  keeps the stock light and the row says the reason for the rest of the run (nothing is saved
+  of it): while on it can still be turned off, and once off it is greyed, so it cannot be
+  turned on again on that GPU (the same for the other three rows). On AMD integrated graphics
+  under Windows the four rows say `Off on this graphics driver (known crash)` from the first
+  start (#8069); their note, in place of the row's own, names `rt-ignore-known-crash=1`, a
+  `[Settings]` key of the file alone (no row), which admits that adapter anyway at the
+  player's own risk (the game may crash). Under Physical lighting it acts with Reflections on
+  authored materials on or off, and leaves a pack's reflections as they are; with them on, in
+  a view with the reflection cube a NIF surface that is not an authored material gets no
+  indirect light under Physical lighting, hence no bounce either. Read at the start. Off by
+  default and in every preset; the original has no bounce light.
 - Command-line switches: `--graphics-only` (`rt-bounce-light`)
 - More: docs/design/rtgi-entry.md, docs/design/rtgi-live.md, docs/design/rtgi-volume.md
 - Registered in `engine/nvforever/src/rt_settings.rs`
@@ -2424,6 +2434,25 @@ graphics preset leaves the switch off. Enhanced turns it on.
   `NVF_TEXTURE_SIZE` (a choice's name, or 0, 1, 2) overrides the saved row for a run. The
   original's `iTexMipMapSkip` is not read.
 - Registered in `engine/nvforever/src/texture_size.rs`
+
+### `texture-streaming`: Texture streaming
+
+- On the page: On: world textures load small and sharpen as you get close, which lowers
+  video memory use. Textures may be seen sharpening. Takes effect at the next start.
+- In full: [design] On: a texture a world model asks for first loads two mip levels
+  blurrier than Texture size allows (keeping at least 3 levels), and is reloaded sharper,
+  within about a second, once its object is seen big on screen; while video memory is tight
+  a texture not seen for 10 seconds steps back one level at a time. Landscape, interface,
+  cube map, first-person and Pip-Boy textures load as before. Off by default; no quality
+  preset sets it and a benchmark does not read it. Read once at the start, so a change
+  applies at the next start. Kept in the INI as `1` or `0`. The test aid
+  `NVF_TEXTURE_STREAMING` (`1` on, `0` off) overrides the saved row for a run; it stays
+  off while `NVF_PLAY_TEST_TEXTURE_SWAP` is set. On a GPU that draws the world's materials
+  without bindless textures, streaming stays off whatever the row or the test aid asks, the
+  log says why, and the row is greyed ("Needs a GPU with bindless textures."); with no
+  render device it also stays off, with a warning. Not in the original.
+- More: docs/design/streaming-hitches.md
+- Registered in `engine/nvforever/src/texture_streaming.rs`
 
 ### `anisotropic`: Anisotropic filtering 16x
 
@@ -3246,6 +3275,10 @@ Changing presets keeps the custom values. Larger imports may use more RAM and GP
 - On the page: Limits each new model import. Larger budgets can increase memory use and loading time. Changes do not reload existing models.
 - Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
 
+### `codemod-legacy-gltf-import`: Legacy glTF import
+
+[design] Off by default. Turn this on to load new Code Mod models with base colour only and no mipmaps. It does not reload existing models.
+
 ### `codemod-gltf-max-texture-dim`: Texture side
 
 - On the page: Maximum width or height of a texture in pixels.
@@ -3323,6 +3356,12 @@ not permissions. Choose a number in `[Settings]`. Asset presets never change the
 
 - On the page: Most time per frame for all motion mods together. Past it, actors fall back to the game's own animation that frame. Higher can lower frame rates.
 - Choices: 2, 3, 4, 6, 8; 4 by default.
+- Registered in `engine/nvforever/src/settings/motion_budget.rs`
+
+### `codemod-motion-instances`: Motion instances
+
+- On the page: Most copies a motion mod that asks for them runs, to pose many actors at once on more cores. Applies to mods loaded after the change.
+- Choices: 1, 2, 3, 4; 2 by default. A mod asks with `motion-workers` in its `codemod.toml`.
 - Registered in `engine/nvforever/src/settings/motion_budget.rs`
 
 ### `codemod-motion-cache-mb`: Cache per mod (MiB)

@@ -51,7 +51,7 @@ impl Plugin for CodemodMotionPlugin {
                 PostUpdate,
                 pose_finalize.in_set(BoneOverrideSystems::Visual),
             )
-            .add_systems(Last, report)
+            .add_systems(Last, (write_capture, report))
             .add_systems(
                 Update,
                 npc_combat_events
@@ -195,6 +195,37 @@ fn report(mut exit: MessageReader<AppExit>, frame: Option<Res<MotionFrame>>) {
     }
 }
 
+fn capture_folder() -> Option<std::path::PathBuf> {
+    fnv_install::EngineHome::user().map(|h| h.cache_root.join("codemods").join("motion"))
+}
+
+/// Write a finished motion capture to the cache, for `fnvtool codemod
+/// motion-replay` (code-mods-0.4-animation.md §17).
+fn write_capture(frame: Option<ResMut<MotionFrame>>) {
+    let Some(capture) = frame.and_then(|mut f| f.finished_capture.take()) else {
+        return;
+    };
+    let calls = capture.calls.len();
+    let written = (|| -> Result<std::path::PathBuf, String> {
+        let folder = capture_folder().ok_or("no NVForever home")?;
+        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let path = folder.join(format!("capture-{stamp}.nvfmotion"));
+        let bytes = capture.to_bytes().map_err(|e| e.to_string())?;
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        Ok(path)
+    })();
+    match written {
+        Ok(path) => info!(
+            "codemod motion capture: {calls} calls written to {}",
+            path.display()
+        ),
+        Err(e) => warn!("codemod motion capture: {calls} calls not written: {e}"),
+    }
+}
+
 #[derive(Resource, Default)]
 struct MotionActors {
     /// Claimed actors' tracked skeleton roots, by reference.
@@ -202,7 +233,9 @@ struct MotionActors {
     /// Override keys written last frame, cleared before this frame's writes.
     written: HashSet<String>,
     /// Each actor's writes from its last posed frame, replayed while LOD
-    /// holds it (design §5.3).
+    /// holds it (design §5.3). Each write keeps its bone name and winning
+    /// claim so adding, removing, or reassigning another claim only
+    /// invalidates the affected bones.
     last_writes: HashMap<u32, Vec<Write>>,
 }
 
@@ -213,7 +246,68 @@ struct Write {
     load_order: usize,
     root: Entity,
     bone: u32,
+    bone_name: String,
+    claim: PoseClaimInfo,
+    /// Covering claims ranked strictly ahead of `claim` when this write was
+    /// resolved (they omitted writing this bone). Unchanged higher-priority
+    /// sparse claimants keep this write valid; new or replaced ones invalidate it.
+    higher_covering: Vec<PoseClaimInfo>,
     local: Transform,
+}
+
+fn write_claim_valid(w: &Write, owners: &[PoseClaimInfo]) -> bool {
+    let Some(writer_idx) = owners
+        .iter()
+        .position(|c| *c == w.claim && claim_covers(c, w.bone, &w.bone_name))
+    else {
+        return false;
+    };
+    owners[..writer_idx]
+        .iter()
+        .filter(|prior| claim_covers(prior, w.bone, &w.bone_name))
+        .all(|prior| w.higher_covering.contains(prior))
+}
+
+fn prune_last_writes(
+    last_writes: &mut HashMap<u32, Vec<Write>>,
+    roots: &HashMap<u32, Entity>,
+    claims: &[PoseClaimInfo],
+    active: Option<(&HashMap<u32, Posed>, &HashSet<u32>)>,
+) {
+    last_writes.retain(|&actor, writes| {
+        let Some(&root) = roots.get(&actor) else {
+            return false;
+        };
+        if let Some((posed, held)) = active {
+            if posed.contains_key(&actor) {
+                return true;
+            }
+            if !held.contains(&actor) {
+                return false;
+            }
+        }
+        let owners = pose_owners(claims, actor);
+        writes.retain(|w| w.root == root && write_claim_valid(w, &owners));
+        !writes.is_empty()
+    });
+}
+
+fn replay_last_writes(
+    last_writes: &HashMap<u32, Vec<Write>>,
+    written: &mut HashSet<String>,
+    overrides: &mut BoneOverrides,
+    suspended: &HashSet<u32>,
+    posed: Option<&HashMap<u32, Posed>>,
+) {
+    for (actor, writes) in last_writes {
+        if posed.is_some_and(|p| p.contains_key(actor)) || suspended.contains(actor) {
+            continue;
+        }
+        for w in writes {
+            overrides.set_local_override(&w.key, w.load_order, w.root, w.bone, w.local);
+            written.insert(w.key.clone());
+        }
+    }
 }
 
 fn motion_key(mod_id: &str) -> String {
@@ -273,6 +367,7 @@ fn track_claimed(
     actors.roots.clear();
     if claimed.is_empty() {
         frame.skeletons.clear();
+        actors.last_writes.clear();
         return;
     }
     let mut found: Vec<(u32, Entity, String)> = rigs
@@ -302,8 +397,11 @@ fn track_claimed(
                 .insert(actor, skeleton_info(root, skeleton, &path));
         }
     }
-    let roots = &actors.roots;
+    let MotionActors {
+        roots, last_writes, ..
+    } = &mut *actors;
     frame.skeletons.retain(|actor, _| roots.contains_key(actor));
+    last_writes.retain(|actor, _| roots.contains_key(actor));
 }
 
 /// Lower body: pelvis and legs [hypothesis: the human skeleton's `Bip01`
@@ -385,13 +483,27 @@ fn pose_finalize(
     let (Some(bridge), Some(player), Some(mut phys), Some(mut frame)) =
         (bridge, player, phys, frame)
     else {
+        actors.last_writes.clear();
         return;
     };
     let Some(host) = script.as_deref().and_then(nvf_play::codemods::visual_host) else {
+        actors.last_writes.clear();
         return;
     };
+    if actors.roots.is_empty() {
+        actors.last_writes.clear();
+        return;
+    }
+    let claims = bridge.pose_claims();
     let dt = frame.dt;
-    if dt <= 0.0 || actors.roots.is_empty() {
+    if dt <= 0.0 {
+        let MotionActors {
+            written,
+            last_writes,
+            roots,
+        } = &mut *actors;
+        prune_last_writes(last_writes, roots, &claims, None);
+        replay_last_writes(last_writes, written, &mut overrides, &frame.suspended, None);
         return;
     }
     // The actors prepared this frame that have a tracked skeleton.
@@ -442,27 +554,24 @@ fn pose_finalize(
             },
         );
     }
-    // Actors LOD held this frame keep their last pose; the rest of the
-    // remembered writes belong to actors no longer posed.
+    // Actors LOD held this frame keep their last pose per bone while that bone's
+    // winning claim stays unchanged; released or reassigned bones are pruned.
     let MotionActors {
         written,
         last_writes,
-        ..
+        roots,
     } = &mut *actors;
-    last_writes.retain(|a, _| posed.contains_key(a) || frame.held.contains(a));
-    for (actor, writes) in last_writes.iter() {
-        if posed.contains_key(actor) || frame.suspended.contains(actor) {
-            continue;
-        }
-        for w in writes {
-            overrides.set_local_override(&w.key, w.load_order, w.root, w.bone, w.local);
-            written.insert(w.key.clone());
-        }
-    }
+    prune_last_writes(last_writes, roots, &claims, Some((&posed, &frame.held)));
+    replay_last_writes(
+        last_writes,
+        written,
+        &mut overrides,
+        &frame.suspended,
+        Some(&posed),
+    );
     if posed.is_empty() {
         return;
     }
-    let claims = bridge.pose_claims();
     let mut results: HashMap<(String, u32), Vec<(u32, BonePose)>> = HashMap::new();
     let order: Vec<String>;
     {
@@ -501,6 +610,7 @@ fn pose_finalize(
             let result = result.map(|mut f| {
                 frame.take_keys(&mod_id, std::mem::take(&mut f.keys));
                 frame.take_rig(&mod_id, std::mem::take(&mut f.rig));
+                frame.take_debug(&mod_id, std::mem::take(&mut f.debug));
                 f
             });
             match result {
@@ -533,7 +643,8 @@ fn pose_finalize(
         }
         let mut taken: HashSet<u32> = HashSet::new();
         let mut writes = Vec::new();
-        for owner in pose_owners(&claims, actor) {
+        let owners = pose_owners(&claims, actor);
+        for (idx, owner) in owners.iter().enumerate() {
             let mod_id = owner.owner.mod_id.to_string();
             let Some(bones) = results.get(&(mod_id.clone(), actor)) else {
                 continue;
@@ -544,7 +655,7 @@ fn pose_finalize(
                 let Some((_, name)) = p.bones.iter().find(|(i, _)| *i == bone) else {
                     continue;
                 };
-                if !claim_covers(&owner, bone, name) || !taken.insert(bone) {
+                if !claim_covers(owner, bone, name) || !taken.insert(bone) {
                     continue;
                 }
                 let scale = overrides
@@ -557,11 +668,19 @@ fn pose_finalize(
                 };
                 overrides.set_local_override(&key, load_order, p.root, bone, local);
                 actors.written.insert(key.clone());
+                let higher_covering = owners[..idx]
+                    .iter()
+                    .filter(|prior| claim_covers(prior, bone, name))
+                    .cloned()
+                    .collect();
                 writes.push(Write {
                     key: key.clone(),
                     load_order,
                     root: p.root,
                     bone,
+                    bone_name: name.clone(),
+                    claim: owner.clone(),
+                    higher_covering,
                     local,
                 });
             }
@@ -644,5 +763,786 @@ mod tests {
         assert_ne!(skeleton_id(a, 60), skeleton_id(b, 60));
         assert_ne!(skeleton_id(a, 60), skeleton_id(a, 61));
         assert_ne!(skeleton_id(a, 60), 0);
+    }
+
+    fn motion_test_app(
+        npc_id: u32,
+        bones: &[(&str, Transform)],
+    ) -> (App, Entity, Vec<Entity>, tempfile::TempDir, tempfile::TempDir) {
+        use bevy::transform::TransformPlugin;
+        use nvf_assets::actor::{spawn_actor, PreparedSkeleton};
+        use nvf_play::codemods::Launch;
+        use nvf_play::script::fixtures;
+        use std::sync::Arc;
+
+        let empty_data = tempfile::tempdir().unwrap();
+        let package = tempfile::tempdir().unwrap();
+        std::fs::write(
+            package.path().join("codemod.toml"),
+            include_str!("../../../examples/codemods/cape/codemod.toml"),
+        )
+        .unwrap();
+        std::fs::write(
+            package.path().join("mod.wasm"),
+            include_bytes!("../../../examples/codemods/cape/test-component.wasm"),
+        )
+        .unwrap();
+        let launch = Launch::discover(
+            None,
+            Arc::new(fnv_vfs::Vfs::open(empty_data.path(), &[]).unwrap()),
+            &[],
+            Some(package.path()),
+        )
+        .unwrap();
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, TransformPlugin, BoneOverridePlugin))
+            .init_resource::<MotionActors>()
+            .init_resource::<MotionFrame>()
+            .init_resource::<Phase4aBridge>()
+            .insert_resource(Player {
+                heading: 0.0,
+                pitch: 0.0,
+                eye_height: 112.0,
+                feet: [0.0; 3],
+                body_eye: None,
+                body_view: None,
+                placed: None,
+            })
+            .init_resource::<PhysState>()
+            .add_systems(
+                PostUpdate,
+                (
+                    track_claimed.in_set(BoneOverrideSystems::BeforeRecord),
+                    pose_finalize.in_set(BoneOverrideSystems::Visual),
+                ),
+            );
+        fixtures::insert_codemod_save_fixture(&mut app, &launch);
+
+        let skel = Arc::new(PreparedSkeleton {
+            names: bones.iter().map(|(n, _)| Some((*n).to_owned())).collect(),
+            parents: (0..bones.len()).map(|i| (i > 0).then_some(0)).collect(),
+            locals: bones.iter().map(|(_, t)| *t).collect(),
+            by_name: bones
+                .iter()
+                .enumerate()
+                .map(|(i, (n, _))| ((*n).to_owned(), i))
+                .collect(),
+            ..default()
+        });
+        let parent = app.world_mut().spawn(Transform::IDENTITY).id();
+        let spawned = {
+            let mut commands = app.world_mut().commands();
+            let actor = spawn_actor(&mut commands, parent, Transform::IDENTITY, &skel, &[]);
+            commands.entity(actor.root).insert(ActorRig {
+                reference: npc_id,
+                base: 1,
+                body: 1,
+                skeleton: "npc.nif".into(),
+                skel: Arc::clone(&skel),
+                nodes: actor.nodes.clone(),
+                base_scale: 1.0,
+            });
+            actor
+        };
+        app.world_mut().resource_mut::<MotionFrame>().dt = 1.0 / 60.0;
+        (app, spawned.root, spawned.nodes, empty_data, package)
+    }
+
+    fn owner(mod_id: &str) -> OwnerScope {
+        OwnerScope::new(
+            SessionEpoch::FIRST,
+            mod_id,
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        )
+    }
+
+    fn spec(bones: ClaimBones, priority: u8) -> ClaimSpec {
+        ClaimSpec {
+            bones,
+            priority,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn releasing_all_claims_and_reclaiming_on_skipped_lod_tick_does_not_replay_old_owner_writes() {
+        use nvf_play::codemod_p4a::fnv_codemod::phase4a::{
+            Phase4aAction, Phase4aCommand, Phase4aHost,
+        };
+
+        let npc_id = 0x0010_2030u32;
+        let base_local = Transform::from_xyz(0.0, 0.0, 10.0);
+        let mod_a_local = Transform::from_xyz(3.0, 4.0, 5.0);
+        let (mut app, root, nodes, _d, _p) =
+            motion_test_app(npc_id, &[("Bip01", Transform::IDENTITY), ("Bip01 Spine1", base_local)]);
+        let bone_entity = nodes[1];
+
+        let owner_a = owner("mod_a");
+        let token_a = HandleToken::new(1).unwrap();
+        let owner_b = owner("mod_b");
+        let token_b = HandleToken::new(2).unwrap();
+        let claim_a = PoseClaimInfo {
+            owner: owner_a.clone(),
+            token: token_a,
+            actor: npc_id,
+            spec: ClaimSpec::default(),
+        };
+
+        let bridge = app.world().resource::<Phase4aBridge>().clone();
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: owner_a.clone(),
+            command: Phase4aCommand::ClaimPose {
+                token: token_a,
+                actor: npc_id,
+                spec: ClaimSpec::default(),
+            },
+        }]);
+
+        let seed_owner_a_writes = |app: &mut App| {
+            let mut actors = app.world_mut().resource_mut::<MotionActors>();
+            actors.written.insert(motion_key("mod_a"));
+            actors.last_writes.insert(
+                npc_id,
+                vec![Write {
+                    key: motion_key("mod_a"),
+                    load_order: 0,
+                    root,
+                    bone: 1,
+                    bone_name: "Bip01 Spine1".into(),
+                    claim: claim_a.clone(),
+                    higher_covering: Vec::new(),
+                    local: mod_a_local,
+                }],
+            );
+        };
+
+        // Control: continuous ownership across a skipped LOD tick replays mod_a's write.
+        seed_owner_a_writes(&mut app);
+        app.world_mut()
+            .resource_mut::<MotionFrame>()
+            .held
+            .insert(npc_id);
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(bone_entity).unwrap().translation,
+            mod_a_local.translation,
+            "continuous ownership on a skipped LOD tick must replay the owner's last write"
+        );
+        assert!(app
+            .world()
+            .resource::<MotionActors>()
+            .written
+            .contains(&motion_key("mod_a")));
+
+        // Frame 2: release all claims for one frame so roots become empty.
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: owner_a.clone(),
+            command: Phase4aCommand::ReleasePose { token: token_a },
+        }]);
+        app.world_mut().resource_mut::<MotionFrame>().held.clear();
+        app.update();
+        assert!(app.world().resource::<MotionActors>().roots.is_empty());
+        assert!(app.world().resource::<MotionActors>().last_writes.is_empty());
+        assert!(app.world().resource::<MotionActors>().written.is_empty());
+        assert_eq!(
+            app.world().get::<Transform>(bone_entity).unwrap().translation,
+            base_local.translation,
+            "releasing all claims must restore the base pose"
+        );
+
+        // Frame 3: reclaim the same NPC under mod_b on a skipped LOD tick: mod_a's writes must not replay.
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: owner_b.clone(),
+            command: Phase4aCommand::ClaimPose {
+                token: token_b,
+                actor: npc_id,
+                spec: ClaimSpec::default(),
+            },
+        }]);
+        app.world_mut()
+            .resource_mut::<MotionFrame>()
+            .held
+            .insert(npc_id);
+        app.update();
+        assert!(app.world().resource::<MotionActors>().written.is_empty());
+        assert!(app.world().resource::<MotionActors>().last_writes.is_empty());
+        assert_eq!(
+            app.world().get::<Transform>(bone_entity).unwrap().translation,
+            base_local.translation,
+            "old owner writes must never replay after release and reclaim under a different owner"
+        );
+
+        // Direct owner swap on a skipped LOD tick (without an empty frame) also invalidates stale writes.
+        bridge.apply_actions(&[
+            Phase4aAction::Command {
+                owner: owner_b.clone(),
+                command: Phase4aCommand::ReleasePose { token: token_b },
+            },
+            Phase4aAction::Command {
+                owner: owner_a.clone(),
+                command: Phase4aCommand::ClaimPose {
+                    token: token_a,
+                    actor: npc_id,
+                    spec: ClaimSpec::default(),
+                },
+            },
+        ]);
+        seed_owner_a_writes(&mut app);
+        bridge.apply_actions(&[
+            Phase4aAction::Command {
+                owner: owner_a,
+                command: Phase4aCommand::ReleasePose { token: token_a },
+            },
+            Phase4aAction::Command {
+                owner: owner_b,
+                command: Phase4aCommand::ClaimPose {
+                    token: token_b,
+                    actor: npc_id,
+                    spec: ClaimSpec::default(),
+                },
+            },
+        ]);
+        app.update();
+        assert!(app.world().resource::<MotionActors>().written.is_empty());
+        assert!(app.world().resource::<MotionActors>().last_writes.is_empty());
+        assert_eq!(
+            app.world().get::<Transform>(bone_entity).unwrap().translation,
+            base_local.translation,
+        );
+    }
+
+    #[test]
+    fn disjoint_owners_preserve_continuous_lower_body_writes_on_skipped_and_zero_dt_ticks() {
+        use nvf_play::codemod_p4a::fnv_codemod::phase4a::{
+            Phase4aAction, Phase4aCommand, Phase4aHost,
+        };
+
+        let npc_id = 0x0010_2031u32;
+        let thigh_base = Transform::from_xyz(0.0, 0.0, 2.0);
+        let spine_base = Transform::from_xyz(0.0, 0.0, 10.0);
+        let lower_pose = Transform::from_xyz(1.0, 2.0, 3.0);
+        let upper_pose = Transform::from_xyz(6.0, 7.0, 8.0);
+        let (mut app, root, nodes, _d, _p) = motion_test_app(
+            npc_id,
+            &[
+                ("Bip01", Transform::IDENTITY),
+                ("Bip01 L Thigh", thigh_base),
+                ("Bip01 Spine1", spine_base),
+            ],
+        );
+        let thigh_entity = nodes[1];
+        let spine_entity = nodes[2];
+
+        let lower_owner = owner("mod_lower");
+        let lower_token = HandleToken::new(1).unwrap();
+        let lower_spec = spec(ClaimBones::LowerBody, 0);
+        let lower_claim = PoseClaimInfo {
+            owner: lower_owner.clone(),
+            token: lower_token,
+            actor: npc_id,
+            spec: lower_spec.clone(),
+        };
+
+        let upper_owner = owner("mod_upper");
+        let upper_token = HandleToken::new(2).unwrap();
+        let upper_spec = spec(ClaimBones::UpperBody, 0);
+        let upper_claim = PoseClaimInfo {
+            owner: upper_owner.clone(),
+            token: upper_token,
+            actor: npc_id,
+            spec: upper_spec.clone(),
+        };
+
+        let bridge = app.world().resource::<Phase4aBridge>().clone();
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: lower_owner,
+            command: Phase4aCommand::ClaimPose {
+                token: lower_token,
+                actor: npc_id,
+                spec: lower_spec,
+            },
+        }]);
+        {
+            let mut actors = app.world_mut().resource_mut::<MotionActors>();
+            actors.written.insert(motion_key("mod_lower"));
+            actors.last_writes.insert(
+                npc_id,
+                vec![Write {
+                    key: motion_key("mod_lower"),
+                    load_order: 0,
+                    root,
+                    bone: 1,
+                    bone_name: "Bip01 L Thigh".into(),
+                    claim: lower_claim.clone(),
+                    higher_covering: Vec::new(),
+                    local: lower_pose,
+                }],
+            );
+        }
+
+        // Adding an independent upper-body owner on a skipped LOD tick preserves lower-body writes.
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: upper_owner.clone(),
+            command: Phase4aCommand::ClaimPose {
+                token: upper_token,
+                actor: npc_id,
+                spec: upper_spec,
+            },
+        }]);
+        app.world_mut()
+            .resource_mut::<MotionFrame>()
+            .held
+            .insert(npc_id);
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(thigh_entity).unwrap().translation,
+            lower_pose.translation,
+            "adding upper-body owner must preserve lower-body cached write on skipped LOD tick"
+        );
+        assert_eq!(
+            app.world().get::<Transform>(spine_entity).unwrap().translation,
+            spine_base.translation,
+        );
+
+        // Seed upper-body write too, then remove upper-body owner on a zero-delta tick:
+        // lower-body write stays intact without snapping to base pose, while upper-body write is pruned.
+        {
+            let mut actors = app.world_mut().resource_mut::<MotionActors>();
+            actors.written.insert(motion_key("mod_upper"));
+            actors
+                .last_writes
+                .get_mut(&npc_id)
+                .unwrap()
+                .push(Write {
+                    key: motion_key("mod_upper"),
+                    load_order: 1,
+                    root,
+                    bone: 2,
+                    bone_name: "Bip01 Spine1".into(),
+                    claim: upper_claim,
+                    higher_covering: Vec::new(),
+                    local: upper_pose,
+                });
+        }
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: upper_owner,
+            command: Phase4aCommand::ReleasePose { token: upper_token },
+        }]);
+        app.world_mut().resource_mut::<MotionFrame>().dt = 0.0;
+        app.world_mut().resource_mut::<MotionFrame>().held.clear();
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(thigh_entity).unwrap().translation,
+            lower_pose.translation,
+            "removing upper-body owner on a zero-delta tick must keep lower-body pose without snapping"
+        );
+        assert_eq!(
+            app.world().get::<Transform>(spine_entity).unwrap().translation,
+            spine_base.translation,
+        );
+        let cached = &app.world().resource::<MotionActors>().last_writes[&npc_id];
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].claim, lower_claim);
+
+        // Subsequent skipped LOD tick still replays the preserved lower-body write.
+        app.world_mut().resource_mut::<MotionFrame>().dt = 1.0 / 60.0;
+        app.world_mut()
+            .resource_mut::<MotionFrame>()
+            .held
+            .insert(npc_id);
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(thigh_entity).unwrap().translation,
+            lower_pose.translation,
+        );
+        assert_eq!(
+            app.world().get::<Transform>(spine_entity).unwrap().translation,
+            spine_base.translation,
+        );
+    }
+
+    #[test]
+    fn overlapping_priority_and_token_reacquisition_invalidate_only_affected_bones() {
+        use nvf_play::codemod_p4a::fnv_codemod::phase4a::{
+            Phase4aAction, Phase4aCommand, Phase4aHost,
+        };
+
+        let npc_id = 0x0010_2032u32;
+        let thigh_base = Transform::from_xyz(0.0, 0.0, 2.0);
+        let spine_base = Transform::from_xyz(0.0, 0.0, 10.0);
+        let low_thigh = Transform::from_xyz(1.0, 1.0, 1.0);
+        let low_spine = Transform::from_xyz(2.0, 2.0, 2.0);
+        let high_spine = Transform::from_xyz(9.0, 9.0, 9.0);
+        let (mut app, root, nodes, _d, _p) = motion_test_app(
+            npc_id,
+            &[
+                ("Bip01", Transform::IDENTITY),
+                ("Bip01 L Thigh", thigh_base),
+                ("Bip01 Spine1", spine_base),
+            ],
+        );
+        let thigh_entity = nodes[1];
+        let spine_entity = nodes[2];
+
+        let low_owner = owner("mod_all");
+        let low_token_1 = HandleToken::new(1).unwrap();
+        let low_token_2 = HandleToken::new(3).unwrap();
+        let low_spec = spec(ClaimBones::All, 0);
+        let low_claim_1 = PoseClaimInfo {
+            owner: low_owner.clone(),
+            token: low_token_1,
+            actor: npc_id,
+            spec: low_spec.clone(),
+        };
+
+        let high_owner = owner("mod_upper_hi");
+        let high_token = HandleToken::new(2).unwrap();
+        let high_spec = spec(ClaimBones::UpperBody, 10);
+        let high_claim = PoseClaimInfo {
+            owner: high_owner.clone(),
+            token: high_token,
+            actor: npc_id,
+            spec: high_spec.clone(),
+        };
+
+        let bridge = app.world().resource::<Phase4aBridge>().clone();
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: low_owner.clone(),
+            command: Phase4aCommand::ClaimPose {
+                token: low_token_1,
+                actor: npc_id,
+                spec: low_spec.clone(),
+            },
+        }]);
+        {
+            let mut actors = app.world_mut().resource_mut::<MotionActors>();
+            actors.written.insert(motion_key("mod_all"));
+            actors.last_writes.insert(
+                npc_id,
+                vec![
+                    Write {
+                        key: motion_key("mod_all"),
+                        load_order: 0,
+                        root,
+                        bone: 1,
+                        bone_name: "Bip01 L Thigh".into(),
+                        claim: low_claim_1.clone(),
+                        higher_covering: Vec::new(),
+                        local: low_thigh,
+                    },
+                    Write {
+                        key: motion_key("mod_all"),
+                        load_order: 0,
+                        root,
+                        bone: 2,
+                        bone_name: "Bip01 Spine1".into(),
+                        claim: low_claim_1.clone(),
+                        higher_covering: Vec::new(),
+                        local: low_spine,
+                    },
+                ],
+            );
+        }
+
+        // 1. Adding a higher-priority upper-body owner invalidates only the contested spine bone,
+        // while keeping the uncontested thigh bone cached.
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: high_owner.clone(),
+            command: Phase4aCommand::ClaimPose {
+                token: high_token,
+                actor: npc_id,
+                spec: high_spec,
+            },
+        }]);
+        app.world_mut()
+            .resource_mut::<MotionFrame>()
+            .held
+            .insert(npc_id);
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(thigh_entity).unwrap().translation,
+            low_thigh.translation,
+        );
+        assert_eq!(
+            app.world().get::<Transform>(spine_entity).unwrap().translation,
+            spine_base.translation,
+            "higher-priority owner must invalidate the contested spine bone's stale write"
+        );
+
+        // 2. Seed higher-priority spine write, then remove higher-priority owner:
+        // spine write is invalidated (now owned by low_owner), while low_owner's thigh write stays.
+        {
+            let mut actors = app.world_mut().resource_mut::<MotionActors>();
+            actors.written.insert(motion_key("mod_upper_hi"));
+            actors
+                .last_writes
+                .get_mut(&npc_id)
+                .unwrap()
+                .push(Write {
+                    key: motion_key("mod_upper_hi"),
+                    load_order: 1,
+                    root,
+                    bone: 2,
+                    bone_name: "Bip01 Spine1".into(),
+                    claim: high_claim,
+                    higher_covering: Vec::new(),
+                    local: high_spine,
+                });
+        }
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: high_owner,
+            command: Phase4aCommand::ReleasePose { token: high_token },
+        }]);
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(thigh_entity).unwrap().translation,
+            low_thigh.translation,
+        );
+        assert_eq!(
+            app.world().get::<Transform>(spine_entity).unwrap().translation,
+            spine_base.translation,
+            "removing higher-priority owner must invalidate its spine write cleanly"
+        );
+
+        // 3. Same-owner reacquisition with a new token invalidates the previous token's cached writes.
+        bridge.apply_actions(&[
+            Phase4aAction::Command {
+                owner: low_owner.clone(),
+                command: Phase4aCommand::ReleasePose { token: low_token_1 },
+            },
+            Phase4aAction::Command {
+                owner: low_owner,
+                command: Phase4aCommand::ClaimPose {
+                    token: low_token_2,
+                    actor: npc_id,
+                    spec: low_spec,
+                },
+            },
+        ]);
+        app.update();
+        assert!(app.world().resource::<MotionActors>().last_writes.is_empty());
+        assert!(app.world().resource::<MotionActors>().written.is_empty());
+        assert_eq!(
+            app.world().get::<Transform>(thigh_entity).unwrap().translation,
+            thigh_base.translation,
+            "same-owner reacquisition with a new token must invalidate previous token writes"
+        );
+    }
+
+    #[test]
+    fn sparse_higher_priority_claimant_preserves_lower_priority_write_until_token_or_new_claimant_changes() {
+        use nvf_play::codemod_p4a::fnv_codemod::phase4a::{
+            Phase4aAction, Phase4aCommand, Phase4aHost,
+        };
+
+        let npc_id = 0x0010_2033u32;
+        let thigh_base = Transform::from_xyz(0.0, 0.0, 2.0);
+        let spine_base = Transform::from_xyz(0.0, 0.0, 10.0);
+        let low_thigh = Transform::from_xyz(1.0, 1.0, 1.0);
+        let low_spine = Transform::from_xyz(2.0, 2.0, 2.0);
+        let (mut app, root, nodes, _d, _p) = motion_test_app(
+            npc_id,
+            &[
+                ("Bip01", Transform::IDENTITY),
+                ("Bip01 L Thigh", thigh_base),
+                ("Bip01 Spine1", spine_base),
+            ],
+        );
+        let thigh_entity = nodes[1];
+        let spine_entity = nodes[2];
+
+        let low_owner = owner("mod_all");
+        let low_token = HandleToken::new(1).unwrap();
+        let low_spec = spec(ClaimBones::All, 0);
+        let low_claim = PoseClaimInfo {
+            owner: low_owner.clone(),
+            token: low_token,
+            actor: npc_id,
+            spec: low_spec.clone(),
+        };
+
+        let high_owner = owner("mod_upper_sparse");
+        let high_token_1 = HandleToken::new(2).unwrap();
+        let high_token_2 = HandleToken::new(3).unwrap();
+        let high_spec = spec(ClaimBones::UpperBody, 10);
+        let high_claim_1 = PoseClaimInfo {
+            owner: high_owner.clone(),
+            token: high_token_1,
+            actor: npc_id,
+            spec: high_spec.clone(),
+        };
+
+        let extra_owner = owner("mod_upper_extra");
+        let extra_token = HandleToken::new(4).unwrap();
+        let extra_spec = spec(ClaimBones::UpperBody, 15);
+
+        let bridge = app.world().resource::<Phase4aBridge>().clone();
+        bridge.apply_actions(&[
+            Phase4aAction::Command {
+                owner: low_owner,
+                command: Phase4aCommand::ClaimPose {
+                    token: low_token,
+                    actor: npc_id,
+                    spec: low_spec,
+                },
+            },
+            Phase4aAction::Command {
+                owner: high_owner.clone(),
+                command: Phase4aCommand::ClaimPose {
+                    token: high_token_1,
+                    actor: npc_id,
+                    spec: high_spec.clone(),
+                },
+            },
+        ]);
+
+        // Live resolution selected mod_all as the effective writer for Bip01 Spine1
+        // because mod_upper_sparse covered it ahead of mod_all but supplied no write.
+        let seed_writes = |app: &mut App| {
+            let mut actors = app.world_mut().resource_mut::<MotionActors>();
+            actors.written.insert(motion_key("mod_all"));
+            actors.last_writes.insert(
+                npc_id,
+                vec![
+                    Write {
+                        key: motion_key("mod_all"),
+                        load_order: 0,
+                        root,
+                        bone: 1,
+                        bone_name: "Bip01 L Thigh".into(),
+                        claim: low_claim.clone(),
+                        higher_covering: Vec::new(),
+                        local: low_thigh,
+                    },
+                    Write {
+                        key: motion_key("mod_all"),
+                        load_order: 0,
+                        root,
+                        bone: 2,
+                        bone_name: "Bip01 Spine1".into(),
+                        claim: low_claim.clone(),
+                        higher_covering: vec![high_claim_1.clone()],
+                        local: low_spine,
+                    },
+                ],
+            );
+        };
+        seed_writes(&mut app);
+
+        // 1. Unchanged sparse higher-priority claimant preserves mod_all's spine write on skipped LOD tick.
+        app.world_mut()
+            .resource_mut::<MotionFrame>()
+            .held
+            .insert(npc_id);
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(thigh_entity).unwrap().translation,
+            low_thigh.translation,
+        );
+        assert_eq!(
+            app.world().get::<Transform>(spine_entity).unwrap().translation,
+            low_spine.translation,
+            "unchanged sparse higher-priority claimant must preserve lower-priority spine write on skipped LOD tick"
+        );
+
+        // 2. Same unchanged sparse higher-priority claimant preserves mod_all's spine write on zero-delta tick.
+        app.world_mut().resource_mut::<MotionFrame>().dt = 0.0;
+        app.world_mut().resource_mut::<MotionFrame>().held.clear();
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(spine_entity).unwrap().translation,
+            low_spine.translation,
+            "unchanged sparse higher-priority claimant must preserve lower-priority spine write on zero-delta tick"
+        );
+
+        // 3. Removing the higher-priority claimant preserves mod_all's spine write.
+        app.world_mut().resource_mut::<MotionFrame>().dt = 1.0 / 60.0;
+        app.world_mut()
+            .resource_mut::<MotionFrame>()
+            .held
+            .insert(npc_id);
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: high_owner.clone(),
+            command: Phase4aCommand::ReleasePose { token: high_token_1 },
+        }]);
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(spine_entity).unwrap().translation,
+            low_spine.translation,
+            "removing the higher-priority claimant must preserve lower-priority spine write"
+        );
+
+        // 4. Re-adding high_owner with high_token_1 -> then replacing with high_token_2 invalidates spine only.
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: high_owner.clone(),
+            command: Phase4aCommand::ClaimPose {
+                token: high_token_1,
+                actor: npc_id,
+                spec: high_spec.clone(),
+            },
+        }]);
+        seed_writes(&mut app);
+        bridge.apply_actions(&[
+            Phase4aAction::Command {
+                owner: high_owner.clone(),
+                command: Phase4aCommand::ReleasePose { token: high_token_1 },
+            },
+            Phase4aAction::Command {
+                owner: high_owner.clone(),
+                command: Phase4aCommand::ClaimPose {
+                    token: high_token_2,
+                    actor: npc_id,
+                    spec: high_spec.clone(),
+                },
+            },
+        ]);
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(thigh_entity).unwrap().translation,
+            low_thigh.translation,
+            "uncontested thigh write must survive higher-priority token change"
+        );
+        assert_eq!(
+            app.world().get::<Transform>(spine_entity).unwrap().translation,
+            spine_base.translation,
+            "replacing higher-priority claimant with a new token must invalidate contested spine write"
+        );
+
+        // 5. Adding a new higher-priority claimant while high_token_1 is unchanged also invalidates spine only.
+        bridge.apply_actions(&[
+            Phase4aAction::Command {
+                owner: high_owner.clone(),
+                command: Phase4aCommand::ReleasePose { token: high_token_2 },
+            },
+            Phase4aAction::Command {
+                owner: high_owner,
+                command: Phase4aCommand::ClaimPose {
+                    token: high_token_1,
+                    actor: npc_id,
+                    spec: high_spec,
+                },
+            },
+        ]);
+        seed_writes(&mut app);
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: extra_owner,
+            command: Phase4aCommand::ClaimPose {
+                token: extra_token,
+                actor: npc_id,
+                spec: extra_spec,
+            },
+        }]);
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(thigh_entity).unwrap().translation,
+            low_thigh.translation,
+        );
+        assert_eq!(
+            app.world().get::<Transform>(spine_entity).unwrap().translation,
+            spine_base.translation,
+            "adding a new higher-priority claimant must invalidate contested spine write"
+        );
     }
 }

@@ -479,6 +479,9 @@ bounce light on leaves it off until the player turns it on, so the bounce light 
 only [design: owner decision 2026-12-11 on #4992: outdoor bounce light is opt-in]. Off, no
 resource, system, thread or request exists and nothing changes. A refusal of the device greys the
 outdoors row for the run while it is off (an On row stays switchable off, rt_settings.rs `refused_status`). Not beside `NVF_PLAY_DEBUG_RTGI_MADE`.
+The entry's known-crash rule (#8069, rtgi-entry.md "The device": AMD integrated graphics on AMD's
+Windows driver) refuses the window too, after the ray queries and before the rest of its answer
+(render.rs `answer`), and the player's INI key `rt-ignore-known-crash` admits it there too.
 Under Physical lighting the rows do not make the window (`rtgi_window.rs` `wanted_of`) and the
 outdoors row is greyed (`nvf_settings_layout::NEEDS_CHOICE`): the physical hook gives the cube's
 light exactly wherever the window is bound ("Under Physical lighting"), so the window would cost
