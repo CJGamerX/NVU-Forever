@@ -656,20 +656,84 @@ fn state_now(session: DlssState, windows: bool, vulkan: bool, loader_ran: bool, 
     }
 }
 
-/// Whether the four files are in the DLSS folder, looked at most once a second (the status asks
-/// every frame while Streamline is not loaded; `dlss::bundle_present`).
+/// Whether the four files are in the DLSS folder (`dlss::bundle_present`). The status asks every
+/// frame while Streamline is not loaded, for the whole session on a Windows machine that started
+/// without the files. Only the first ask looks at the folder on the calling thread (the start's
+/// own answer, as before); after that the last answer is given at once, and once it is
+/// [`FILES_RECHECK`] old one look runs on the IO pool, one at a time [design: a slow folder
+/// held the main thread for 626 ms in the credits' same check, observed in a Tracy capture of a
+/// modded scene (#8410)].
 fn files_now() -> bool {
+    use bevy::tasks::{IoTaskPool, TaskPool};
     use std::sync::{Mutex, PoisonError};
-    use std::time::{Duration, Instant};
-    static SEEN: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
-    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-    match *seen {
-        Some((at, present)) if at.elapsed() < Duration::from_secs(1) => present,
-        _ => {
+    static SEEN: Mutex<FilesSeen> = Mutex::new(FilesSeen::new());
+    let now = std::time::Instant::now();
+    let step = SEEN.lock().unwrap_or_else(PoisonError::into_inner).step(now);
+    match step {
+        FilesStep::Known(present) => present,
+        FilesStep::LookNow => {
             let present = crate::dlss::bundle_present();
-            *seen = Some((Instant::now(), present));
+            SEEN.lock().unwrap_or_else(PoisonError::into_inner).answered(present, std::time::Instant::now());
             present
         }
+        FilesStep::LookAside(present) => {
+            IoTaskPool::get_or_init(TaskPool::default)
+                .spawn(async {
+                    let found = crate::dlss::bundle_present();
+                    SEEN.lock().unwrap_or_else(PoisonError::into_inner).answered(found, std::time::Instant::now());
+                })
+                .detach();
+            present
+        }
+    }
+}
+
+/// How old [`files_now`]'s answer may get before the folder is looked at again.
+const FILES_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// [`files_now`]'s last answer and whether a look is under way.
+#[derive(Debug)]
+struct FilesSeen {
+    /// The last answer and when it came.
+    last: Option<(std::time::Instant, bool)>,
+    /// A look runs on the IO pool.
+    looking: bool,
+}
+
+/// What [`files_now`] does on an ask.
+#[derive(Debug, PartialEq, Eq)]
+enum FilesStep {
+    /// Give this answer.
+    Known(bool),
+    /// No answer yet: look here, once.
+    LookNow,
+    /// Give this answer, and start one look on the IO pool.
+    LookAside(bool),
+}
+
+impl FilesSeen {
+    const fn new() -> Self {
+        Self { last: None, looking: false }
+    }
+
+    /// The step for an ask at `now`. Until the first answer an ask looks on the spot (the
+    /// start's one look); after it no ask waits on the folder.
+    fn step(&mut self, now: std::time::Instant) -> FilesStep {
+        match self.last {
+            None => FilesStep::LookNow,
+            Some((_, present)) if self.looking => FilesStep::Known(present),
+            Some((at, present)) if now.saturating_duration_since(at) < FILES_RECHECK => FilesStep::Known(present),
+            Some((_, present)) => {
+                self.looking = true;
+                FilesStep::LookAside(present)
+            }
+        }
+    }
+
+    /// A look ended with `present` at `now`.
+    fn answered(&mut self, present: bool, now: std::time::Instant) {
+        self.last = Some((now, present));
+        self.looking = false;
     }
 }
 
@@ -819,6 +883,31 @@ mod tests {
     use super::*;
     use clap::ValueEnum;
     use UpscaleQuality::*;
+
+    #[test]
+    fn the_dlss_files_are_looked_at_once_on_the_spot_then_aside_one_look_at_a_time() {
+        let t0 = std::time::Instant::now();
+        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+        let mut seen = FilesSeen::new();
+        // The first ask has no answer to give: it looks on the spot, as the start does.
+        assert_eq!(seen.step(t0), FilesStep::LookNow);
+        seen.answered(false, t0);
+        // Within the recheck time the answer is given as it is.
+        assert_eq!(seen.step(ms(500)), FilesStep::Known(false));
+        // Once it is old, one look starts aside and the frame gets the last answer at once.
+        assert_eq!(seen.step(ms(1000)), FilesStep::LookAside(false));
+        // A slow look: every ask meanwhile gets the last answer and starts no second look.
+        for n in 1..=600 {
+            assert_eq!(seen.step(ms(1000 + n * 16)), FilesStep::Known(false));
+        }
+        // Files copied in by hand: the look's answer is given from then on.
+        seen.answered(true, ms(10_600));
+        assert_eq!(seen.step(ms(10_700)), FilesStep::Known(true));
+        assert_eq!(seen.step(ms(11_600)), FilesStep::LookAside(true));
+        // Files removed: the next answer says so.
+        seen.answered(false, ms(11_650));
+        assert_eq!(seen.step(ms(11_700)), FilesStep::Known(false));
+    }
 
     const READY: Session = Session { streamline_loaded: true, dlss: DlssState::Ready, fsr: None, sgsr2: None, metalfx: None };
     const STOCK: Session = Session { streamline_loaded: false, dlss: DlssState::NotLoaded, fsr: None, sgsr2: None, metalfx: None };
