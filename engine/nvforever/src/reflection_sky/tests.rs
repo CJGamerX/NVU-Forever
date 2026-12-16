@@ -1226,6 +1226,77 @@ fn staged_place_lamps_are_excluded_from_gathered_lamps() {
     assert_eq!(lamp_ids(&app), vec![lamp_b.to_bits()], "crossing back from Slot C to Slot B excludes Slot C lamp");
 }
 
+/// The frame a place is re-slotted (`place_layers::retag`: an interior started in on slot A
+/// moves to B when its exit door stages the exterior; `PlaceSlots::current` changes at once,
+/// `tag` runs only in PostUpdate): its lamps, marked `Retag` and not tagged yet, count by
+/// their root's new slot, and so does a lamp still tagged B after a retag back to A; the
+/// staged place's lamps and a released place's lamp (tagged, not marked) stay out (#8334).
+#[test]
+fn a_re_slotted_place_keeps_its_lamps_before_tag_runs() {
+    use crate::place_layers::{PlaceLayered, PlaceRoot, PlaceSlots, Retag, Slot};
+
+    let (mut app, _) = running_producer();
+    app.world_mut().resource_mut::<SkyState>().interior = Some(warm_interior());
+    app.insert_resource(PlaceSlots { current: Slot::A, staged: None });
+    let current = app.world_mut().spawn(PlaceRoot { slot: Slot::A }).id();
+    let staged = app.world_mut().spawn(PlaceRoot { slot: Slot::A }).id();
+    let cell = app.world_mut().spawn(ChildOf(current)).id();
+    let staged_cell = app.world_mut().spawn(ChildOf(staged)).id();
+    let unit = crate::sky::light_unit();
+    let spawn_lamp = |world: &mut World, parent: Entity, pos: Vec3, rgb: [f32; 3]| {
+        world
+            .spawn((
+                crate::lights::SessionLight::test_stub(),
+                PointLight {
+                    color: crate::lights::display_color(rgb),
+                    intensity: crate::lights::lumens(2.0, unit),
+                    range: 400.0,
+                    ..default()
+                },
+                GlobalTransform::from_translation(pos),
+                InheritedVisibility::VISIBLE,
+                ChildOf(parent),
+            ))
+            .id()
+    };
+    let lamp = spawn_lamp(app.world_mut(), cell, Vec3::new(100.0, 50.0, 0.0), [1.0, 0.5, 0.2]);
+    let lamp_ids = |app: &App| -> Vec<u64> {
+        match app.world().resource::<ReflectionSky>().last.as_ref() {
+            Some(Inputs::Indoors { room: Some(r), .. }) => r.lamps.iter().map(|l| l.id).collect(),
+            other => panic!("expected an interior room fill, got {other:?}"),
+        }
+    };
+    let recheck = |app: &mut App| {
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(1));
+        settle(app);
+    };
+    settle(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp.to_bits()], "one place in slot A");
+
+    // The retag frame: the root's new slot and the marks are in, `tag` has not run; the
+    // staged exterior's lamp is under the staged root in slot A.
+    app.world_mut().entity_mut(current).insert(PlaceRoot { slot: Slot::B });
+    app.world_mut().entity_mut(lamp).insert(Retag);
+    let outside = spawn_lamp(app.world_mut(), staged_cell, Vec3::new(-100.0, 50.0, 0.0), [0.2, 0.6, 1.0]);
+    app.insert_resource(PlaceSlots { current: Slot::B, staged: Some(Slot::A) });
+    recheck(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp.to_bits()], "the re-slotted place's untagged lamp stays, the staged exterior's is out");
+
+    // A retag back to A (a classic travel): a lamp still tagged B, marked, counts by its root.
+    app.world_mut().despawn(outside);
+    app.world_mut().entity_mut(lamp).insert((PlaceLayered(Slot::B), Retag));
+    app.world_mut().entity_mut(current).insert(PlaceRoot { slot: Slot::A });
+    app.insert_resource(PlaceSlots { current: Slot::A, staged: None });
+    recheck(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp.to_bits()], "a stale PlaceLayered(B) under a root back in A, marked: in");
+
+    // A released place's lamp under a staged root back in A keeps its slot until marked.
+    let released = spawn_lamp(app.world_mut(), staged_cell, Vec3::new(0.0, 50.0, 100.0), [0.3, 1.0, 0.4]);
+    app.world_mut().entity_mut(released).insert(PlaceLayered(Slot::B));
+    recheck(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp.to_bits()], "a released place's tagged, unmarked lamp: out");
+}
+
 /// #5330: the interior reflection's fog takes the same straight line as the camera's fog
 /// (fog.rs `interior_power`), not the cell's stored power.
 #[test]

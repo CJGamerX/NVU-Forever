@@ -776,8 +776,8 @@ fn stop_filtering(state: &mut SceneCube, commands: &mut Commands) {
 /// Abort an in-flight capture or filter on a recoverable early return (`FlyCam` or its
 /// synthetic cube temporarily missing): drop any active filter light, return to
 /// [`Stage::Idle`] so partial faces are never resumed later, and re-arm `room_pending` when
-/// no capture of this room has finished yet so capture resumes once the camera or synthetic
-/// cube returns.
+/// no capture of this room has finished yet (else `settle_at` for an aborted settle capture)
+/// so capture resumes once the camera or synthetic cube returns.
 fn abort_in_flight(state: &mut SceneCube, commands: &mut Commands) {
     match state.stage {
         Stage::Capturing { .. } | Stage::Filtering { .. } => {
@@ -785,6 +785,9 @@ fn abort_in_flight(state: &mut SceneCube, commands: &mut Commands) {
             state.stage = Stage::Idle;
             if !state.has_result {
                 state.room_pending = true;
+            } else if state.reason == Some(Reason::Settle) {
+                // The settle capture is due again (it cleared `settle_at` when it started).
+                state.settle_at = state.started_at;
             }
         }
         Stage::Idle | Stage::Fading => {}

@@ -1403,6 +1403,7 @@ type PlacedLights<'w, 's> = Query<
         Option<&'static crate::lights::MovingLight>,
         Option<&'static InheritedVisibility>,
         Option<&'static crate::place_layers::PlaceLayered>,
+        Has<crate::place_layers::Retag>,
     ),
     With<crate::lights::SessionLight>,
 >;
@@ -1426,11 +1427,11 @@ impl PlaceLights<'_, '_> {
     fn lamps(&self) -> Vec<(u64, Lamp)> {
         self.lights
             .iter()
-            .filter(|(e, .., vis, placed)| {
+            .filter(|(e, .., vis, placed, retag)| {
                 vis.is_none_or(|v| v.get())
-                    && self.slots.as_deref().is_none_or(|s| crate::place_layers::in_current(*e, *placed, s, &self.parents, &self.roots))
+                    && self.slots.as_deref().is_none_or(|s| crate::place_layers::in_current_by_root(*e, *placed, *retag, s, &self.parents, &self.roots))
             })
-            .filter_map(|(e, gt, point, spot, moving, _, _)| {
+            .filter_map(|(e, gt, point, spot, moving, ..)| {
                 lamp_of(gt.translation(), gt.forward().into(), point, spot, moving.map(|m| m.full)).map(|l| (e.to_bits(), l))
             })
             .collect()
@@ -1684,7 +1685,9 @@ impl Plugin for ReflectionSkyPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(ReflectionSky { scene: self.scene, ..ReflectionSky::new(self.row, self.authored) })
             .init_resource::<ShownCaptureRoom>()
-            .add_systems(Update, (produce.after(crate::sky::update_sky), room_probes::apply.after(produce)))
+            // After seamless doors' staging (world.rs), so a place it re-slots this frame is
+            // read with its root's new slot (`PlaceLights::lamps`, #8334).
+            .add_systems(Update, (produce.after(crate::sky::update_sky).after(crate::world::stage_events), room_probes::apply.after(produce)))
             .add_systems(Last, report);
     }
 }
