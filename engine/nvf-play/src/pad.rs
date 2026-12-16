@@ -832,6 +832,11 @@ fn find_glyph(hint: &str) -> Option<(Glyph, usize, usize)> {
     })
 }
 
+/// A hint line names a pad button, which [`set_hint`] draws as its glyph.
+pub fn hint_has_glyph(hint: &str) -> bool {
+    find_glyph(hint).is_some()
+}
+
 /// A hint split at its button: the words before, the button (if the hint names one), and
 /// the words after.
 fn hint_parts(hint: &str) -> (Option<Glyph>, &str, &str) {
