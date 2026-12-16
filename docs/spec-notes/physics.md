@@ -3621,6 +3621,62 @@ walked 145 → 88. Runs are unchanged (the road run's view 290 for the body's 36
 cost: walking, the body is drawn up to 22 units off the feet for a moment after those
 drops, and 9.1 over the top of a 30° slope (6.6).
 
+### 6.11.1 Actors and corpses under a road deck (issue #6651, 2026-12-14)
+
+At Grub n' Gulp Rest Stop (cell GrubnGulp 0x000DDEEA, WastelandNV (1, 14)) the navmesh
+(NAVM 0x0015FA02, triangle 280872) runs about 30 units under the top of the static road slab
+HighwayEndCap01 (0x000F0E5B): at (4860, 58950) the navmesh is at z 4201.5, the deck's
+collision at 4230.95 and the terrain at 4176.00 [observed: `fnvtool nav near`, `fnvtool phys
+cell --drop`, issue #6651]. The slab's collision is a zero-thickness triangle mesh whose deck
+triangles face up and down [observed: issue #6651]. Two things went wrong there
+[observed: `nvforever.exe`, issue #6651]:
+
+- An actor drawn standing without a character (no AI packages, so no character body) at the
+  navmesh's height had its feet looked at only downwards (`PhysState::standing_drawn_feet`,
+  REST_TOLERANCE §6.2): nothing rests within 5 units under them, so it was drawn at the
+  navmesh's height, 30 units inside the slab, its knees buckled by foot IK up to the deck.
+- Killed there, its ragdoll started straddling the deck. The start's lift (§4.3, #2753) and
+  the fell-through guard (`FELL_THROUGH`, 150 units) measure against the terrain only; the
+  pose is over the terrain, so neither moved it, and it wedged into the slab and did not
+  settle.
+
+How the original game resolves this is not known: whether it draws such an actor on the deck,
+at the navmesh's height or moves it, and where such a corpse comes to rest [hypothesis;
+observer check 6651-actor-under-a-road-deck]. So [design, #6651; `engine/nvf-play/src/phys/
+deck.rs`]:
+
+- **A deck** is a fixed (not dynamic), near-level (its normal within about 45° of the up or
+  the down axis, `DECK_MIN_COS` 0.7, either way up because of the mesh's mixed triangles)
+  collision other than the terrain and the actors, whose top lies over a point by at most
+  `DECK_REACH`, 40 units: the first collision a ray straight down meets, which must not
+  start inside a solid. 40 is over the 29.5 observed at Grub n' Gulp and under the height of
+  every character but the smallest, so a body standing at such feet would be inside it.
+- **Feet stand on nothing** when no collision (the terrain included) lies within
+  `DECK_FOOT_GAP`, 12 units, under them, from a ray that starts 1 unit over them and not
+  inside a solid. Navmesh and authored heights lie within a few units of the floor they were
+  made on (up to 8 off the smoothed landscape, #2149); 25 units of air lay under the navmesh
+  at Grub n' Gulp. A radroach under a table stands on the floor and is not put on the top.
+- **An actor drawn standing without a character** (not at furniture) whose feet do not rest on
+  the collision and stand on nothing under a deck is drawn on the deck's drawn surface (a
+  negative drawn sink); its feet, and with them the reference's position and every query, are
+  not changed. Feet resting on the collision, feet under a deck more than 40 units over them
+  (a bridge) and feet with footing keep the rules before.
+- **A ragdoll about to start** whose pose is not under the terrain (that lift comes first) and
+  whose lowest body has a deck over it, seen from over the pose's highest body (a pose wholly
+  under a table top sees none), and stands on nothing, is lifted whole until each body with a
+  deck over it is 5 units (`START_CLEARANCE`) over the deck: `ragdoll: actor … starts with bone
+  … under a deck over it: lifted N units onto …`. A saved pose is lifted only past 20 units
+  (`SANK_NOTE`), as under the terrain.
+- **The fell-through guard's recovery** lifts a corpse onto what stands on the terrain where it
+  last lay (the first collision a ray finds coming down from 100 units over the terrain,
+  `PhysState::surface_over`: a rock, a road deck) and `LIFT_ABOVE` over it, rather than onto
+  the bare terrain, which at Grub n' Gulp lies inside the slab. The guard's trigger stays the
+  terrain's: a corpse lying on the terrain under a bridge deck has fallen off it, not through.
+- Not changed: the static triangle meshes are still built without rapier's internal-edge fix
+  (`TriMeshFlags::FIX_INTERNAL_EDGES`, which the terrain uses); a body that straddles a
+  zero-thickness mesh after the start can still catch on it. A character (`PhysMover`) is
+  placed by `PhysWorld::character_spot` (#4826, #4849) and is not touched here.
+
 ### 6.12 Fall damage (playtest list 7 item 21, 2026-10-23; `engine/nvf-play/src/falls.rs`)
 
 - **Settings** [observed: FalloutNV.esm GMST]: `fJumpFallHeightMin` 600,
