@@ -663,6 +663,8 @@ def resolve_start(args: argparse.Namespace) -> str:
     if args.start is not None:
         return args.start
     if args.ttw_only:
+        if not args.home:
+            return ""
         ttw_save = Path(args.home) / "saves" / "ttw-after-vault101.nvfsave"
         return "ttw-after-vault101" if ttw_save.exists() else ""
     return "pilot-after-intro"
@@ -670,10 +672,10 @@ def resolve_start(args: argparse.Namespace) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--exe", required=True)
-    ap.add_argument("--data", required=True)
-    ap.add_argument("--fnvtool", required=True)
-    ap.add_argument("--home", required=True, help="the pilot's NVForever home (never the player's): holds the start save")
+    ap.add_argument("--exe")
+    ap.add_argument("--data")
+    ap.add_argument("--fnvtool")
+    ap.add_argument("--home", help="the pilot's NVForever home (never the player's): holds the start save")
     ap.add_argument("--schemas", help="Layer 1 schema dir (default: NVF_SCHEMAS_DIR or <repo>/schemas/fnv)")
     ap.add_argument("--known", help="known-differences JSON file")
     ap.add_argument("--size", help="window size, WxH (default 640x360, or 320x180 with --low-load); empty for the game's own")
@@ -700,6 +702,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--resume", action="store_true", help="keep the chains that already have a report in --out; run the others")
     ap.add_argument("--dry-run", action="store_true", help="validate load order and print selected chains without executing")
     args = ap.parse_args(argv)
+    if not args.dry_run:
+        missing = [
+            flag for flag, attr in (("--exe", "exe"), ("--data", "data"), ("--fnvtool", "fnvtool"), ("--home", "home"))
+            if not getattr(args, attr)
+        ]
+        if missing:
+            ap.error(f"the following arguments are required: {', '.join(missing)}")
     args.start = resolve_start(args)
     if args.reuse_process and (args.chunk_size < 1 or args.minutes < 1):
         ap.error("--reuse-process requires positive --chunk-size and --minutes")
@@ -709,7 +718,7 @@ def main(argv: list[str] | None = None) -> int:
             args.speed = 2.0
     # A missing start save once let a batch fall back to a new game without a word: every
     # chain then began in Doc Mitchell's house with the controls held (2026-11-17).
-    if args.start and not (Path(args.home) / "saves" / f"{args.start}.nvfsave").exists():
+    if args.start and args.home and not (Path(args.home) / "saves" / f"{args.start}.nvfsave").exists():
         print(f"pilot batch: no start save {Path(args.home) / 'saves' / (args.start + '.nvfsave')}: copy one in, or pass --start '' for a new game", file=sys.stderr)
         return 2
     try:

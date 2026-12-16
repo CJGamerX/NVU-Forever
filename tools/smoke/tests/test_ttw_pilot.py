@@ -20,12 +20,28 @@ import batch  # noqa: E402
 import ttw_catalog  # noqa: E402
 
 
+def _disk_ttw_stems(*dirs: Path) -> set[str]:
+    stems: set[str] = set()
+    for d in dirs:
+        if d.is_dir():
+            for p in d.glob("ttw-*.actions.json"):
+                stems.add(p.name.removesuffix(".actions.json"))
+    return stems
+
+
 class CatalogAndScopes(unittest.TestCase):
     def test_catalog_covers_ttw_chains_and_scopes(self):
+        expected_all = _disk_ttw_stems(TTW_CHAINS, PILOT_DIR)
+        expected_walkthrough = _disk_ttw_stems(TTW_CHAINS)
+        self.assertGreater(len(expected_all), 0)
+        self.assertGreater(len(expected_walkthrough), 0)
+
         cat_default = ttw_catalog.build_catalog()
-        self.assertEqual(cat_default["total_chains"], 59)
+        self.assertEqual(cat_default["total_chains"], len(expected_all))
+        self.assertEqual({c["name"] for c in cat_default["chains"]}, expected_all)
         cat = ttw_catalog.build_catalog(TTW_CHAINS)
-        self.assertEqual(cat["total_chains"], 58)
+        self.assertEqual(cat["total_chains"], len(expected_walkthrough))
+        self.assertEqual({c["name"] for c in cat["chains"]}, expected_walkthrough)
         for scope in ("main", "fo3-side", "fo3-dlc"):
             self.assertGreater(cat["by_scope"].get(scope, 0), 0, f"missing scope {scope}")
 
@@ -47,9 +63,12 @@ class CatalogAndScopes(unittest.TestCase):
             self.assertIsNone(ttw_catalog.classify_chain(vanilla))
 
     def test_ttw_only_and_scope_filtering(self):
+        expected_all = _disk_ttw_stems(TTW_CHAINS, PILOT_DIR)
+        self.assertGreater(len(expected_all), 0)
         all_ttw = batch.chains([], ttw_only=True, ttw_scope="all")
         all_names = [batch.name_of(c) for c in all_ttw]
-        self.assertEqual(len(all_ttw), 59)
+        self.assertEqual(len(all_ttw), len(expected_all))
+        self.assertEqual(set(all_names), expected_all)
         self.assertIn("ttw-anchorage-pod", all_names)
         self.assertTrue(all(ttw_catalog.is_ttw_chain(n) for n in all_names))
         for vanilla in ("ai-due", "goodsprings-fight", "sshq-stairs", "intro", "beyond-the-beef"):
@@ -259,8 +278,13 @@ class BatchOptionsAndSummary(unittest.TestCase):
 
     def test_dry_run_validates_non_empty_and_rejects_empty_or_invalid(self):
         with tempfile.TemporaryDirectory() as tmp:
-            expected_counts = {"main": 12, "fo3-side": 17, "fo3-dlc": 30}
+            disk_stems = _disk_ttw_stems(TTW_CHAINS, PILOT_DIR)
+            expected_counts = {
+                sc: sum(1 for stem in disk_stems if ttw_catalog.classify_chain(stem)[0] == sc)
+                for sc in ("main", "fo3-side", "fo3-dlc")
+            }
             for sc, count in expected_counts.items():
+                self.assertGreater(count, 0, f"expected non-empty scope {sc}")
                 for use_core in (True, False):
                     cmd = [
                         "--exe", "nvforever.exe",
@@ -328,6 +352,24 @@ class BatchOptionsAndSummary(unittest.TestCase):
                 ])
             self.assertNotEqual(code, 0)
             self.assertIn("validation failed", err.getvalue())
+
+    def test_dry_run_does_not_require_runtime_paths_while_real_run_still_does(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with contextlib.redirect_stdout(io.StringIO()) as out_buf:
+                code = batch.main([
+                    "--out", str(Path(tmp) / "dry-no-paths"),
+                    "--ttw-only",
+                    "--ttw-core",
+                    "--dry-run",
+                ])
+            self.assertEqual(code, 0)
+            self.assertIn("validated ", out_buf.getvalue())
+
+            with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as ctx:
+                batch.main(["--ttw-only", "--ttw-core"])
+            self.assertNotEqual(ctx.exception.code, 0)
+            for flag in ("--exe", "--data", "--fnvtool", "--home"):
+                self.assertIn(flag, err.getvalue())
 
     def test_schemas_relative_path_resolution_and_cache_invalidation(self):
         with tempfile.TemporaryDirectory() as raw:
