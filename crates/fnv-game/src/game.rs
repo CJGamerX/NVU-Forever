@@ -7701,6 +7701,10 @@ impl<'a> Game<'a> {
             return;
         };
         let serials = state.purge_instance(instance_id);
+        self.remove_queued_boxes(&serials);
+    }
+
+    pub(crate) fn remove_queued_boxes(&mut self, serials: &[u64]) {
         let mut removed_front = false;
         for index in (0..self.queued.len()).rev() {
             if serials.contains(&self.queued[index].serial) {
@@ -9223,6 +9227,11 @@ impl<'a> Game<'a> {
         }
         if npc_door && self.npc_door_activated(actor, target) {
             return Ok(serde_json::json!({"result": "npc door"}));
+        }
+        // Party mode: a guest's use of a story object whose box the host's world reads runs
+        // there (`crate::coop_party_menu`).
+        if mode == ActMode::Hand && actor == FormId::PLAYER_REF && self.party_routes_activation(target) {
+            return Ok(self.party_ask_activate(target));
         }
         let has_block = self.ref_script(target).and_then(|s| self.data.script(s)).is_some_and(|u| u.has_block(event::ON_ACTIVATE));
         match mode {

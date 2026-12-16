@@ -6,6 +6,8 @@ pub(super) const VOICE: u32 = 32;
 /// The host's restart for a load (#5908): an empty [`super::Msg::Restarting`] on the lane.
 /// A guest without it is never told, and finds the host lost as before.
 pub(super) const RESTART: u32 = 5908;
+#[cfg(test)]
+pub(super) const PARTY_GUEST_MENU: u32 = 8122;
 pub(super) const ITEM_USE: u32 = 7758;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
@@ -101,6 +103,10 @@ impl Offer {
 
     pub(crate) fn without_item_use(&mut self) {
         self.features.retain(|f| f.id != ITEM_USE);
+    }
+
+    pub(crate) fn without_feature(&mut self, id: u32) {
+        self.features.retain(|f| f.id != id);
     }
 
     pub(crate) fn bump_revision(&mut self, id: u32) {
