@@ -871,6 +871,23 @@ impl Game<'_> {
         !self.is_ghost(other) && self.hostile_to(actor, other)
     }
 
+    /// Whether `actor` would attack the player as this player's view shows it (the
+    /// compass's red tick, the hostile prompt, the crosshair and aim helpers, the perks'
+    /// marks): [`Game::would_attack`] on this game's own faction table; on a co-op guest, for
+    /// an actor the host has sent its verdict for ([`Game::coop_verdicts`]), the host's
+    /// verdict instead. The host's world is the only world: its scripts' `SetEnemy`
+    /// (Hidden Valley's entry made the Brotherhood neutral to the player) never runs on
+    /// the guest, whose own table would keep that faction an enemy (#8264), and its quest
+    /// stages make people hostile the guest's table does not know (VMS16's Powder Gangers).
+    /// An actor the host has said nothing of yet: this game's own rule, or the host's word
+    /// of hostility.
+    pub fn would_attack_player_in_view(&mut self, actor: FormId) -> bool {
+        if self.coop_guest && self.coop_verdicts.contains(&actor) {
+            return self.coop_hostile.contains(&actor);
+        }
+        self.coop_hostile.contains(&actor) || self.would_attack(actor, FormId::PLAYER_REF)
+    }
+
     /// Whether `r` is a ghost now: SetGhost 1, or its base is flagged Is Ghost (CREA ACBS
     /// bit 29, from the definition supplying its base data) and no SetGhost 0 cleared it
     /// (docs/spec-notes/actor-flags.md §3).
@@ -1051,17 +1068,8 @@ impl Game<'_> {
             return false;
         }
         let calm = self.def_following(r, |d| d.template_ai).is_some_and(|d| d.aggression == Some(0) && d.assistance == Some(0));
-        // Armed: a weapon in its inventory, or, before it has one (not loaded yet), a
-        // weapon or leveled item list among its base's items (CNTO, from the definition
-        // supplying its inventory): the turrets carry their guns so.
-        let armed = || match self.world.peek(r).and_then(|s| s.inventory.as_ref()) {
-            Some(inv) => inv.iter().any(|(item, n)| n > 0 && self.data.sig(item).as_ref() == Some(b"WEAP")),
-            None => crate::functions::base_of(self, r)
-                .and_then(|b| self.template_source(b, r, |d| d.template_inventory))
-                .and_then(|(id, _)| self.world.forms.entries(id))
-                .is_some_and(|items| items.iter().any(|e| matches!(self.data.sig(e.item).as_ref(), Some(b"WEAP") | Some(b"LVLI")))),
-        };
-        calm && !armed()
+        // Armed (`Game::carries_weapon`): the turrets carry their guns.
+        calm && !self.carries_weapon(r)
     }
 
     /// Whether `SetCombatDisabled 1` keeps `r` out of combat: the actor never enters
@@ -1082,6 +1090,13 @@ impl Game<'_> {
     /// [`Game::hostility`], with `forced` false leaving StartCombat's orders out: what the
     /// records, grudges and crimes alone say.
     fn hostility_as(&self, actor: FormId, other: FormId, aggression: &dyn Fn(FormId) -> Option<i64>, forced: bool) -> Option<Hostile> {
+        self.hostility_wearing(actor, other, aggression, forced, None)
+    }
+
+    /// [`Game::hostility_as`]; with `worn`, `other` is the player as another player wearing
+    /// those disguises stands (`crate::coop_standing`, shared faction standing): its crimes
+    /// and faction reactions read through them.
+    fn hostility_wearing(&self, actor: FormId, other: FormId, aggression: &dyn Fn(FormId) -> Option<i64>, forced: bool, worn: Option<crate::coop_standing::Worn>) -> Option<Hostile> {
         if actor == other || actor == FormId::PLAYER_REF || self.is_coop_actor(actor) || !self.world.is_enabled(actor).unwrap_or(false) {
             return Some(Hostile::No);
         }
@@ -1106,9 +1121,10 @@ impl Game<'_> {
             return Some(Hostile::Grudge);
         }
         // Another player of a co-op game is attacked whenever the player would be
-        // (`crate::coop`) [design].
+        // (`crate::coop`) [design]; with shared faction standing, through its own
+        // disguises (`crate::coop_standing`).
         if self.is_coop_actor(other) {
-            return self.hostility(actor, FormId::PLAYER_REF, aggression);
+            return self.hostility_wearing(actor, FormId::PLAYER_REF, aggression, true, self.standing_lens(other));
         }
         // The player's teammates "act and react as if in the player faction for the
         // purposes of combat. Other actors will treat the actor as if he were in the
@@ -1146,7 +1162,11 @@ impl Game<'_> {
             }
             // The player's crimes (`crate::crime`): its own crime enmity, else a flag on
             // one of its factions.
-            if self.crime_enemy(actor) {
+            let crime = match worn {
+                Some(w) => self.crime_enemy_wearing(actor, w),
+                None => self.crime_enemy(actor),
+            };
+            if crime {
                 return Some(if self.player.crime_enemies.contains(&actor) { Hostile::CrimeEnemy } else { Hostile::FactionFlag });
             }
         } else {
@@ -1165,7 +1185,10 @@ impl Game<'_> {
                 return Some(Hostile::No);
             }
         }
-        let mut relation = self.relation_in_round(actor, other);
+        let mut relation = match worn {
+            Some(w) if other == FormId::PLAYER_REF => self.relation_wearing(actor, w),
+            _ => self.relation_in_round(actor, other),
+        };
         // "Cannot be set to be Friend or Ally to anyone" [documented: GECK wiki AI Data
         // Tab]: a Frenzied target loses Ally/Friend protection here as well as in
         // `Game::reaction_to`.
@@ -1821,6 +1844,15 @@ impl Game<'_> {
     /// relations are new, so on its threads each pair's first ask took the lock to write
     /// and they waited on each other (#1799). Worked out as `faction_relation` does
     /// otherwise.
+    /// [`Game::relation_in_round`] of `a` towards the player as another player wearing
+    /// `worn` stands (`crate::coop_standing`).
+    fn relation_wearing(&self, a: FormId, worn: crate::coop_standing::Worn) -> i64 {
+        let round = self.detection_round.as_ref().filter(|r| r.hostile.is_some());
+        let mine = round.and_then(|r| r.kin.get(&a)).map(|f| f.factions.clone()).unwrap_or_else(|| factions_of(self, a));
+        let player = round.and_then(|r| r.kin.get(&FormId::PLAYER_REF)).map(|f| f.factions.clone()).unwrap_or_else(|| factions_of(self, FormId::PLAYER_REF));
+        crate::coop_standing::relation_wearing(self, &mine, player, worn)
+    }
+
     fn relation_in_round(&self, a: FormId, b: FormId) -> i64 {
         let kept = self.detection_round.as_ref().filter(|r| r.hostile.is_some()).map(|r| (r.kin.get(&a), r.kin.get(&b)));
         match kept {

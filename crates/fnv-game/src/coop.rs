@@ -1379,7 +1379,8 @@ impl Game<'_> {
     /// guests were too far; story NPCs, within sight]: true while one is not, with the
     /// wait put in [`Game::coop_story_wait`] for the host's screen and the far players'
     /// prompts. Asked when the host's player starts a conversation and when an NPC's
-    /// Dialogue package would force-greet it (`fnv_ai`); a script's StartConversation is
+    /// Dialogue package or Find would greet it (`fnv_ai`: with Party mode on, any NPC's
+    /// greet, [`Game::story_gate_npc`]); a script's StartConversation is
     /// not held (its scene goes on). No gate for a guest's game or a game alone; never a
     /// choice for the host [design: the host never has to choose to
     /// wait].
@@ -1405,7 +1406,13 @@ impl Game<'_> {
         }
         let (actor, _) = self.talker(actor);
         let far = self.players_far_from(actor);
-        if far.is_empty() || !self.story_npc(actor) {
+        // Party mode: every quest is the party's, so an NPC's own greet of the host (a
+        // scripted scene: Vulpes's at Nipton, Ramos's in Hidden Valley) waits for every
+        // player too, not only a main quest NPC's [design, 2026-12-11: with Party
+        // mode on, guests must be part of scripted conversations]. The host's own try to
+        // talk still waits only for a story NPC.
+        let held_for = (by_npc && self.party.on) || self.story_npc(actor);
+        if far.is_empty() || !held_for {
             if self.coop_story_wait.as_ref().is_some_and(|w| w.actor == actor) {
                 self.coop_story_wait = None;
             }

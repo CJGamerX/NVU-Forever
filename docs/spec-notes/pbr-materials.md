@@ -635,7 +635,7 @@ What holds for a texture swap and overlapping fades (#3105):
 surroundings, blurred by their roughness, and the `_orm`'s metallic channel acts. NVForever's
 own rendering: the original draws no ambient reflection. Legacy materials, terrain, trees,
 grass and water get no direct contribution from the cube (the gate below keeps it from their
-shaders) [documented: `engine/nvforever/src/lights/reflection_gate.rs`]; that is parity of
+shaders) [documented: `engine/vendor/bevy_pbr/src/render/pbr_functions.wesl`, its `NVF_LIGHTS_DISPLAY` reflection gate]; that is parity of
 the cube's direct contribution, not a pixel comparison with the build before the feature,
 which has not been made (water's own screen trace, for one, shows the authored pixels it
 reflects as they are now drawn). The setting Reflections on authored
@@ -652,7 +652,7 @@ it acts only with Authored materials on, and changes no picture without a pack.
   cube) to every lit shader of that view. NVForever patches bevy_pbr's `pbr_functions` at run
   time so both environment blocks compile only for a fragment that opts in with the shader
   def `NVF_PBR_REFLECT`, which only the NIF surface's main pass sets while the setting is on
-  (`engine/nvforever/src/lights/reflection_gate.rs`, `engine/nvf-assets/src/nif_material.rs`).
+  (`engine/vendor/bevy_pbr/src/render/pbr_functions.wesl` under `NVF_LIGHTS_DISPLAY`, `engine/nvf-assets/src/nif_material.rs`).
   Inside it the reflection is weighted by the authored mark, the ORM's occlusion (red) and,
   under the mesh terrain blend, the mesh's share (1 - w); every other NIF material weighs 0
   and reads no cube (`nif_material.wesl`). If the patch cannot be made, no cube is ever
@@ -670,8 +670,8 @@ it acts only with Authored materials on, and changes no picture without a pack.
   alone read the cube's reflection; every other surface (terrain and NIF materials that are
   not authored, whose weight is 0 as above) takes the sky's linear diffuse cube along its
   reflection as a blurred stand-in for the sky's specular light, never the cube's (the
-  physical light loop's pairing, `engine/nvforever/src/lights/reflection_gate.rs`
-  `PHYSICAL_PAIR_EDITS`). Without a pack the sky's light, diffuse and specular, reaches every
+  physical light loop's pairing, `@if(NVF_LIGHTS_PAIRING)` in
+  `engine/vendor/bevy_pbr/src/render/pbr_functions.wesl`). Without a pack the sky's light, diffuse and specular, reaches every
   surface (`docs/design/graphics-enhanced.md` §3.25, #5131, #5367).
 - **Metallic.** [design] With the setting on, authored materials are built with metallic 1, so the
   ORM's blue acts, but the NIF fragment holds it at 0 in any view without a cube of its own
@@ -776,7 +776,7 @@ it acts only with Authored materials on, and changes no picture without a pack.
   layer for that run only, so the mount has authored sets; no mods folder is written
   [documented: `pbr_field/reflect.rs` `seed_mount_pack`, `fnv_vfs::Vfs::add_loose_root`]): with the setting on, the world camera's cube is
   filled from Goodsprings' sky and attached; off, none is made. Log lines only.
-- **Composition.** `engine/nvf-shader-tests/tests/reflection_gate.rs` composes the patched
+- **Composition.** `engine/nvf-shader-tests/tests/reflection_gate.rs` composes the hooked
   `pbr_functions` for the NIF fragment with and without the opt-in and for Bevy's own
   fragment, terrain, grass and tree leaves in a view with a cube: only the opted-in NIF
   fragment reads the cube, and only it compiles the metal base colour's lift.

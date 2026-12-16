@@ -941,6 +941,83 @@ fn a_talking_activator_is_served_and_picked_through_where_the_guest_stands() {
     assert!(choices(&r).contains(&FormId(I_TRADE)), "the trade is still on offer after a pick");
 }
 
+/// Ticks the host until no line is left on it (at most a minute of game time).
+fn until_quiet(g: &mut Game) {
+    for _ in 0..2000 {
+        if g.speech.is_empty() {
+            return;
+        }
+        g.tick();
+    }
+    panic!("a line never ended: {:?}", g.speech.iter().map(|s| s.info).collect::<Vec<_>>());
+}
+
+/// The host hears the NPC a guest talks to: its world says the reply's lines after the
+/// answer, one after another, said to the guest's actor and run by no script again; a new
+/// answer cuts the line of the one before; a guest that leaves lets the line end and drops
+/// the rest [observed: in game, NVForever co-op, 2026-12-11: "host cant hear
+/// NPCs when guest is talking to them"].
+#[test]
+fn the_hosts_world_says_a_guests_talk_for_the_others_to_hear() {
+    let f = fixture();
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    let r = open(&mut host, guest, &[]);
+    assert!(host.speech.is_empty(), "nothing is said during the answer's own run");
+    host.party_echo_tick();
+    let said: Vec<_> = host.speech.iter().map(|s| (s.speaker, s.target, s.info, s.end_ran, s.remote)).collect();
+    assert_eq!(said, vec![(clerk(), Some(guest), FormId(I_HELLO), true, false)], "the greeting, to the guest's actor, its script already run");
+    // Nothing more until it ends; then the queue is done.
+    host.party_echo_tick();
+    assert_eq!(host.speech.len(), 1);
+    until_quiet(&mut host);
+    host.party_echo_tick();
+    assert!(host.speech.is_empty() && host.party.echo.is_empty());
+    // A pick is said the same way.
+    let at = choices(&r).iter().position(|i| *i == FormId(I_CHAT)).unwrap();
+    let r = host.party_pick(1, Some(guest), &items(&[]), at, FormId(I_CHAT));
+    host.party_echo_tick();
+    assert_eq!(host.speech.iter().map(|s| s.info).collect::<Vec<_>>(), vec![FormId(I_CHAT)]);
+    // The next answer comes before it ends: that line is cut, the new one said.
+    let at = choices(&r).iter().position(|i| *i == FormId(I_CHAT)).unwrap();
+    host.party_pick(1, Some(guest), &items(&[]), at, FormId(I_CHAT));
+    assert!(host.speech.is_empty(), "the line of the answer before is cut");
+    host.party_echo_tick();
+    assert_eq!(host.speech.len(), 1);
+    // The guest leaves: the line ends as it would, nothing more is said.
+    assert!(host.party_leave(1));
+    until_quiet(&mut host);
+    host.party_echo_tick();
+    assert!(host.speech.is_empty() && host.party.echo.is_empty());
+}
+
+/// The guest of the talk says the NPC's lines itself, so the host world's copy of them is not
+/// heard there a second time; another NPC's lines from the host still are.
+#[test]
+fn a_guest_does_not_hear_its_own_talk_from_the_host_a_second_time() {
+    let f = fixture();
+    let (mut host, stand_in) = host_with_guest(&f, 100.0);
+    let mut guest = game(&f, true);
+    guest.party.remote = true;
+    assert_eq!(guest.start_dialogue(clerk(), None), Ok(FormId(0)));
+    let r = open(&mut host, stand_in, &[]);
+    host.party_echo_tick();
+    // The host's line as the guest has it: to this player.
+    let mut copy = host.speech[0].clone();
+    copy.target = Some(FormId::PLAYER_REF);
+    // Still waiting for the answer: the copy is not heard.
+    guest.set_remote_speech(vec![copy.clone()], |_| false);
+    assert!(guest.speech.iter().all(|s| !s.remote), "waiting to open: {:?}", guest.speech);
+    guest.party_reply(r);
+    guest.set_remote_speech(vec![copy.clone()], |_| false);
+    assert!(guest.speech.iter().all(|s| !s.remote), "in the talk: {:?}", guest.speech);
+    assert!(guest.dialogue.as_ref().is_some_and(|c| c.line.as_ref().is_some_and(|l| l.info == FormId(I_HELLO))), "its own line goes on");
+    // Said to another player, it is heard as any line of the host's world.
+    let mut other = copy;
+    other.target = Some(FormId(0xFE00_C002));
+    guest.set_remote_speech(vec![other], |_| false);
+    assert_eq!(guest.speech.iter().filter(|s| s.remote).count(), 1);
+}
+
 #[test]
 fn a_line_the_host_cannot_say_now_leaves_the_list_and_the_rest_stays() {
     let f = fixture();

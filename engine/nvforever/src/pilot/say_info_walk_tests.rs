@@ -166,6 +166,7 @@ fn with_speaker_on_mesh(closed: bool, mesh: Option<NavMeshRecord>, test: impl fo
         combat: None,
         object_hits: None,
         hud: None,
+        next_state: None,
         dt: 0.0,
     };
     let mut pilot = Pilot::new(vec![], None, true);

@@ -699,7 +699,7 @@ pub fn rt_spike() -> bool {
 }
 
 /// The shader def of the RT lamp shadows (nvforever `rt_shadows`, slice S1b, its aid's `hard`
-/// arm): bevy_pbr's lamp loop, as nvforever rt_shadows/hook.rs patches it, takes the
+/// arm): bevy_pbr's lamp loop, under its hook's def `NVF_LIGHTS_RT_SHADOWS` (pbr_functions.wesl), takes the
 /// visibility of the view's slotted lamps from the view's RT pass (bindings 59-61).
 pub const RT_SHADOWS_DEF: &str = "NVF_RT_SHADOWS";
 const RT_BOUNCE_CONTACT_DEF: &str = "NVF_RT_BOUNCE_CONTACT";
@@ -888,8 +888,8 @@ pub(crate) fn rtgi_volume_opt_out(descriptor: &mut RenderPipelineDescriptor) {
 /// shared binding arrays use the same limit.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 #[data(50, NifSurfaceUniform, binding_array(101))]
-#[cfg_attr(any(target_os = "macos", target_os = "ios"), bindless(index_table(range(50..57), binding(100))))]
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), bindless(limit(512), index_table(range(50..57), binding(100))))]
+#[cfg_attr(apple_metal, bindless(index_table(range(50..57), binding(100))))]
+#[cfg_attr(not(apple_metal), bindless(limit(512), index_table(range(50..57), binding(100))))]
 #[bind_group_data(NifSurfaceKey)]
 pub struct NifSurface {
     /// Start angle, stop angle (cosines), start opacity, stop opacity; constant opacity 1
@@ -1393,8 +1393,8 @@ impl MaterialExtension for NifSurface {
         // tests an alpha-tested height-mapped shape's cut at the unshifted coordinates, as the
         // depth-only passes do, which need no def for it.
         // Reflections (crate::reflection_cube; the run's Reflections on authored materials,
-        // fixed at the start): the opt-in to the view's environment map light, main pass only (nvforever
-        // lights/reflection_gate.rs compiles bevy_pbr's environment blocks under it), and the
+        // fixed at the start): the opt-in to the view's environment map light, main pass only (bevy_pbr's
+        // pbr_functions.wesl compiles its environment blocks under it with NVF_LIGHTS_DISPLAY), and the
         // view-dependent metallic in nif_material.wesl.
         let reflect = crate::reflection_cube::enabled();
         let metallic_def: &[&str] = if crate::authored::metallic_debug() && !reflect { &["NVF_PBR_METALLIC"] } else { &[] };
@@ -2099,9 +2099,9 @@ mod tests {
     fn ordinary_surface_gpu_interface_matches_main() {
         use bevy::render::render_resource::BindlessResourceType as R;
         let slab_limit = NifMaterial::bindless_slot_count().unwrap().resolve();
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(apple_metal)]
         assert_eq!(slab_limit, StandardMaterial::bindless_slot_count().unwrap().resolve());
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(apple_metal))]
         assert_eq!(slab_limit, 512);
         assert_eq!(NifSurfaceUniform::min_size().get(), 176);
         assert_eq!(NifSurfaceUniform::from(&NifSurface::default()).size().get(), 176);

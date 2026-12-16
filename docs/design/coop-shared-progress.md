@@ -28,7 +28,7 @@ Code: `fnv_game::coop` (the host's story as a guest reads it, story gate, checkp
 | XP and level | Character: quest XP, script XP and a share of kill XP (§4.2). |
 | Perks, skills, S.P.E.C.I.A.L. | Character. Perks the host's story gives a guest are taken back when it leaves, unless they are a unique reward of a claimed stage (§4.1). |
 | Karma | Character: a kill moves the killer's karma. |
-| Reputation | The host's applies in the host's world. A guest's own changes through the stages it claims and through its own acts inside those quests (§3.6). |
+| Reputation | The host's applies in the host's world. A guest's own changes through the stages it claims and through its own acts inside those quests (§3.6). With the host's lobby row "Shared faction standing" on, a guest's talk and Pip-Boy read the host's reputations and each player's own disguises count (`fnv_game::coop_standing`); the guest's own save keeps its own. |
 | Caps, inventory | Character. Unique rewards go only to claimers (§4.1); other story items are taken back when it leaves, hand-outs included unless the character claimed the stage that handed them out (§4.1). |
 | Map markers found | Host world, and also written into the guest's own save. |
 | Challenges, achievements | Each player's own acts only; a claimed stage gives no achievement. |

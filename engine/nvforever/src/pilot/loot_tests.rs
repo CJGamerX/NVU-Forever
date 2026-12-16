@@ -208,6 +208,7 @@ fn assert_loot_runs_on_add(errand: Errand, source: Option<FormId>, remaining: i3
         combat: None,
         object_hits: None,
         hud: None,
+        next_state: None,
         dt: 0.0,
     };
     let check = |g: &mut Game| {

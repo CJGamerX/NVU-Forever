@@ -2794,11 +2794,21 @@ fn shadow_resolution_chosen(w: &World) -> String {
     graphics::SHADOW_RESOLUTIONS[graphics::shadow_resolution_choice(w)].0.to_string()
 }
 
-/// The shadow resolution `text` names (or an older slider's part stands for: 0 is 2048, 1
-/// is 4096).
+/// The shadow resolution `text` names (or an older slider's part in `0.0..=1.0`: 0 is the
+/// first choice, 1 is the second). Out-of-range numbers such as `"4096"` on Android (where
+/// the choices are `1024` / `2048`) return `None` so an existing INI falls back to the
+/// first choice (`1024`) rather than clamping onto `2048`.
+fn shadow_resolution_index(text: &str, choices: &[(&str, usize)]) -> Option<usize> {
+    let t = text.trim();
+    if let Some(i) = choices.iter().position(|&(name, _)| name.eq_ignore_ascii_case(t)) {
+        return Some(i);
+    }
+    let v = t.parse::<f32>().ok().filter(|v| v.is_finite() && (0.0..=1.0).contains(v))?;
+    Some(choice_index(v, choices.len()))
+}
+
 fn take_shadow_resolution(w: &mut World, text: &str) -> bool {
-    let names: Vec<String> = graphics::SHADOW_RESOLUTIONS.iter().map(|r| r.0.to_string()).collect();
-    match nvf_play::settings::choice_of(text, &names, |v| choice_index(v, graphics::SHADOW_RESOLUTIONS.len())) {
+    match shadow_resolution_index(text, &graphics::SHADOW_RESOLUTIONS) {
         Some(i) => {
             graphics::set_shadow_resolution_choice(w, i);
             true
@@ -3725,8 +3735,8 @@ mod fsr_settings_tests {
             settings.choice_unavailable(app.world(), u, "MetalFX")
         };
         let unsupported = Some(Unavailable::MetalFxUnsupported.words().to_string());
-        if !cfg!(target_os = "macos") {
-            assert_eq!(reason(READY), unsupported, "off macOS");
+        if !cfg!(apple_metal) {
+            assert_eq!(reason(READY), unsupported, "off macOS and iPadOS");
             return;
         }
         assert_eq!(reason(READY), None, "in reach on a Mac that can run it");
@@ -5028,19 +5038,29 @@ scene-reflections=1
 mod shadow_resolution_tests {
     use super::*;
 
-    /// The Shadow resolution list takes its choices by name (2048, 4096, as it saves them) and
-    /// the older slider's part of the row before the menu overhaul (0 is 2048, 1 is 4096).
+    /// The Shadow resolution list takes its choices by name (`2048` / `4096` on desktop,
+    /// `1024` / `2048` on Android) and the older slider's part in `0.0..=1.0`; an Android INI
+    /// holding `"4096"` is rejected so the row falls back to the first choice (`1024`).
     #[test]
     fn the_row_takes_its_names_and_the_older_slider_part() {
+        let first = graphics::SHADOW_RESOLUTIONS[0].0;
+        let second = graphics::SHADOW_RESOLUTIONS[1].0;
         let mut w = World::new();
-        assert_eq!(shadow_resolution_chosen(&w), "2048", "the default without the map resource");
-        for (text, want) in [("4096", "4096"), ("0", "2048"), ("1", "4096"), (" 2048 ", "2048"), ("1.0", "4096")] {
+        assert_eq!(shadow_resolution_chosen(&w), first, "the default without the map resource");
+        for (text, want) in [(second, second), ("0", first), ("1", second), (&format!(" {first} "), first), ("1.0", second)] {
             assert!(take_shadow_resolution(&mut w, text), "{text}");
             assert_eq!(shadow_resolution_chosen(&w), want, "{text}");
             assert_eq!(w.resource::<bevy::light::DirectionalLightShadowMap>().size.to_string(), want, "{text}");
         }
         assert!(!take_shadow_resolution(&mut w, "big"));
-        assert_eq!(shadow_resolution_chosen(&w), "4096", "an unknown text leaves the choice");
+        assert_eq!(shadow_resolution_chosen(&w), second, "an unknown text leaves the choice");
+
+        let android = [("1024", 1024), ("2048", 2048)];
+        assert_eq!(shadow_resolution_index("1024", &android), Some(0));
+        assert_eq!(shadow_resolution_index("2048", &android), Some(1));
+        assert_eq!(shadow_resolution_index("0", &android), Some(0));
+        assert_eq!(shadow_resolution_index("1.0", &android), Some(1));
+        assert_eq!(shadow_resolution_index("4096", &android), None, "existing Android INI 4096 falls back to default first choice");
     }
 }
 

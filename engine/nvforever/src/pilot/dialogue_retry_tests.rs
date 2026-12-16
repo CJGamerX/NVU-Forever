@@ -206,6 +206,7 @@ fn verify_caravan_retry(named: bool, nested: bool, through: Option<FormId>) {
         combat: None,
         object_hits: None,
         hud: None,
+        next_state: None,
         dt: 0.0,
     };
     let choose = |topic| Action::Choose { topic: Some(topic), prompt: None, index: None, max_frames: 300, label: None };

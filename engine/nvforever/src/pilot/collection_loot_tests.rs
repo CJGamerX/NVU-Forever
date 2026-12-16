@@ -234,6 +234,7 @@ fn with_loot_hands(test: impl FnOnce(&mut Hands<'_, '_>)) {
         combat: None,
         object_hits: None,
         hud: None,
+        next_state: None,
         dt: 0.0,
     };
     test(&mut hands);

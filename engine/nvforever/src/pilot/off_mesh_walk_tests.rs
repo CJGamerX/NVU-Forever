@@ -94,6 +94,7 @@ fn with_walk(top: f32, shell: f32, test: impl FnOnce(&mut Pilot, &mut Walk, &mut
         combat: None,
         object_hits: None,
         hud: None,
+        next_state: None,
         dt: 0.0,
     };
     let mut pilot = Pilot::new(vec![], None, false);
