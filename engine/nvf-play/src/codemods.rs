@@ -205,7 +205,7 @@ pub struct Refreshed {
     pub loaded: Vec<String>,
     /// Mods that were running or are switched on and did not start, with why.
     pub failed: Vec<(String, String)>,
-    /// Packages discovery could not take, and other notes from it.
+    /// Other notes from discovery, not those of a mod in `failed`.
     pub notes: Vec<String>,
     /// Applied to a running game; else the next load takes it.
     pub live: bool,
@@ -226,6 +226,11 @@ fn find_packages(
             fnv_codemod::discover_with_home(root, Some(vfs), &DiscoveryOptions::default())
         })
         .map_err(|error| format!("{error:#}"))
+}
+
+/// The mod and the message of a discovery note (`codemod[id]: message`).
+fn split_note(note: &str) -> Option<(&str, &str)> {
+    note.strip_prefix("codemod[")?.split_once("]: ")
 }
 
 fn read_load_order(root: Option<&Path>) -> Vec<String> {
@@ -435,6 +440,17 @@ impl Launch {
             .collect()
     }
 
+    /// No folder of this package is left. The file index is the start's, so discovery still
+    /// tries (and notes) a package removed from `Data` since.
+    fn removed(&self, id: &str) -> bool {
+        let in_home = self.root.as_ref().map(|root| root.join("codemods").join(id));
+        let in_data = self
+            .vfs
+            .loose_path(&format!("{}/{id}/codemod.toml", fnv_codemod::DATA_MODS))
+            .and_then(|manifest| manifest.parent().map(Path::to_path_buf));
+        !in_home.into_iter().chain(in_data).any(|folder| folder.exists())
+    }
+
     /// Mods switched on, or running `before`, that the plan leaves out, with why. A package
     /// whose folder is gone was removed: not named.
     fn left_out(&self, before: &[(String, PathBuf)]) -> BTreeMap<String, String> {
@@ -449,12 +465,12 @@ impl Launch {
             .collect();
         // Packages discovery could not take are in no plan: its notes name them.
         for note in &self.discovery.diagnostics {
-            let Some((id, reason)) = note
-                .strip_prefix("codemod[")
-                .and_then(|rest| rest.split_once("]: "))
-            else {
+            let Some((id, reason)) = split_note(note) else {
                 continue;
             };
+            if self.removed(id) {
+                continue;
+            }
             if !self.discovery.packages.contains_key(id)
                 && (self.ini.switched_on(id) || before.iter().any(|(was, _)| was == id))
             {
@@ -1592,9 +1608,14 @@ pub fn refresh_mods(
     if let Err(error) = launch.rescan() {
         return Some(Err(error));
     }
+    let failed = launch.left_out(&before);
+    // A mod named in `failed` has its reason there; a removed one has nothing to say.
+    let notes = launch.discovery.diagnostics.iter().filter(|note| {
+        split_note(note).is_none_or(|(id, _)| !failed.contains_key(id) && !launch.removed(id))
+    });
     let mut done = Refreshed {
-        failed: launch.left_out(&before).into_iter().collect(),
-        notes: launch.discovery.diagnostics.clone(),
+        notes: notes.cloned().collect(),
+        failed: failed.into_iter().collect(),
         ..Refreshed::default()
     };
     let (Some(rt), Some(sim)) = (script.and_then(|s| s.rt.as_mut()), sim) else {

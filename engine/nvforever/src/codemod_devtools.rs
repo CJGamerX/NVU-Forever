@@ -437,6 +437,29 @@ impl Plugin for CodemodDevToolsPlugin {
     }
 }
 
+/// Everything that takes typed text. [design] A key typed there is not the refresh key.
+#[derive(bevy::ecs::system::SystemParam)]
+struct TypingInto<'w> {
+    console: Option<Res<'w, nvf_play::console::Console>>,
+    egui: Option<Res<'w, bevy_egui::input::EguiWantsInput>>,
+    /// The settings search and the forms.
+    capture: Option<Res<'w, nvf_play::bindings::KeyboardCapture>>,
+    /// The name menu, which does not set the capture.
+    chargen: Option<Res<'w, nvf_play::chargen::ChargenMenus>>,
+    /// A mod panel's text input, which does not either.
+    mod_panels: Option<Res<'w, crate::codemod_ui_menus::CodemodUiMenusState>>,
+}
+
+impl TypingInto<'_> {
+    fn any(&self) -> bool {
+        self.console.as_ref().is_some_and(|console| console.open)
+            || self.egui.as_ref().is_some_and(|egui| egui.wants_keyboard_input())
+            || self.capture.as_ref().is_some_and(|capture| capture.0)
+            || self.chargen.as_ref().is_some_and(|menus| menus.name_open())
+            || self.mod_panels.as_ref().is_some_and(|panels| panels.text_input_focused())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drive_devtools_toggle_system(
     keys: Res<ButtonInput<KeyCode>>,
@@ -447,8 +470,7 @@ fn drive_devtools_toggle_system(
     mut state: ResMut<CodemodDevToolsState>,
     mut panel: ResMut<crate::tool_panel::ToolPanel>,
     phase3g: Option<Res<Phase3gBridge>>,
-    console: Option<Res<nvf_play::console::Console>>,
-    egui_input: Option<Res<bevy_egui::input::EguiWantsInput>>,
+    typing: TypingInto,
 ) {
     // Apply --codemod-dev-open / NVF_CODEMOD_DEV_OPEN once at startup.
     if config.auto_open && !state.auto_applied {
@@ -471,11 +493,8 @@ fn drive_devtools_toggle_system(
             .as_deref()
             .is_some_and(|bindings| !bindings.all().any(|(_, binding)| binding.key == Some(key)))
     };
-    // [design] A key typed into the console or a text field is not the refresh key.
-    let typing = console.is_some_and(|console| console.open)
-        || egui_input.is_some_and(|egui| egui.wants_keyboard_input());
     if let Some(key) = launch.as_deref().and_then(Launch::refresh_key) {
-        if keys.just_pressed(key) && unbound(key) && !typing {
+        if keys.just_pressed(key) && unbound(key) && !typing.any() {
             state.pending_actions.push(PendingAction::Refresh);
         }
     }
@@ -515,6 +534,7 @@ struct RefreshTargets<'w> {
 /// mods' `assets/` dropped, the outcome on the status line and in the Logs tab. (Caches
 /// keyed by mod go when each mod's owner is retired; the prop meshes are dropped here too.)
 fn run_refresh(
+    dev_mode: bool,
     state: &mut CodemodDevToolsState,
     targets: &mut RefreshTargets,
     script: &mut ScriptState,
@@ -522,6 +542,11 @@ fn run_refresh(
     logs: Option<&Phase3gBridge>,
 ) {
     let Some(launch) = targets.launch.as_deref_mut() else {
+        if dev_mode {
+            let error = "Code mods can't be refreshed: the settings folder couldn't be read at start-up.";
+            warn!("codemod[devtools]: {error}");
+            state.last_reload_banner = Some((false, error.into()));
+        }
         return;
     };
     let Some(result) = nvf_play::codemods::refresh_mods(launch, Some(script), Some(sim)) else {
@@ -645,7 +670,7 @@ fn poll_hot_reload_and_actions_system(
                 }
             }
             PendingAction::Refresh => {
-                run_refresh(&mut state, &mut targets, script, sim, phase3g.as_deref());
+                run_refresh(config.dev_mode, &mut state, &mut targets, script, sim, phase3g.as_deref());
                 // The folders may be other ones now: snapshot them afresh.
                 watcher.reset();
                 if targets.launch.as_deref().is_none_or(Launch::file_reload) {
@@ -1688,6 +1713,47 @@ mod tests {
         assert_eq!(refreshes_queued(&app), 0);
         bind_refresh_key(&mut app, DEVTOOLS_KEY);
         assert!(app.world().resource::<CodemodDevToolsState>().open);
+    }
+
+    #[test]
+    fn the_refresh_key_does_nothing_while_the_game_or_a_mod_takes_text() {
+        use crate::codemod_ui_menus::CodemodUiMenusState;
+        let (mut app, _temp) = refresh_app("Refresh_Key=F6\n");
+        app.insert_resource(nvf_play::bindings::KeyboardCapture(true));
+        bind_refresh_key(&mut app, KeyCode::F6);
+        assert_eq!(refreshes_queued(&app), 0, "keyboard held");
+        app.world_mut().remove_resource::<nvf_play::bindings::KeyboardCapture>();
+
+        app.insert_resource(nvf_play::chargen::report_progress_fixture(0));
+        bind_refresh_key(&mut app, KeyCode::F6);
+        assert_eq!(refreshes_queued(&app), 0, "name menu");
+        app.world_mut().remove_resource::<nvf_play::chargen::ChargenMenus>();
+
+        let mut menus = CodemodUiMenusState::default();
+        menus.focus_text_input_for_test();
+        app.insert_resource(menus);
+        bind_refresh_key(&mut app, KeyCode::F6);
+        assert_eq!(refreshes_queued(&app), 0, "mod text input");
+        app.insert_resource(CodemodUiMenusState::default());
+        bind_refresh_key(&mut app, KeyCode::F6);
+        assert_eq!(refreshes_queued(&app), 1);
+    }
+
+    #[test]
+    fn a_refresh_with_no_settings_to_read_says_so() {
+        let banner = |developer: bool| {
+            let (mut app, _temp) = refresh_app("");
+            app.insert_resource(CodemodDevToolsConfig::from_args_and_env(developer, false));
+            app.world_mut().remove_resource::<nvf_play::codemods::Launch>();
+            app.init_resource::<CodemodDevWatcher>();
+            app.world_mut().resource_mut::<CodemodDevToolsState>().pending_actions.push(PendingAction::Refresh);
+            app.world_mut().run_system_once(poll_hot_reload_and_actions_system).unwrap();
+            app.world().resource::<CodemodDevToolsState>().last_reload_banner.clone()
+        };
+        let (ok, message) = banner(true).expect("a status line");
+        assert!(!ok);
+        assert_eq!(message, "Code mods can't be refreshed: the settings folder couldn't be read at start-up.");
+        assert_eq!(banner(false), None);
     }
 
     #[test]

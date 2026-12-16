@@ -34,12 +34,18 @@ fn mod_folder(home: &EngineHome, id: &str) -> PathBuf {
 }
 
 fn start(developer: bool, mods: &[(&str, bool)]) -> Running {
+    start_over(developer, mods, |_| {})
+}
+
+/// [`start`], with `install` run before the file index is made.
+fn start_over(developer: bool, mods: &[(&str, bool)], install: impl FnOnce(&EngineHome)) -> Running {
     let temp = tempfile::tempdir().unwrap();
     let home = EngineHome::new(temp.path());
     for (id, _) in mods {
         mod_folder(&home, id);
     }
     switch(&home, mods);
+    install(&home);
     let vfs = Arc::new(Vfs::open(&home.root, &[]).unwrap());
     let mut launch = if developer {
         Launch::discover_for_development(Some(&home), vfs, &[], None)
@@ -159,7 +165,27 @@ fn refresh_keeps_the_other_mods_when_one_fails() {
     assert_eq!(done.loaded, ["bravo"]);
     assert_eq!(done.failed.len(), 1);
     assert_eq!(done.failed[0].0, "alpha");
+    // Named once: the discovery note would log it a second time.
+    assert!(!done.notes.iter().any(|note| note.starts_with("codemod[alpha]")), "{:?}", done.notes);
     assert!(run.version("bravo").is_some());
+}
+
+#[test]
+fn refresh_does_not_name_a_package_removed_from_data() {
+    let data_folder = |home: &EngineHome| home.root.join("NVForever/CodeMods/delta");
+    let mut run = start_over(true, &[("bravo", true)], |home| {
+        let folder = mod_folder(home, "delta");
+        fs::create_dir_all(data_folder(home).parent().unwrap()).unwrap();
+        fs::rename(folder, data_folder(home)).unwrap();
+        switch(home, &[("bravo", true), ("delta", true)]);
+    });
+    assert_eq!(run.refreshed().loaded, ["bravo", "delta"]);
+    fs::remove_dir_all(data_folder(&run.home)).unwrap();
+    for _ in 0..2 {
+        let done = run.refreshed();
+        assert_eq!(done.loaded, ["bravo"]);
+        assert!(done.failed.is_empty() && done.notes.is_empty(), "{done:?}");
+    }
 }
 
 #[test]
@@ -296,6 +322,8 @@ fn refresh_names_a_running_mod_with_a_broken_manifest() {
     assert_eq!(done.loaded, ["bravo"]);
     assert_eq!(done.failed.len(), 1, "{:?}", done.failed);
     assert_eq!(done.failed[0].0, "alpha");
+    // Named once: the discovery note would log it a second time.
+    assert!(!done.notes.iter().any(|note| note.starts_with("codemod[alpha]")), "{:?}", done.notes);
     assert!(run.version("bravo").is_some());
 }
 
