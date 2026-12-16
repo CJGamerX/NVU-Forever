@@ -9,6 +9,7 @@
 //! `[[test]]`; `every_test_file_is_built` fails until it is in one of them.
 
 mod common;
+mod coop_guest_hostile;
 mod string_settings;
 #[path = "common/digest.rs"]
 mod digest;
@@ -184,6 +185,8 @@ mod sup7;
 mod sweep;
 mod temporary_scene_bases;
 mod traps;
+mod turret_death;
+mod turret_death_data;
 mod tutorial_hints;
 mod ui_float_user_traits;
 mod ui_functions;
@@ -196,6 +199,7 @@ mod ysi_expression_text_shift;
 mod unconscious;
 mod unlisted;
 mod use_weapon_arms;
+mod use_weapon_rounds;
 mod vendor_services;
 mod voice_gate;
 mod w6d_jip_lutana_parity;
@@ -262,10 +266,12 @@ mod coop_companion_offers_data;
 mod coop_guest_doctor_data;
 mod coop_guest_panel_data;
 mod coop_guest_panel_travel;
+mod coop_guest_services;
 mod coop_guest_trade_data;
 mod coop_host_story;
 mod coop_joint;
 mod coop_party;
+mod coop_party_menu;
 mod coop_prereqs_data;
 mod coop_quest_items_data;
 mod coop_companions_reach;

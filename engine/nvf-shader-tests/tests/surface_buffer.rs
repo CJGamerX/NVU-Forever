@@ -298,13 +298,15 @@ fn names(function: &naga::Function, global: naga::Handle<naga::GlobalVariable>) 
 /// global and the writer's factor is 1.
 #[test]
 fn the_writers_occlusion_is_the_lightings() {
-    use support::production_ambient_occlusion_hook as hook;
-    // The text: each loop sets the factor once, to the value it multiplies the cube's light by.
-    assert!(hook::ENV_LIGHT_HOOKED.contains("        environment_light.specular *= nvf_ao_spec;\n        nvf_cube_spec_ao = nvf_ao_spec;\n"));
-    assert!(hook::PHYSICAL_IBL_AO_HOOKED.contains("    nvf_cube_spec_ao = nvf_specular_ao(NdotV, nvf_ao_ambient * nvf_ibl_sky_factor, roughness);\n    @if(NVF_AMBIENT_OCCLUSION)\n    let nvf_ibl_spec_ao = specular_occlusion * nvf_cube_spec_ao;\n"));
-    for edits in [&hook::HOOK_EDITS[..], &hook::PHYSICAL_HOOK_EDITS[..]] {
-        let sets: usize = edits.iter().map(|(_, text, _)| text.matches("nvf_cube_spec_ao = ").count()).sum();
-        assert_eq!(sets, 1, "one place sets the factor in each loop");
+    use support::production_hook_resolve::{resolve, vendored};
+    // The text of the vendored pbr_functions.wesl's hooks (#6219), resolved for each loop:
+    // each loop sets the factor once, to the value it multiplies the cube's light by.
+    let display = resolve(&vendored(), &["NVF_LIGHTS_DISPLAY"]);
+    let physical = resolve(&vendored(), &["NVF_LIGHTS_PHYSICAL"]);
+    assert!(display.contains("        environment_light.specular *= nvf_ao_spec;\n        nvf_cube_spec_ao = nvf_ao_spec;\n"));
+    assert!(physical.contains("    nvf_cube_spec_ao = nvf_specular_ao(NdotV, nvf_ao_ambient * nvf_ibl_sky_factor, roughness);\n    @if(NVF_AMBIENT_OCCLUSION)\n    let nvf_ibl_spec_ao = specular_occlusion * nvf_cube_spec_ao;\n"));
+    for run in [&display, &physical] {
+        assert_eq!(run.matches("nvf_cube_spec_ao = ").count(), 1, "one place sets the factor in each loop");
     }
     let nif = nif_source();
     assert!(nif.contains("* specular_occlusion * nvf_surface_cube_ao();\n}"), "W takes the factor");
@@ -407,14 +409,32 @@ fn the_reflection_pass_composes() {
     for defs in [&[][..], &["FILTER"][..], &["MULTISAMPLED"][..], &["MULTISAMPLED", "FILTER"][..]] {
         let pass = compiler.compile("nvforever/surface_reflections.wesl", defs);
         assert!(!has_mask(&pass, "trace_view"), "{defs:?}: the view's trace writes one sample");
+        assert!(has_function(&pass, "opaque_picture"), "{defs:?}: opaque_picture composed");
     }
     let view = compiler.compile("nvforever/surface_reflections_view.wesl", &[]);
     assert!(view.module.entry_points.iter().any(|e| e.name == "view" && e.stage == naga::ShaderStage::Fragment));
     assert!(view.module.entry_points.iter().any(|e| e.name == "count" && e.stage == naga::ShaderStage::Compute));
+    let view_src = source("nvforever/src/surface_reflections_view.wesl");
+    assert!(view_src.contains("textureLoad(shown, rect.zw + xy, 0)"), "developer view applies viewport origin");
+    assert!(view_src.contains("textureLoad(shown, rect.zw + id.xy, 0)"), "developer view count applies viewport origin");
     let check = compiler.compile("nvforever/surface_reflections_check.wesl", &[]);
     assert!(check.module.entry_points.iter().any(|e| e.name == "check" && e.stage == naga::ShaderStage::Compute));
+    let check_params = check.module.global_variables.iter().find_map(|(_, g)| match &check.module.types[g.ty].inner {
+        naga::TypeInner::Struct { members, span } if g.space == naga::AddressSpace::Uniform => Some((members.len(), *span)),
+        _ => None,
+    });
+    assert_eq!(check_params, Some((2, 32)), "CheckParams uniform matches 32-byte layout (rect + origin)");
     let downsample = compiler.compile("nvforever/surface_reflections_downsample.wesl", &[]);
     assert!(downsample.module.entry_points.iter().any(|e| e.name == "downsample" && e.stage == naga::ShaderStage::Fragment));
+    assert!(has_function(&downsample, "axis_weights"), "odd-aware downsample helper composed");
+    assert_eq!(sampled_2d(&downsample), 1, "downsample keeps its source texture binding");
+    let downsample_samplers = downsample
+        .module
+        .global_variables
+        .iter()
+        .filter(|(_, v)| matches!(downsample.module.types[v.ty].inner, naga::TypeInner::Sampler { .. }))
+        .count();
+    assert_eq!(downsample_samplers, 1, "downsample keeps its sampler binding for the even fast path");
 }
 
 /// The production local is a plain `var out: FragmentOutput;`: no value of its own, so each

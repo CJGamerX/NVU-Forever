@@ -216,6 +216,14 @@ Off, everything above and the guest's limits are as they were.
    (`Game::party_open_topic`). The host's refusal of it (busy: the host
    or another player already talks to that NPC) is logged and not put on the guest's screen,
    since the player asked for nothing; the script asks again as it would alone [design].
+   A guest's activation of a world story object whose script shows a `MessageBox` in
+   `OnActivate` and reads `GetButtonPressed` in `GameMode` (#8122, `fnv_game::coop_party_menu`)
+   runs on the host the same way: the guest sends `Activate` (`T_ACTIVATE = 6`), receives
+   `MenuReply` (`T_MENU_REPLY = 17`), displays the relayed box (`HOST_BOX`), and sends the
+   chosen button (`Button`, `T_BUTTON = 7`), which the host passes straight to the object's
+   `GameMode` block under `party_swap`. Declared as required wire feature `8122` revision `1`
+   in `engine/nvf-coop/features/party-guest-menu.wire`, so builds that differ on it do not
+   join [design].
 2. **Items are the guest's.** For one request the host's game seats the guest's items in the
    player's place: a condition on the player's items is asked of what that guest carries, a script's
    RemoveItem and AddItem change the guest's items, and the change goes back to the guest in the
