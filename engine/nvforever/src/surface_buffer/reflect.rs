@@ -1470,7 +1470,6 @@ fn kinds(filtered: bool) -> &'static [TraceKind] {
 }
 
 /// Give the world camera's view its cube, as the forward shading takes it, or take it away.
-#[allow(clippy::type_complexity)]
 fn extract_cube(
     mut commands: Commands,
     cameras: Extract<Query<(RenderEntity, Option<&EnvironmentMapLight>, Has<crate::taa::TemporalAa>), With<FlyCam>>>,
@@ -1902,7 +1901,7 @@ fn surface_reflections(
     ) {
         into_texture(&mut ctx, "nvf_surface_reflections_view", shown, trace_view, filter_group.as_ref().unwrap_or(&group));
         reflect.shown_drawn.store(true, Ordering::Relaxed);
-        let bytes: Vec<u8> = [mp_rect.x, mp_rect.y, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes: Vec<u8> = [mp_rect.x, mp_rect.y, mp_origin.x, mp_origin.y].iter().flat_map(|v| v.to_le_bytes()).collect();
         let uniform = device.create_buffer_with_data(&BufferInitDescriptor { label: Some("nvf_surface_reflections_view_rect"), contents: &bytes, usage: BufferUsages::UNIFORM });
         let group = device.create_bind_group(
             "nvf_surface_reflections_view_count_group",
@@ -1947,13 +1946,13 @@ fn surface_reflections(
 /// post-processing, the main pass's rectangle stretched over it (as the surface buffer's view,
 /// view.rs `draw`). Every pixel is drawn, so the main texture is cleared rather than loaded.
 fn draw_view(
-    view: ViewQuery<(&ViewTarget, &ReflectView, Option<&MainPassResolutionOverride>)>,
+    view: ViewQuery<(&ViewTarget, &ExtractedView, &ReflectView, Option<&MainPassResolutionOverride>)>,
     pipelines: Res<ReflectPipelines>,
     cache: Res<PipelineCache>,
     device: Res<RenderDevice>,
     mut ctx: RenderContext,
 ) {
-    let (target, reflect, over) = view.into_inner();
+    let (target, extracted_view, reflect, over) = view.into_inner();
     if target.main_texture_format() != HDR_FORMAT {
         return;
     }
@@ -1961,8 +1960,8 @@ fn draw_view(
     let Some(shown) = reflect.shown.as_ref().filter(|_| reflect.shown_drawn.load(Ordering::Relaxed)) else { return };
     let Some(pipeline) = pipelines.view.and_then(|(id, _)| cache.get_render_pipeline(id)) else { return };
     let size = UVec2::new(shown.texture.width(), shown.texture.height());
-    let rect = over.map_or(size, |o| o.0.min(size)).max(UVec2::ONE);
-    let bytes: Vec<u8> = [rect.x, rect.y, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let (mp_origin, mp_rect) = main_pass_rect(extracted_view.viewport, over.map(|o| o.0), size);
+    let bytes: Vec<u8> = [mp_rect.x, mp_rect.y, mp_origin.x, mp_origin.y].iter().flat_map(|v| v.to_le_bytes()).collect();
     let uniform = device.create_buffer_with_data(&BufferInitDescriptor { label: Some("nvf_surface_reflections_view_draw_rect"), contents: &bytes, usage: BufferUsages::UNIFORM });
     let group = device.create_bind_group(
         "nvf_surface_reflections_view_group",
@@ -2748,9 +2747,23 @@ mod tests {
         let offset_vp = UVec4::new(100, 50, 800, 600);
         assert_eq!(copy_rect(offset_vp, None, main, 1), (UVec2::new(100, 50), UVec2::new(800, 600)));
         assert_eq!(copy_rect(offset_vp, Some(UVec2::new(640, 480)), main, 1), (UVec2::new(100, 50), UVec2::new(640, 480)));
-        // Clamping keeps origin + rect inside main_size and at least 1x1.
+        // Clamping keeps origin + rect inside main_size and at least 1x1, even when origin >=
+        // main_size or main_size is zero (no unsigned underflow).
         assert_eq!(copy_rect(UVec4::new(1900, 1070, 500, 500), None, main, 1), (UVec2::new(1900, 1070), UVec2::new(20, 10)));
         assert_eq!(copy_rect(UVec4::new(0, 0, 0, 0), Some(UVec2::ZERO), main, 1), (UVec2::ZERO, UVec2::ONE));
+        for (vp, over, size) in [
+            (UVec4::new(1920, 1080, 500, 500), None, main),
+            (UVec4::new(3000, 2000, 800, 600), Some(UVec2::new(640, 480)), main),
+            (UVec4::new(10, 20, 800, 600), None, UVec2::ZERO),
+            (UVec4::ZERO, Some(UVec2::new(100, 100)), UVec2::ZERO),
+        ] {
+            let bound = size.max(UVec2::ONE);
+            let (origin, rect) = main_pass_rect(vp, over, size);
+            assert!(rect.x >= 1 && rect.y >= 1 && origin.x + rect.x <= bound.x && origin.y + rect.y <= bound.y, "{vp:?} {over:?} {size:?} -> ({origin:?}, {rect:?})");
+            let (c_origin, c_rect) = copy_rect(vp, over, size, 1);
+            assert_eq!((c_origin, c_rect), (origin, rect));
+            assert_eq!(copy_rect(vp, over, size, 4), (UVec2::ZERO, bound));
+        }
         // MSAA views keep the copy at main_size from (0, 0), while main_pass_rect still gives the
         // active scissor rectangle.
         assert_eq!(copy_rect(full, Some(scaled), main, 4), (UVec2::ZERO, main));
@@ -2834,6 +2847,37 @@ mod tests {
                     .fold(0.0f32, f32::max);
                 assert!(old_max > old_drift_min, "dim={dim}: old 2x2 filter drifted by {old_max} px");
             }
+        }
+        // 2D non-uniform ramps on odd x even (135x136) and odd x odd (135x135) sizes: verify both
+        // axes and their product across the entire pyramid down to 1x1.
+        for (w0, h0) in [(135u32, 136u32), (135, 135)] {
+            let (mut w, mut h) = (w0, h0);
+            let mut img = Vec::with_capacity((w0 * h0) as usize);
+            for y in 0..h0 {
+                for x in 0..w0 {
+                    let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+                    img.push(Vec4::new(cx, cy, cx * cy, 1.0));
+                }
+            }
+            for _ in 1..pyramid_levels(w0, h0) {
+                (w, h, img) = downsample_level(w, h, &img);
+                assert_eq!(img.len(), (w * h) as usize);
+                let count = img.len() as f32;
+                let mean = img.iter().copied().sum::<Vec4>() / count;
+                assert!((mean.x - 0.5 * w0 as f32).abs() < 1e-2, "{w0}x{h0} -> {w}x{h}: mean.x {}", mean.x);
+                assert!((mean.y - 0.5 * h0 as f32).abs() < 1e-2, "{w0}x{h0} -> {w}x{h}: mean.y {}", mean.y);
+                assert!((mean.z - 0.25 * w0 as f32 * h0 as f32).abs() < 0.05, "{w0}x{h0} -> {w}x{h}: mean.z {}", mean.z);
+                for y in 0..h {
+                    let ey = (y as f32 + 0.5) * h0 as f32 / h as f32;
+                    for x in 0..w {
+                        let ex = (x as f32 + 0.5) * w0 as f32 / w as f32;
+                        let px = img[(y * w + x) as usize];
+                        assert!((px.x - ex).abs() < 0.25, "{w0}x{h0} -> {w}x{h} ({x},{y}): {} vs {ex}", px.x);
+                        assert!((px.y - ey).abs() < 0.25, "{w0}x{h0} -> {w}x{h} ({x},{y}): {} vs {ey}", px.y);
+                    }
+                }
+            }
+            assert_eq!((w, h), (1, 1));
         }
         let downsample = include_str!("../surface_reflections_downsample.wesl");
         assert!(downsample.contains("fn axis_weights(src: u32, i: u32) -> vec3<f32>"));

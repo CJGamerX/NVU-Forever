@@ -412,8 +412,16 @@ fn the_reflection_pass_composes() {
     let view = compiler.compile("nvforever/surface_reflections_view.wesl", &[]);
     assert!(view.module.entry_points.iter().any(|e| e.name == "view" && e.stage == naga::ShaderStage::Fragment));
     assert!(view.module.entry_points.iter().any(|e| e.name == "count" && e.stage == naga::ShaderStage::Compute));
+    let view_src = source("nvforever/src/surface_reflections_view.wesl");
+    assert!(view_src.contains("textureLoad(shown, rect.zw + xy, 0)"), "developer view applies viewport origin");
+    assert!(view_src.contains("textureLoad(shown, rect.zw + id.xy, 0)"), "developer view count applies viewport origin");
     let check = compiler.compile("nvforever/surface_reflections_check.wesl", &[]);
     assert!(check.module.entry_points.iter().any(|e| e.name == "check" && e.stage == naga::ShaderStage::Compute));
+    let check_params = check.module.global_variables.iter().find_map(|(_, g)| match &check.module.types[g.ty].inner {
+        naga::TypeInner::Struct { members, span } if g.space == naga::AddressSpace::Uniform => Some((members.len(), *span)),
+        _ => None,
+    });
+    assert_eq!(check_params, Some((2, 32)), "CheckParams uniform matches 32-byte layout (rect + origin)");
     let downsample = compiler.compile("nvforever/surface_reflections_downsample.wesl", &[]);
     assert!(downsample.module.entry_points.iter().any(|e| e.name == "downsample" && e.stage == naga::ShaderStage::Fragment));
     assert!(has_function(&downsample, "axis_weights"), "odd-aware downsample helper composed");
