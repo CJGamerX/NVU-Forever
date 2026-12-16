@@ -60,7 +60,7 @@ the MO2 folder of JohnnyGuitar 5.15. "Answers" is what
 | AnhNVSE 1.3 | 1 | Catalogue functions; answers 9999 | |
 | Climate Control NVSE | 1 | Answers `ClimateControl` 9999 | |
 | UIO | 1 | The engine reads `uio\public` itself; answers 9999 | |
-| The Mod Configuration Menu (`MCM.dll`) | 1 | MCM's menus and ESP; `MCM Extensions` answers 1. Its ESP is 81st in the profile's order | |
+| The Mod Configuration Menu (`MCM.dll`) | 1 | MCM's menus and ESP; `MCM Extensions` answers 1. Its ESP is 81st in the profile's order. Its slider window's Accept, Cancel and Default take the mouse (not yet played) | 32 |
 | Improved Console 3 | 1 | The engine's console has its locals and result printing; answers 3 | |
 | High Res Local Maps | 1 | The engine draws its own local map; answers 12 | |
 | lStewieAl's Tweaks (in the game's Data) | 1 | Answers 975 | |
@@ -332,3 +332,14 @@ Reported from play on 2026-12-15 (19:02), with change 30:
   an autosave) the first hit left 58, and between the next two it fell from 54 to 3. At
   21:07 the HUD read 7 % before any hit, and a hit of 1.7 took it from 51 to 26. After the
   first hit its maximum reads 59, where its record says 800. Not looked into yet.
+
+Reported from play on 2026-12-15 (21:07), with change 31:
+
+- Um Mounts III's giant cazador flies: "the cazador works now" (above, and change 31).
+- Fallout 4 Power Armor Features in MCM: its sliders (for example the super jump's
+  percentages) "function but don't allow you to press accept to accept numerical changes".
+  [observed: the play log] The meter's arrows took the clicks; every other click in the
+  slider window landed on the window's background. MCM's Accept, Cancel and Default are
+  hotrects with a click sound and no `target`, and NVForever's pointer took only targets.
+  Fixed in change 32, not yet played: a hotrect with no `target` that asks for the pointer
+  (a click or mouse-over sound, `draggable`) takes it.

@@ -1,6 +1,6 @@
 # NVU-Forever: New Vegas Uncut Forever
 
-This is a fork of [LootJunkieAzza/NVForever](https://github.com/LootJunkieAzza/NVForever), based on its nightly `82dd533` (branch `new-vegas-uncut-nightly`). It adds 31 engine changes so that the code mods of a 344-plugin Mod Organizer 2 mod list run. Each change fixes something a real mod in that list hit, found either headless or in play. The changes are offered upstream in [draft PR #8182](https://github.com/LootJunkieAzza/NVForever/pull/8182).
+This is a fork of [LootJunkieAzza/NVForever](https://github.com/LootJunkieAzza/NVForever), based on its nightly `82dd533` (branch `new-vegas-uncut-nightly`). It adds 32 engine changes so that the code mods of a 344-plugin Mod Organizer 2 mod list run. Each change fixes something a real mod in that list hit, found either headless or in play. The changes are offered upstream in [draft PR #8182](https://github.com/LootJunkieAzza/NVForever/pull/8182).
 
 Every change is written up in [docs/new-vegas-uncut/LOCAL-CHANGES.md](docs/new-vegas-uncut/LOCAL-CHANGES.md): what it does, why, the evidence (tagged [documented], [observed], [hypothesis] or [design]), how it was checked, and the mutation checks. [docs/new-vegas-uncut/CODE-MODS.md](docs/new-vegas-uncut/CODE-MODS.md) lists which mod each change serves and what still doesn't work. In the code, each change is marked with an `NVU-F local change N` comment.
 
@@ -22,7 +22,7 @@ The Linux build script:
 
 The Windows script does the same, cross-compiled, but leaves the code mod check to the Linux build. It also strips debug info from the programs and zips the folder.
 
-The result is NVForever with the 31 changes, for one job: running the New Vegas Uncut mod list.
+The result is NVForever with the 32 changes, for one job: running the New Vegas Uncut mod list.
 - It plays Fallout: New Vegas from your own game folder. It only reads `Data` and never writes into the game folder or `Documents\My Games\FalloutNV`.
 - Started on the list's Mod Organizer 2 instance (`--mo2`, see [docs/mod-organizer-2.md](docs/mod-organizer-2.md)), it loads all 349 loadable plugins of the list in its order; upstream stops at 255.
 - It compiles all 2,025 of the list's script units that use the script extenders from their source. Then it runs them, with the fixes below: the mounts of Um Mounts III and Illyism's rideable creatures, the giant cazador's flight, the NV Animated Portable Bed, climbing, B42 Melee Bash, the FO4 Power Armor Features menu, and the other mods named in the changes.
@@ -59,6 +59,9 @@ To play, unpack the Windows zip, or use the Linux folder, outside the game folde
 - **29.** A reference a script creates (PlaceAtMe) plays its own animation groups, as a placed one does. The Portable Bed set down from the inventory now unfolds, and its Pick up, which waits while the bed folds, gives the item back.
 - **30.** Change 19 looked the bed up in the stand-in world that the script runtime holds outside the scripts' frame, which has no script-made references, so Sleep on a bed set down still did nothing. The bed is now looked up in the played world.
 
+### Menus and the pointer (`fnv-ui`)
+- **32.** A button made as a `<hotrect>` with no `target` of its own takes the mouse when it asks for it, with a click sound, a mouse-over sound or `draggable`. MCM's slider window has three such buttons, Accept, Cancel and Default, so a slider's new value could not be accepted with the mouse (Fallout 4 Power Armor Features' settings, among others).
+
 ### AI and VATS rendering (`nvforever`)
 - **12.** A restrained NPC (SetRestrained 1) no longer breaks out of a script's idle for combat or to walk (Ezekiel Project takedowns).
 - **14.** VATS's target outline no longer panics on a mesh whose data has moved to the render world. Marking a target and firing crashed the game.
@@ -78,18 +81,20 @@ B42 fires a fan of short "rays" with FireWeapon from a hidden marker at the play
 - **28.** A script's SetPos that moves a walking mount a step (64 units or less) moves its physics character, and its walk goes on. Before, each one restarted the mount's AI, so a giant cazador held at B shook in place. `SetActorGravityMult` now changes how an actor falls. Together they let the giant cazador fly: running sets its gravity to 0.2, and holding B lifts it 2 units a frame.
 - **31.** That step now moves the mount's character *by* the step. Before, it moved it to where the script put the mount, which lags up to a frame behind, so each step took back the frame's run and the cazador rose straight up in jerks; now it climbs as it runs. A step also restarts the mount's fall, and a fall counts at the gravity it was fallen at: the cazador's glide at 0.2 lands as a fall of a fifth of its height. Before, a landing was counted from the top of the whole flight and killed it.
 
-## Checks (after change 31)
+## Checks (after change 32)
 - `fnv-game`: all 35 test binaries pass, 3,129 tests (4 ignored).
 - `nvf-play`: the `falls::`, `phys::`, `player::`, `save::`, `ride::`, `dropped::`, `script_events::` and `menu::model::` tests pass, 319 of them (4 ignored), with change 31's three new tests and the one it changed.
+- `fnv-ui`: all 190 tests pass, with change 32's new test. `nvf-play`'s whole library after change 32: 4,034 pass (9 ignored); 29 `tool_kit::` tests fail at a debug-only assertion inside egui, in code that doesn't use `fnv-ui`.
 - `nvforever`: the `furniture::` tests pass, 11 of them, with change 30's new test, which runs the furniture system itself.
 - Mutation checks: with each new fix taken out, its test fails. Change 29 has no test of its own; see LOCAL-CHANGES.md.
 - Clippy is clean at the root and in `engine/`, apart from the vendored `gilrs`'s two deprecation warnings.
-- Played on Windows under Proton with all 31 changes in. Not every one has been put to its test in play yet: B42 Melee Bash (20–23) and Fallout 4 Power Armor Features' uNPCPerks (24) are still open, see CODE-MODS.md. The Portable Bed works: it unfolds, Sleep works, and Pick up gives it back. The giant cazador flies: it climbs as it runs, glides down and lands alive (change 31).
+- Played on Windows under Proton with changes 1 to 31 in; change 32 hasn't been played yet. Not every one has been put to its test in play yet: B42 Melee Bash (20–23) and Fallout 4 Power Armor Features' uNPCPerks (24) are still open, see CODE-MODS.md. The Portable Bed works: it unfolds, Sleep works, and Pick up gives it back. The giant cazador flies: it climbs as it runs, glides down and lands alive (change 31).
 
 ## Clean-room
 No xNVSE, JIP LN or JohnnyGuitar source was used, and no game executable was read. Mod behaviour comes from `fnvtool` decompiles of the plugins and from NVForever's own play logs.
 
 ## Still open
+- Not yet played: change 32, MCM's slider Accept.
 - The giant cazador loses far more health than the hits the log shows, and after the first hit its maximum reads 59 where its record says 800.
 - The rest of what is open is in [CODE-MODS.md](docs/new-vegas-uncut/CODE-MODS.md).
 

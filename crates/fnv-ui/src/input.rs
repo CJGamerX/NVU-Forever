@@ -201,6 +201,29 @@ pub fn targets(ui: &Ui, t: TileId) -> bool {
     flag(ui, t, "target")
 }
 
+/// Whether the pointer takes a `<hotrect>` that has no `target` trait at all: it asks for
+/// the pointer, by a `clicksound`, a `mouseoversound` or `draggable` (NVU-F local change 32).
+///
+/// - [documented: Target] Those traits work only on a target.
+/// - [observed: The Mod Configuration Menu 1.5, `menus\prefabs\MCM\Scale.xml`] Its slider
+///   window's Accept, Cancel and Default buttons are such hotrects, with a click sound, and
+///   its meters' drag bars are `draggable` ones. Nothing in its files or scripts sets their
+///   `target`, yet the mouse works them in the original. In the menus of the game and the
+///   list, 13 of the 16 shown hotrects with a size and no `target` are made for input: an
+///   `id`, a click sound, `wheelable`.
+/// - [hypothesis] The original makes a hotrect that has no `target` a target, as the
+///   `_PCButton_` keys here already take it ([`Pointer::takes_pc_key`]).
+/// - [design] Only those that ask for the pointer. A box that only lays out its children,
+///   or one a menu's own code works (the hacking cursor, the SPECIAL book's page), stays
+///   out of the pointer's way. `wheelable` alone does not count: nothing here reads it, and
+///   the lists that have it are worked by their menus' own code.
+pub fn takes_pointer_untargeted(ui: &Ui, t: TileId) -> bool {
+    let tile = ui.tile(t);
+    tile.kind == "hotrect"
+        && tile.get("target").is_none()
+        && (tile.get("clicksound").is_some() || tile.get("mouseoversound").is_some() || flag(ui, t, "draggable"))
+}
+
 /// The tile a script click (`ClickMenuTile`) acts on: `t` itself when its own `target` is
 /// true, else the nearest `<hotrect>` above it whose `target` is true [documented:
 /// Hotrect, "Hotrect with Target set to 1 will enforce it to its childs even if child
@@ -223,11 +246,12 @@ pub fn clickable_target(ui: &Ui, t: TileId) -> Option<TileId> {
     None
 }
 
-/// The tile itself, or the nearest above it, whose own `target` is true.
+/// The tile itself, or the nearest above it, whose own `target` is true, or that is a
+/// hotrect the pointer takes without one ([`takes_pointer_untargeted`], change 32).
 fn event_tile(ui: &Ui, t: TileId) -> Option<TileId> {
     let mut at = Some(t);
     while let Some(id) = at {
-        if targets(ui, id) {
+        if targets(ui, id) || takes_pointer_untargeted(ui, id) {
             return Some(id);
         }
         at = ui.tile(id).parent;
@@ -367,7 +391,10 @@ fn hit_candidates_in(ui: &Ui, menu: TileId, measure: &Measure<'_>, by_locus: boo
         let here = place(ui, id, parent, measure);
         order += 1;
         let own = targets(ui, id);
-        if (own || here.forced) && hittable_kind(&tile.kind) {
+        // NVU-F local change 32: a hotrect with no `target` that asks for the pointer is a
+        // target too. It does not make its children targets, as one whose `target` is true
+        // does [design: that rule is documented for `target` 1 only].
+        if (own || here.forced || takes_pointer_untargeted(ui, id)) && hittable_kind(&tile.kind) {
             out.push(HitCandidate { under: id, event: event_tile(ui, id), area: here.area, clip: here.clip, depth: here.depth, order });
         }
         let mut below = here;
@@ -418,7 +445,9 @@ fn hit_candidates_in(ui: &Ui, menu: TileId, measure: &Measure<'_>, by_locus: boo
 /// The tile under the pointer at `at` (interface units) among `menus`, back to front.
 ///
 /// - Only live, shown tiles that are targets (their own `target`, or below a target
-///   hotrect) and not a `rect` or `menu` [documented: see [`hittable_kind`], [`shown`]].
+///   hotrect) and not a `rect` or `menu` [documented: see [`hittable_kind`], [`shown`]],
+///   and hotrects with no `target` that ask for the pointer ([`takes_pointer_untargeted`],
+///   NVU-F local change 32).
 /// - `alpha` is not read [hypothesis: every vanilla text button is a target hotrect with
 ///   `alpha` 0 (the text_box prefab), and the save list's rows too, so alpha 0 cannot
 ///   stop the pointer] [observed: the vanilla prefabs].
@@ -1199,6 +1228,57 @@ mod tests {
         // A hidden `<hotrect>` omitting `<target>` remains ignored for `_PCButton_*`.
         let r = p.step(&mut ui, &[menu], &Input { keys: vec!["H".into()], ..Input::default() }, &no_measure);
         assert!(r.clicks.is_empty(), "hidden hotrect must not click: {r:?}");
+    }
+
+    /// NVU-F local change 32, after MCM's slider window: over a target background, its
+    /// Accept button, a hotrect with a click sound and no `target`, takes the pointer, and
+    /// a click on it reaches the window's trait that copies it. So do a hotrect with only a
+    /// mouse-over sound and a `draggable` one. A hotrect that asks for nothing, one whose
+    /// `target` is 0 and a hidden one leave the pointer to the background.
+    #[test]
+    fn an_untargeted_hotrect_that_asks_for_the_pointer_takes_it() {
+        let src = crate::MemSource::default().with(
+            "scale.xml",
+            r#"<menu name="ScaleMenu">
+  <image name="Back"> <target> &true; </target> <width> 800 </width> <height> 600 </height> <depth> 10 </depth> </image>
+  <rect name="Window"> <depth> 20 </depth>
+    <_Accept> <copy src="child(Accept)" trait="clicked"/> </_Accept>
+    <hotrect name="Accept"> <clicksound> UIMenuOK </clicksound>
+      <x> 100 </x> <y> 100 </y> <width> 80 </width> <height> 30 </height>
+      <text name="label"> <x> 5 </x> <y> 5 </y> <width> 60 </width> <height> 20 </height> <depth> 1 </depth> </text>
+    </hotrect>
+    <hotrect name="Hover"> <mouseoversound> UIMenuFocus </mouseoversound> <x> 200 </x> <y> 100 </y> <width> 80 </width> <height> 30 </height> </hotrect>
+    <hotrect name="Drag"> <draggable> &true; </draggable> <x> 300 </x> <y> 100 </y> <width> 80 </width> <height> 30 </height> </hotrect>
+    <hotrect name="Layout"> <x> 100 </x> <y> 200 </y> <width> 80 </width> <height> 30 </height> </hotrect>
+    <hotrect name="Off"> <target> &false; </target> <clicksound> UIMenuOK </clicksound> <x> 200 </x> <y> 200 </y> <width> 80 </width> <height> 30 </height> </hotrect>
+    <hotrect name="Hidden"> <visible> &false; </visible> <clicksound> UIMenuOK </clicksound> <x> 300 </x> <y> 200 </y> <width> 80 </width> <height> 30 </height> </hotrect>
+  </rect>
+</menu>"#,
+        );
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&src, "scale.xml").unwrap();
+        ui.update();
+        let back = id(&ui, "ScaleMenu/Back");
+        let accept = id(&ui, "ScaleMenu/Window/Accept");
+        let under = |ui: &Ui, at| hit(ui, &[menu], at, &no_measure).map(|h| h.tile);
+        // On its label too: the label is no target, and the click is the button's.
+        assert_eq!(under(&ui, (110.0, 110.0)), Some(accept), "Accept, over the background");
+        assert_eq!(under(&ui, (170.0, 125.0)), Some(accept), "Accept, beside its label");
+        assert_eq!(under(&ui, (210.0, 110.0)), Some(id(&ui, "ScaleMenu/Window/Hover")));
+        assert_eq!(under(&ui, (310.0, 110.0)), Some(id(&ui, "ScaleMenu/Window/Drag")));
+        assert_eq!(under(&ui, (110.0, 210.0)), Some(back), "a hotrect that asks for nothing");
+        assert_eq!(under(&ui, (210.0, 210.0)), Some(back), "target 0");
+        assert_eq!(under(&ui, (310.0, 210.0)), Some(back), "hidden");
+        // The same by the locus rule, which the start menu's Mods page is hit by.
+        let by_locus = hit_candidates_by_locus(&ui, menu, &no_measure);
+        assert_eq!(top_hit(&ui, &by_locus, (110.0, 110.0)).map(|h| h.tile), Some(accept));
+        // A click: `clicked` on the button, and the window's copy of it.
+        let mut p = Pointer::default();
+        p.step(&mut ui, &[menu], &at(110.0, 110.0), &no_measure);
+        let r = p.step(&mut ui, &[menu], &Input { press: true, ..at(110.0, 110.0) }, &no_measure);
+        assert_eq!(r.clicks, [Click { tile: accept, id: None, by: By::Pointer, stamp: 0 }]);
+        ui.update();
+        assert_eq!(ui.get_float("ScaleMenu/Window/_Accept"), Some(1.0));
     }
 
     /// A marked tile's children stand from where it stands, not from its place.

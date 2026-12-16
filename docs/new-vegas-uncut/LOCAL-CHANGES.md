@@ -1687,6 +1687,88 @@ the `player::` test covers the NPCs' line, not the player's.
   19:02 and 22:29 windows Critical Damage Overhaul's scripts fail each frame
   ("getequippedobject called on no reference"). Not looked into yet.
 
+### 32. MCM's slider window takes the mouse: a hotrect that asks for the pointer is a target
+
+**What.** `crates/fnv-ui/src/input.rs` (`takes_pointer_untargeted`, `hit_candidates_in`,
+`event_tile`). The pointer now also takes a `<hotrect>` that has no `target` trait at all,
+when it asks for the pointer: it has a `clicksound`, a `mouseoversound` or `draggable`.
+- Such a hotrect takes the click itself, and its children stay as they are. A hotrect whose
+  `target` is true makes its children targets too, but nothing says one without a `target`
+  does.
+- A hotrect whose `target` is 0, a hidden one and one that asks for nothing are not
+  pointer targets, as before.
+- The keys (`_PCButton_*`) already took any hotrect with no `target`, and still do.
+
+**Why.** The owner's report, 2026-12-15: in MCM, the sliders of Fallout 4 Power Armor
+Features (for example the super jump's percentages) "function but don't allow you to press
+accept to accept numerical changes".
+
+**Evidence.**
+
+- [observed: play log 2026-12-15 21:07, `nvforever-20261216-030703-1756.log`] In two
+  slider windows of MCM, the meter's arrows took 9 clicks (`MCM_Scale/Meter1_ArrowR`,
+  `ArrowR2`, `ArrowL2`). The other 8 clicks, made while the window was open, landed on the
+  window's background (`MCM_BG/MCM_BG_1`). None reached the Accept button.
+- [observed: The Mod Configuration Menu 1.5, `menus\prefabs\MCM\Scale.xml`] The slider
+  window's Accept, Cancel and Default buttons are hotrects with a click sound and no
+  `target`. The meter's arrows have `target` true, and so does the background image under
+  the window. The window reads each button's `clicked`. Its meters' drag bars are
+  `draggable` hotrects with no `target` either.
+- [observed: MCM Extender 1.6.3's UIO list and user-defined functions] It hides each
+  button's own label and draws its own inside the button, and gives the buttons click and
+  mouse-over sounds. It sets no `target`. MCM's own script text in its ESP sets none either.
+- [observed: NVForever's own source] The pointer took a tile only when its own `target` was
+  true or a target hotrect was above it (`hit_candidates_in`). A hotrect with no `target`
+  took the keys (`Pointer::takes_pc_key`), not the pointer.
+- [observed: `fnvtool ui tree` over the menu files as installed, the game's with the loose
+  MCM, lStewieAl and JIP LN files: 50 of the 55, the four caravan menus and `globals.xml`
+  giving no tree] 85 of the 663 hotrects have no `target`. 16 of
+  those are shown and have a size, and 13 of these are made for input: an `id`, a click
+  sound or `wheelable` (the SPECIAL book's and the Love Tester's pages, the lockpick's area,
+  the save and load lists).
+- [hypothesis] The original makes a hotrect with no `target` a target. Mouse clicks on
+  MCM's Accept work in the original, and nothing else makes that button a target.
+- [design] Only hotrects that ask for the pointer. Of the 16 above, the hacking cursor
+  (an `id` only) would have covered a target under it, the terminal's background. None of
+  those with a click or mouse-over sound or `draggable` covers one. A box that only lays
+  out its children, or one a menu's own code works (the hacking cursor, the SPECIAL book's
+  page), stays out of the pointer's way. `wheelable` alone does not count: nothing in
+  NVForever reads it, and the lists that have it are worked by their menus' own code.
+
+**Checked.**
+
+- `fnv-ui`, new: `input::tests::an_untargeted_hotrect_that_asks_for_the_pointer_takes_it`.
+  A window over a target background holds six hotrects with no `target`.
+  - Accept (a click sound) takes the pointer, on its label too, and by the `locus` rule the
+    start menu's Mods page is hit by.
+  - A click on it sets its `clicked`, and the window's trait that copies it reads 1.
+  - One with a mouse-over sound and one `draggable` take the pointer.
+  - One that asks for nothing, one whose `target` is 0 and a hidden one leave it to the
+    background.
+- `fnv-ui`: all 190 tests pass, in 3 test binaries, the 29 `input::` tests among them.
+- `fnv-game`, which uses `fnv-ui`: all 35 test binaries pass, 3,129 tests (4 ignored).
+- `nvf-play`, its whole library, with every menu's tile tests: 4,034 passed (9 ignored).
+  29 failed, all in `tool_kit::`, at a debug-only assertion inside egui's `epaint` (a batch
+  of texture updates dropped unapplied). `tool_kit` uses nothing from `fnv-ui`.
+- Mutation checks, each switched on at run time in one build. Each fails the new test:
+  - the hit test without the new rule;
+  - `event_tile` without it, so the hit has no tile to take its event;
+  - every hotrect with no `target` taken, asking or not (the layout box takes the click);
+  - a `target` of 0 not respected;
+  - only a click sound counting (the mouse-over one is missed).
+
+  With none switched on, it passes. The file was then put back byte for byte.
+- Clippy at the root and in `engine/`: clean, but for upstream's vendored `gilrs`.
+
+**Known limits.**
+
+- Not yet played.
+- Dragging a meter still does nothing: nothing in NVForever moves a `draggable` tile or
+  sets its `dragx`. MCM reads the drag only through `dragx`, so a click on the meter changes
+  no value. The meter now lights up under the pointer, as its file asks.
+- The rule is a hypothesis about the original, limited by design. A hotrect with no
+  `target` and only an `id` or `wheelable` still takes no pointer.
+
 ## Moved to the nightly (2026-12-13)
 
 The base moved from `fed199e` (2026-12-11) to upstream `main` at `82dd533` (2026-12-13,
@@ -1721,7 +1803,7 @@ On the nightly with changes 1 to 16, over the profile's 349 loadable plugins
 
 ## The whole fork, checked (2026-12-13 to 14, Linux)
 
-With changes 1 to 31 in place, on nightly upstream `82dd533`:
+With changes 1 to 32 in place, on nightly upstream `82dd533`:
 
 - `cargo clippy --workspace --all-targets -- -D warnings`, at the root and in `engine/`:
   pass. The only warnings are upstream's vendored `gilrs`.
@@ -1765,6 +1847,10 @@ With changes 1 to 31 in place, on nightly upstream `82dd533`:
   `nvf-play` `falls::`, `phys::`, `player::`, `save::`, `ride::`, `dropped::`,
   `script_events::` and `menu::model::` 319 passed (4 ignored), with the three new tests
   and the one changed. Clippy at the root and in `engine/` clean again.
+- After change 32: `-p fnv-ui` all 190 tests pass; `-p fnv-game` all 35 test binaries,
+  3,129 tests (4 ignored); `nvf-play`'s whole library 4,034 passed (9 ignored), its 29
+  `tool_kit::` tests failing at egui's debug-only texture assertion, outside this change.
+  Clippy at the root and in `engine/` clean again.
 - `fnvtool ext report` over the list's 349 plugins: 2,025 of 2,025 script units compiled
   from source, none kept as bytes. `fnvtool ext script-runner --run --udf` over the list's
   545 folders: 82 of 82 Script Runner files and 72 of 72 UDF files compile and run (78 of
@@ -1774,4 +1860,4 @@ With changes 1 to 31 in place, on nightly upstream `82dd533`:
   Melee Bash report (see CODE-MODS.md) stays open until changes 20 to 23 are played,
   Fallout 4 Power Armor Features' uNPCPerks report until change 24 is. Changes 25 to 30
   were played on 2026-12-14 and 15, and change 31 on 2026-12-15. The portable bed works,
-  and the giant cazador flies.
+  and the giant cazador flies. Change 32 is not yet played.
