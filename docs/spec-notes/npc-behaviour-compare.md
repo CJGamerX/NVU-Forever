@@ -1420,6 +1420,8 @@ with a machete (`0x000CE569`) was spawned near `ProspectorSaloonDoor` and ordere
   current `Space` (`crates/fnv-ai/src/alert.rs:487-490`, `:689-705`, `:723-746`;
   `engine/nvforever/src/npc_combat.rs:1756-1774`), so combat pursuers never plan a load-door
   crossing when their target changes space [design: `alert.rs`].
+- **Built (#5580).** A fighter that saw the player go through now follows after the observed
+  1.7 s: docs/spec-notes/combat-door-pursuit.md [design].
 
 ### 17.2 Never-detected Alert quick-drop (`alert_quick_drop_10`, `alert_quick_drop_3`, #5581)
 

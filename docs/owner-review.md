@@ -357,6 +357,17 @@ the bullet and note the ruling in the spec it links to.
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
 
+- **Who follows you through a load door mid-fight, and how fast (#5580).** [observed: one
+  Fiend came in 1.7 s after the player; the rest is design] A fighter that has you
+  detected, in Combat, within `fCombatSearchCheckDoorDistance` (1,536) of the door runs to
+  it and comes through 1.7 s after you once there, at the latest 1.7 s plus its distance
+  at 300 units/s; not again for 3 s; put on the marker, or 64 units beside it when taken.
+  A Guard that continues during combat, a creature that cannot open doors, a fleeing or
+  Alert/Lost actor stays behind. Rule otherwise and the delay, the reach or who is
+  eligible changes; e.g. only melee fighters, or no follower past a short reach. Across a
+  seamless door (the NVF row) fighters still stay behind, as smoke `seamless-door-chase`
+  holds: should they follow there too?
+  ([combat-door-pursuit.md](spec-notes/combat-door-pursuit.md) §2).
 - **A save made inside a trigger does not enter the trigger again on load (#7353).**
   [design] Ours keeps who is inside each trigger with the save
   ([script_trigger.rs](../engine/nvf-play/src/script_trigger.rs) `SAVE_HOOK`). The
