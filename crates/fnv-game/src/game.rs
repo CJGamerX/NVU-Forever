@@ -1176,6 +1176,11 @@ pub struct PlayerState {
     /// (`crate::crime::TakeBack`, #5551). Absent in older saves: none going on.
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub take_backs: BTreeMap<FormId, crate::crime::TakeBack>,
+    /// Live physics collision capsule `[radius, height]` supplied by `nvf-play` when
+    /// physics is active (`None` in standalone/headless tests, which fall back to standing
+    /// `22.0 × 128.9` × `SetScale`). Not kept in saves.
+    #[serde(skip)]
+    pub live_capsule: Option<[f32; 2]>,
 }
 
 /// A jump of the clock a script made ([`Game::hour_jump`]): GameHour before the first

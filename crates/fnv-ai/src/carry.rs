@@ -2661,7 +2661,7 @@ impl Ai {
         let near = away <= talk.distance.max(self.cfg.arrive);
         match phase {
             Talking::Waiting => {
-                let triggered = talk.trigger.holds(game, feet, target);
+                let triggered = talk.trigger.holds_actor(game, feet, talk.target, target);
                 // Case 2: a trigger location and a wait location without a radius.
                 let on_the_spot = talk.trigger != goal::Trigger::None && talk.wait_radius == 0.0;
                 // The player is never walked by a Dialogue package [design: owner
@@ -2739,7 +2739,7 @@ impl Ai {
             return;
         }
         match phase {
-            Talking::Waiting if talk.trigger.holds(game, feet, target) && !self.no_way_pending(game, actor, talk.target) => self.approach(game, nav, actor, package, &talk, target, true),
+            Talking::Waiting if talk.trigger.holds_actor(game, feet, talk.target, target) && !self.no_way_pending(game, actor, talk.target) => self.approach(game, nav, actor, package, &talk, target, true),
             Talking::Approaching { to, .. } if !travelling => {
                 let moved = to.space != target.space || goal::dist(to.pos, target.pos) > REPLAN_DISTANCE;
                 if moved {
