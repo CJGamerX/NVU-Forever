@@ -129,6 +129,9 @@ struct Opts {
     hello_needs_key: bool,
     /// An intercom (a talking activator) beside the clerk.
     intercom: bool,
+    /// No repair topic. A guest may use a repairer's line on its own game (`Game::guest_lines`),
+    /// so a fixture with one always has a line for the guest.
+    no_repair: bool,
     /// A top-level farewell of the clerk's own: flagged Goodbye, no script, no choices.
     farewell: bool,
     /// The clerk is a companion: a hire line whose result is `ClerkREF.SetPlayerTeammate 1`.
@@ -136,7 +139,7 @@ struct Opts {
 }
 
 fn plugin_bytes(o: Opts) -> Vec<u8> {
-    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, farewell, companion } = o;
+    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, no_repair, farewell, companion } = o;
     let misc = |id: u32, edid: &str| record(b"MISC", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
     let qust = record(
         b"QUST",
@@ -172,7 +175,7 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
         topic(T_DELIVER, "TestDeliver", topic_type::TOPIC, top_level, info(I_DELIVER, 0, "Here is the key", vec![carries(KEY)], deliver)),
         topic(T_CHAT, "TestChat", topic_type::TOPIC, top_level, info(I_CHAT, 0, "Nice weather", vec![], unit(0, &[], &[], &[]))),
         topic(T_SPEECH, "TestSpeech", topic_type::TOPIC, top_level, info(I_SPEECH, 0, "Let me persuade you", vec![speaks_well()], unit(0, &[], &[], &[]))),
-        topic(T_REPAIR, "TestRepair", topic_type::TOPIC, top_level, info(I_REPAIR, 0, "I can repair that", vec![], repair)),
+        if no_repair { Vec::new() } else { topic(T_REPAIR, "TestRepair", topic_type::TOPIC, top_level, info(I_REPAIR, 0, "I can repair that", vec![], repair)) },
         trade_topic,
         ask,
         farewell,
@@ -207,7 +210,7 @@ fn fixture() -> Fixture {
 }
 
 fn fixture_with(hello_flags: u16, trade: bool) -> Fixture {
-    fixture_opts(Opts { hello_flags, trade, ..Opts::default() })
+    fixture_opts(Opts { hello_flags, trade, no_repair: true, ..Opts::default() })
 }
 
 fn fixture_opts(o: Opts) -> Fixture {
@@ -532,13 +535,13 @@ fn the_guests_game_says_the_hosts_lines_asks_for_its_picks_and_takes_the_items()
 #[test]
 fn without_party_mode_a_guest_gets_no_talk_where_only_a_way_out_is_left() {
     // A clerk with nothing for a guest: no Talk, and no conversation opens.
-    let f = fixture();
+    let f = fixture_opts(Opts { no_repair: true, ..Opts::default() });
     let mut guest = game(&f, true);
     assert!(!guest.guest_can_talk(clerk()));
     assert!(guest.start_dialogue(clerk(), None).is_err());
     assert!(guest.dialogue.is_none());
     // A farewell alone must not open a guest conversation [design, #7757].
-    let f = fixture_opts(Opts { farewell: true, ..Opts::default() });
+    let f = fixture_opts(Opts { farewell: true, no_repair: true, ..Opts::default() });
     let mut guest = game(&f, true);
     assert!(!guest.guest_can_talk(clerk()));
     assert!(guest.start_dialogue(clerk(), None).is_err());
@@ -550,7 +553,7 @@ fn without_party_mode_a_guest_gets_no_talk_where_only_a_way_out_is_left() {
 
 #[test]
 fn without_party_mode_a_vendor_keeps_talk_and_its_trade_beside_its_own_farewell() {
-    let f = fixture_opts(Opts { trade: true, farewell: true, ..Opts::default() });
+    let f = fixture_opts(Opts { trade: true, farewell: true, no_repair: true, ..Opts::default() });
     let mut guest = game(&f, true);
     assert!(guest.guest_can_talk(clerk()));
     assert!(guest.start_dialogue(clerk(), None).is_ok());
@@ -563,7 +566,7 @@ fn without_party_mode_a_vendor_keeps_talk_and_its_trade_beside_its_own_farewell(
 fn with_party_mode_on_a_guest_is_offered_the_hosts_talk_with_nothing_of_its_own() {
     // Party mode: the host's world runs the talk, quest topics included, so a clerk with
     // nothing for a default guest still talks to a party guest.
-    let f = fixture_opts(Opts { farewell: true, ..Opts::default() });
+    let f = fixture_opts(Opts { farewell: true, no_repair: true, ..Opts::default() });
     let (mut host, guest) = host_with_guest(&f, 100.0);
     let offered = choices(&open(&mut host, guest, &[]));
     assert!(offered.contains(&FormId(I_CHAT)), "{offered:?}");
@@ -703,7 +706,7 @@ fn without_party_mode_a_guests_refused_force_greet_marks_the_talk_as_the_hosts()
 
 #[test]
 fn with_party_mode_off_a_guest_talks_as_it_always_did() {
-    let f = fixture();
+    let f = fixture_opts(Opts { no_repair: true, ..Opts::default() });
     let mut guest = game(&f, true);
     assert!(!guest.party.remote);
     // No trade or game at this clerk: the guest has nothing to talk about, and no request goes out.
@@ -825,7 +828,7 @@ fn an_npc_nothing_has_moved_is_where_the_plugin_placed_it() {
 fn a_greeting_that_only_takes_leave_is_said_to_the_guest_and_ends_the_talk() {
     // The greeting has the Goodbye flag: the host's own talk would open no conversation,
     // and a guest heard "nothing to say" for it. It hears the line, and the talk is over.
-    let f = fixture_with(info_flag::GOODBYE, false);
+    let f = fixture_opts(Opts { hello_flags: info_flag::GOODBYE, no_repair: true, ..Opts::default() });
     let (mut host, guest) = host_with_guest(&f, 100.0);
     let r = open(&mut host, guest, &[]);
     assert_eq!(r.lines, vec![(FormId(GREETING), FormId(I_HELLO))]);
@@ -906,7 +909,7 @@ fn the_trade_is_not_added_inside_a_lines_own_choices_and_goodbye_stays_last() {
 fn an_npc_with_no_line_for_the_guest_still_trades_with_it() {
     // The greeting is for whoever carries the key; the guest does not, so the host's own
     // game has no greeting for it. Without Party mode the guest is offered the trade.
-    let f = fixture_opts(Opts { trade: true, hello_needs_key: true, ..Opts::default() });
+    let f = fixture_opts(Opts { trade: true, hello_needs_key: true, no_repair: true, ..Opts::default() });
     let mut default_guest = game(&f, true);
     assert!(default_guest.start_dialogue(clerk(), None).is_ok());
     let (mut host, guest) = host_with_guest(&f, 100.0);
@@ -914,8 +917,8 @@ fn an_npc_with_no_line_for_the_guest_still_trades_with_it() {
     let offered = choices(&r);
     assert!(offered.contains(&FormId(I_TRADE)) && offered.contains(&FormId(I_BYE)), "{offered:?}");
     assert!(!offered.contains(&FormId(I_CHAT)), "no quest topics without a greeting: {offered:?}");
-    // A NPC with nothing to trade still has nothing to say.
-    let f = fixture_opts(Opts { hello_needs_key: true, ..Opts::default() });
+    // An NPC with nothing to trade or repair still has nothing to say.
+    let f = fixture_opts(Opts { hello_needs_key: true, no_repair: true, ..Opts::default() });
     let (mut host, guest) = host_with_guest(&f, 100.0);
     assert_eq!(open(&mut host, guest, &[]).then, Then::Refused(Refusal::NothingToSay));
 }
