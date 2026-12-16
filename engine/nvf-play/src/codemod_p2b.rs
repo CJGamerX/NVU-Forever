@@ -2437,6 +2437,12 @@ pub fn with_live_phase2b_queries<R>(
     f()
 }
 
+/// Whether spatial queries are lent on this thread now (#7915's tests).
+#[cfg(test)]
+pub(crate) fn live_phase2b_queries_lent() -> bool {
+    LIVE_P2B_QUERIES.with(|c| c.get().is_some())
+}
+
 fn with_lent_queries<R>(f: impl FnOnce(&dyn LivePhase2bQueries) -> R) -> Option<R> {
     LIVE_P2B_QUERIES.with(|c| {
         c.get().map(|ptr| {
