@@ -306,7 +306,10 @@
           "if": { "required": ["scripts"] },
           "then": {
             "required": ["runtime"],
-            "properties": { "runtime": { "enum": ["luau", "script-host"] } }
+            "properties": {
+              "runtime": { "enum": ["luau", "script-host"] },
+              "api": { "enum": ["0.1", "0.2", "0.3", "0.3.1"] }
+            }
           }
         },
         {

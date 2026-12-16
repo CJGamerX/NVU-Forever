@@ -611,10 +611,24 @@ fn push_rgba16f(out: &mut Vec<u8>, c: Vec3) {
 }
 
 fn cubemap_image(size: u32, mips: u32, data: Vec<u8>, label: &'static str) -> Image {
-    let mut img = Image::new(
-        Extent3d { width: size, height: size, depth_or_array_layers: 6 },
+    let max_mips = u32::BITS - size.leading_zeros();
+    assert!(
+        (1..=max_mips).contains(&mips),
+        "invalid cubemap extent or mip count"
+    );
+    // Image::new checks only the base level. Validate the full chain before attaching it.
+    assert_eq!(
+        data.len(),
+        cubemap_total_bytes(size, mips),
+        "cubemap byte count must match the complete mip chain"
+    );
+    let mut img = Image::new_uninit(
+        Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 6,
+        },
         TextureDimension::D2,
-        data,
         TextureFormat::Rgba16Float,
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );
@@ -623,13 +637,17 @@ fn cubemap_image(size: u32, mips: u32, data: Vec<u8>, label: &'static str) -> Im
         TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::STORAGE_BINDING;
     img.texture_descriptor.label = Some(label);
     img.data_order = TextureDataOrder::LayerMajor;
-    img.texture_view_descriptor = Some(TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..default() });
+    img.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::Cube),
+        ..default()
+    });
     img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
         mag_filter: ImageFilterMode::Linear,
         min_filter: ImageFilterMode::Linear,
         mipmap_filter: ImageFilterMode::Linear,
         ..ImageSamplerDescriptor::linear()
     });
+    img.data = Some(data);
     img
 }
 
@@ -1601,6 +1619,85 @@ mod tests {
             let decoded = f16_to_f32(f32_to_f16_bits(v));
             assert!((decoded - v).abs() <= v * 0.002 + 1e-4, "v={v} decoded={decoded}");
         }
+    }
+
+    fn assert_cubemap_image_layout(size: u32, face_bytes: usize, mip_starts: &[usize]) {
+        let mut data = vec![0; 6 * face_bytes];
+        let mips = mip_starts.len() as u32;
+        let ranges = (0..6).flat_map(|face| {
+            mip_starts.iter().enumerate().map(move |(mip, &start)| {
+                let end = mip_starts.get(mip + 1).copied().unwrap_or(face_bytes);
+                (
+                    face,
+                    mip,
+                    face * face_bytes + start..face * face_bytes + end,
+                )
+            })
+        });
+        for (face, mip, range) in ranges.clone() {
+            data[range].fill((1 + face * 5 + mip) as u8);
+        }
+        let image = cubemap_image(size, mips, data, "test_cubemap");
+        let desc = &image.texture_descriptor;
+        assert_eq!(desc.size.width, size);
+        assert_eq!(desc.size.height, size);
+        assert_eq!(desc.size.depth_or_array_layers, 6);
+        assert_eq!(desc.mip_level_count, mips);
+        assert_eq!(desc.sample_count, 1);
+        assert_eq!(desc.dimension, TextureDimension::D2);
+        assert_eq!(desc.format, TextureFormat::Rgba16Float);
+        assert_eq!(desc.label, Some("test_cubemap"));
+        assert_eq!(
+            desc.usage,
+            TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_DST
+                | TextureUsages::COPY_SRC
+                | TextureUsages::STORAGE_BINDING
+        );
+        assert_eq!(
+            image.asset_usage,
+            RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD
+        );
+        assert_eq!(
+            image.texture_view_descriptor.unwrap().dimension,
+            Some(TextureViewDimension::Cube)
+        );
+        assert_eq!(image.data_order, TextureDataOrder::LayerMajor);
+        let ImageSampler::Descriptor(sampler) = image.sampler else {
+            panic!("cubemap should have an explicit sampler");
+        };
+        assert!(matches!(sampler.mag_filter, ImageFilterMode::Linear));
+        assert!(matches!(sampler.min_filter, ImageFilterMode::Linear));
+        assert!(matches!(sampler.mipmap_filter, ImageFilterMode::Linear));
+
+        let data = image.data.unwrap();
+        assert_eq!(data.len(), 6 * face_bytes);
+        let mut uploads = cubemap_subresources(size, mips);
+        for (face, mip, range) in ranges {
+            let sub = uploads.next().unwrap();
+            assert_eq!((sub.face as usize, sub.mip as usize), (face, mip));
+            assert_eq!(sub.offset..sub.offset + sub.len, range);
+            let tag = (1 + face * 5 + mip) as u8;
+            assert!(data[range].iter().all(|&byte| byte == tag));
+        }
+        assert!(uploads.next().is_none());
+    }
+
+    #[test]
+    fn cubemap_image_keeps_single_mip_diffuse_data() {
+        assert_cubemap_image_layout(16, 2048, &[0]);
+    }
+
+    #[test]
+    fn cubemap_image_keeps_all_five_specular_mips_in_layer_order() {
+        // Expected bytes per face: 8192 + 2048 + 512 + 128 + 32.
+        assert_cubemap_image_layout(32, 10912, &[0, 8192, 10240, 10752, 10880]);
+    }
+
+    #[test]
+    #[should_panic(expected = "cubemap byte count must match the complete mip chain")]
+    fn cubemap_image_rejects_a_missing_tail_byte() {
+        cubemap_image(32, 5, vec![0; 65_471], "incomplete_test_cubemap");
     }
 
     #[test]

@@ -25,6 +25,7 @@ class SourceTemplate(unittest.TestCase):
         rules = {rule["if"]["required"][0]: rule["then"] for rule in release["allOf"] if "if" in rule}
         self.assertIn("runtime", rules["scripts"]["required"])
         self.assertEqual(rules["scripts"]["properties"]["runtime"]["enum"], ["luau", "script-host"])
+        self.assertEqual(rules["scripts"]["properties"]["api"]["enum"], list(generator.SCRIPT_APIS))
         self.assertEqual(rules["component"]["properties"]["runtime"]["enum"], ["wasm"])
 
     def test_the_schema_and_template_take_the_same_script_names(self):

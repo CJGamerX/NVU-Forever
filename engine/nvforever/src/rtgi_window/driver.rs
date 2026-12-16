@@ -53,6 +53,30 @@ const SAY_AGAIN: Duration = Duration::from_secs(10);
 const LAMP_SCAN: Duration = Duration::from_millis(500);
 /// Limit the entities visited by a periodic scan as well as the fixtures it keeps.
 const LAMP_CANDIDATES: usize = 16_384;
+/// Perceptual thresholds for fixture display colour drift before repacking the lamp grid.
+const LAMP_DISPLAY_ABS_STEP: f32 = 0.01;
+const LAMP_DISPLAY_REL_STEP: f32 = 0.02;
+
+fn lamp_component_equivalent(a: f32, b: f32) -> bool {
+    if !a.is_finite() || !b.is_finite() {
+        return a.to_bits() == b.to_bits();
+    }
+    if (a > 0.0) != (b > 0.0) {
+        return false;
+    }
+    (a - b).abs() <= LAMP_DISPLAY_ABS_STEP.max(LAMP_DISPLAY_REL_STEP * a.abs().max(b.abs()))
+}
+
+fn lamps_equivalent(a: &[LampSeen], b: &[LampSeen]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            let LampSeen { position, display, range, cone } = x;
+            *position == y.position
+                && *range == y.range
+                && *cone == y.cone
+                && display.iter().zip(y.display).all(|(&c, d)| lamp_component_equivalent(c, d))
+        })
+}
 
 /// Main world: the visit and its window.
 #[derive(Resource)]
@@ -126,7 +150,7 @@ impl LampScan {
     }
 
     fn changed(&mut self, rows: Vec<LampSeen>, mut light: LightState, origin: Vec3) -> bool {
-        if rows == self.rows {
+        if lamps_equivalent(&self.rows, &rows) {
             return false;
         }
         self.rows = rows;
@@ -328,7 +352,7 @@ pub(super) fn drive(mut commands: Commands, mut driver: ResMut<Driver>, frame: F
     let mut changed = None;
     if let Some((watch, bounds)) = d.scene.as_mut().filter(|_| !replace).and_then(|s| Some((s.sources.as_mut()?, s.gathered))) {
         if watch.due(now) {
-            match watch.poll(now, &capture, &collect::scope(streamer, bounds)) {
+            match watch.poll(now, &capture, &collect::scope(streamer, bounds), &d.source_budget) {
                 Ok(()) => {
                     changed = watch.decision(now, &d.source_budget);
                     if changed == Some(Refresh::Relight) {

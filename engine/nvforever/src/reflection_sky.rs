@@ -1224,6 +1224,11 @@ impl ReflectionSky {
         self.shown.as_ref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_shown_for_test(&mut self, fill: ShownFill) {
+        self.shown = Some(fill);
+    }
+
     /// The summary line (without its prefix).
     pub fn line(&self) -> String {
         match self.phase {
@@ -1386,12 +1391,52 @@ fn log_interior(state: &mut ReflectionSky, cell: Option<u32>, room: Option<&Room
 }
 
 /// The placed lights (lights.rs `SessionLight`, cell-owned) as the room reads them.
+#[allow(clippy::type_complexity)]
 type PlacedLights<'w, 's> = Query<
     'w,
     's,
-    (Entity, &'static GlobalTransform, Option<&'static PointLight>, Option<&'static SpotLight>, Option<&'static crate::lights::MovingLight>, Option<&'static InheritedVisibility>),
+    (
+        Entity,
+        &'static GlobalTransform,
+        Option<&'static PointLight>,
+        Option<&'static SpotLight>,
+        Option<&'static crate::lights::MovingLight>,
+        Option<&'static InheritedVisibility>,
+        Option<&'static crate::place_layers::PlaceLayered>,
+        Has<crate::place_layers::Retag>,
+    ),
     With<crate::lights::SessionLight>,
 >;
+
+/// The current place's lights and active seamless-doors slot (`place_layers.rs`): keeps
+/// staged-place lamps out of the reflection cube and room probes, and tells new room probes
+/// which slot to spawn on.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct PlaceLights<'w, 's> {
+    lights: PlacedLights<'w, 's>,
+    slots: Option<Res<'w, crate::place_layers::PlaceSlots>>,
+    parents: Query<'w, 's, &'static ChildOf>,
+    roots: Query<'w, 's, &'static crate::place_layers::PlaceRoot>,
+}
+
+impl PlaceLights<'_, '_> {
+    fn current_slot(&self) -> crate::place_layers::Slot {
+        self.slots.as_deref().map_or(crate::place_layers::Slot::A, |s| s.current)
+    }
+
+    fn lamps(&self) -> Vec<(u64, Lamp)> {
+        self.lights
+            .iter()
+            .filter(|(e, .., vis, placed, retag)| {
+                vis.is_none_or(|v| v.get())
+                    && self.slots.as_deref().is_none_or(|s| crate::place_layers::in_current_by_root(*e, *placed, *retag, s, &self.parents, &self.roots))
+            })
+            .filter_map(|(e, gt, point, spot, moving, ..)| {
+                lamp_of(gt.translation(), gt.forward().into(), point, spot, moving.map(|m| m.full)).map(|l| (e.to_bits(), l))
+            })
+            .collect()
+    }
+}
 
 type ReflectionCamera<'w, 's> = Query<
     'w,
@@ -1437,7 +1482,7 @@ pub fn produce(
     time: Res<Time<Real>>,
     rooms: Option<Res<crate::rooms::Rooms>>,
     mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
-    lights: PlacedLights,
+    lights: PlaceLights,
     tweaks: Option<Res<nvf_play::tweaks::TweakSettings>>,
     mut probes: Query<(Entity, &mut room_probes::RoomProbe)>,
     shown_room: Option<Res<ShownCaptureRoom>>,
@@ -1495,11 +1540,7 @@ pub fn produce(
     let started = Instant::now();
     state.last_check = Some(now);
     state.key = Some(key);
-    let lamps: Vec<(u64, Lamp)> = lights
-        .iter()
-        .filter(|(.., vis)| vis.is_none_or(|v| v.get()))
-        .filter_map(|(e, gt, point, spot, moving, _)| lamp_of(gt.translation(), gt.forward().into(), point, spot, moving.map(|m| m.full)).map(|l| (e.to_bits(), l)))
-        .collect();
+    let lamps = lights.lamps();
     let no_interior_fog = tweaks.as_ref().is_some_and(|t| t.no_interior_fog);
     // The rooms' probes (room_probes.rs): their own boxes and lamps, whichever room the eye
     // is in; under Scene not the bound capture's room.
@@ -1510,7 +1551,7 @@ pub fn produce(
         _ => (Vec::new(), None),
     };
     let fallback = DomeProfile::fallback();
-    room_probes::update(&mut state, &mut commands, &mut probes, light.as_ref(), &wanted, served, eye, &lamps, profile.as_deref().unwrap_or(&fallback));
+    room_probes::update(&mut state, &mut commands, &mut probes, light.as_ref(), &wanted, served, eye, &lamps, profile.as_deref().unwrap_or(&fallback), lights.current_slot());
     let surroundings = Surroundings { eye, cell, rooms: rooms.as_deref(), phys: phys.as_deref_mut(), lamps, no_interior_fog };
     let inputs = gather(&sky, sun.single().ok(), surroundings);
     let reason = state.last.as_ref()
@@ -1644,7 +1685,9 @@ impl Plugin for ReflectionSkyPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(ReflectionSky { scene: self.scene, ..ReflectionSky::new(self.row, self.authored) })
             .init_resource::<ShownCaptureRoom>()
-            .add_systems(Update, (produce.after(crate::sky::update_sky), room_probes::apply.after(produce)))
+            // After seamless doors' staging (world.rs), so a place it re-slots this frame is
+            // read with its root's new slot (`PlaceLights::lamps`, #8334).
+            .add_systems(Update, (produce.after(crate::sky::update_sky).after(crate::world::stage_events), room_probes::apply.after(produce)))
             .add_systems(Last, report);
     }
 }

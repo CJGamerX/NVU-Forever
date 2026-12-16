@@ -121,6 +121,9 @@ pub const FAMILY: u32 = 256;
 // 201: the voice lane, an unreliable kind 32 packet ([`crate::voice`]) beside the reliable
 // stream; an older host drops it as an unknown kind.
 
+/// Negotiated optional text chat lane (`engine/nvf-coop/features/coop-chat.wire`).
+pub const CHAT_FEATURE: u32 = features::CHAT;
+
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
 /// A peer that sends nothing for this long is lost (shown frozen, still in its slot).
@@ -667,12 +670,16 @@ pub mod more_flag {
     pub const SWIMMING: u8 = 1;
     /// In combat: the others cannot fast travel to this player.
     pub const COMBAT: u8 = 2;
-    /// Somewhere no one may fast travel to this player: in a conversation or a scene that
-    /// holds the controls, or with fast travel turned off by a script.
+    /// Somewhere no one may fast travel to this player: in a conversation, or with fast
+    /// travel turned off by a script.
     pub const NO_TRAVEL: u8 = 4;
     /// In a menu, the pause menu or a conversation: the shared world stops only while every
     /// player has this set.
     pub const IN_MENU: u8 = 8;
+    /// Behind a loading screen (a fast travel, a door): the others' copies of this player
+    /// are not in the place it was last seen in, so they are taken out of it at once, not
+    /// left standing there until the load is over.
+    pub const LOADING: u8 = 0x20;
     /// The player has the Meltdown perk: the host gives off the Meltdown explosion for this
     /// player's Energy Weapons kills (its stand-in actor holds no perks of its own).
     pub const MELTDOWN: u8 = 0x10;
@@ -691,6 +698,11 @@ impl PlayerState {
 
     pub fn has(&self, f: u8) -> bool {
         self.flags & f != 0
+    }
+
+    /// Behind a loading screen ([`more_flag::LOADING`]).
+    pub fn loading(&self) -> bool {
+        self.more & more_flag::LOADING != 0
     }
 
     pub fn worn(&self) -> &[u32] {
@@ -1861,6 +1873,18 @@ impl Session {
         agreed.is_some_and(|a| a.has(feature))
     }
 
+    /// Whether optional `feature` is active with peer `id`:
+    /// - Host: `id == 0` checks the host's own offer; guest `id` checks that guest's agreement.
+    /// - Guest: `id == 0` checks the host's agreement; other peer ids return `false`.
+    pub fn supports_peer(&self, id: u8, feature: u32) -> bool {
+        match &self.role {
+            Role::Host if id == 0 => self.offer.has(feature),
+            Role::Host => self.peers.iter().find(|p| p.id == id).and_then(|p| p.agreed.as_ref()).is_some_and(|a| a.has(feature)),
+            Role::Guest { .. } if id == 0 => self.host_agreement.as_ref().is_some_and(|a| a.has(feature)),
+            Role::Guest { .. } => false,
+        }
+    }
+
     fn sock_send(&self, msg: &Msg, to: SocketAddr) {
         if !self.is_host() && self.host_agreement.is_none() {
             return;
@@ -2698,6 +2722,11 @@ impl Link {
 
     pub fn id(&self) -> Option<u8> {
         self.with(|s| s.id())
+    }
+
+    /// [`Session::supports_peer`].
+    pub fn supports_peer(&self, id: u8, feature: u32) -> bool {
+        self.with(|s| s.supports_peer(id, feature))
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -3590,6 +3619,18 @@ mod tests {
     mod negotiation;
     use crate::seam::memory::{pair, Hub};
     use crate::seam::SharedSecret;
+
+    /// Every `more_flag` bit is its own single bit; two features sharing one would read as each other.
+    #[test]
+    fn more_flag_bits_are_pairwise_distinct() {
+        let bits = [more_flag::SWIMMING, more_flag::COMBAT, more_flag::NO_TRAVEL, more_flag::IN_MENU, more_flag::LOADING, more_flag::MELTDOWN];
+        let mut seen = 0u8;
+        for b in bits {
+            assert_eq!(b.count_ones(), 1, "{b:#x} is not a single bit");
+            assert_eq!(seen & b, 0, "{b:#x} is used twice");
+            seen |= b;
+        }
+    }
 
     /// The three copies of one door, unlock or revive are taken once; the other way, or
     /// the same again after the window, is new.
