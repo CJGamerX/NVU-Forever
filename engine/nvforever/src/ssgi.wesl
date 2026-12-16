@@ -171,7 +171,7 @@ fn emitter_light(t: vec2<f32>) -> vec3<f32> {
     if abs(s.a - SCREEN_MARK) < 0.05 {
         return vec3(0.0);
     }
-    let safe_l = select(vec3(0.0), max(s.rgb, vec3(0.0)), s.rgb == s.rgb);
+    let safe_l = select(vec3(0.0), min(max(s.rgb, vec3(0.0)), vec3(65504.0)), (s.rgb >= vec3(0.0)) & (s.rgb < vec3(65505.0)));
     let lum = dot(safe_l, vec3(0.2126, 0.7152, 0.0722));
     return safe_l / (1.0 + 0.30 * lum);
 }

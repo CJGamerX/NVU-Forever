@@ -700,8 +700,12 @@ fn clear_from_lift(start: vec3<f32>, l: f32, to: vec3<f32>) -> bool {
 // lift of 0.2 at most (100,000, the corners' limit) the window starts by 2e5, before FAR; a `near` past FAR, for
 // looking into differences, traces nothing rather than a window that starts past its end. The solver has no FAR there.
 fn clear_towards_from_lift(start: vec3<f32>, l: f32, toward: vec3<f32>) -> bool {
-    let begin = past_half_lift(l, max(length(toward), 1e-6));
-    if begin > FAR {
+    let len = length(toward);
+    if !(len > 0.99 && len < 1.01) {
+        return true;
+    }
+    let begin = past_half_lift(l, len);
+    if !(begin <= FAR) {
         return true;
     }
     return clear_window(start, toward, begin, FAR);

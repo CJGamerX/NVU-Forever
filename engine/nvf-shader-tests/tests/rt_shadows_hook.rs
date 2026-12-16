@@ -173,6 +173,7 @@ fn indoor_contact_ao_modes_use_the_supported_estimate() {
         ("1,0,0", 0.75, 0.0, 0.0, 1.0, [0.75; 3]),
         ("0,1,0", 0.75, 0.5, 1.0, 0.0, [0.75; 3]),
         ("0,0,0", 0.75, 0.5, 1.0, 0.0, [0.75; 3]),
+        ("1e16,0,0", 0.75, 0.5, 1.0, 0.0, [0.75; 3]),
         // Three quarters of the way through the Hermite fade: strength = 5/32.
         ("sqrt(1.0 - 0.7875 * 0.7875),0.7875,0", 0.5, 0.0, 1.0, 0.15625, [0.578125, 0.5, 0.5]),
     ] {
@@ -196,6 +197,16 @@ fn indoor_contact_ao_modes_use_the_supported_estimate() {
             contact.replace("multibounced", "coloured"), blend.replace("estimate", replace), blend.replace("estimate", darker));
         naga::front::wgsl::parse_str(&wgsl).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&wgsl)));
     }
+}
+
+#[test]
+fn contact_and_rtgi_side_guard_non_finite_normals_and_rays() {
+    assert!(RT_SHADER.contains("if !(dir2 > 1e-12 && dir2 < 1e30 && reach > 0.15 && reach < 1e6 && all(abs(origin) < vec3<f32>(1e15)))"));
+    assert!(RT_SHADER.contains("if !(dot(n, n) >= 1e-8 && dot(n, n) < 1e30) { return 0.0; }"));
+    assert!(RT_SHADER.contains("if !(strength > 0.0) { return 1.0; }"));
+    assert!(RT_SHADER.contains("if !(strength > 0.0 && nvf_half_coverage > 0.0) { return screen; }"));
+    let rtgi = include_str!("../../nvforever/src/rtgi_volume.wesl");
+    assert!(rtgi.contains("face2 > 1e-30 && face2 < 1e30"));
 }
 
 #[test]
