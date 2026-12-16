@@ -183,24 +183,18 @@ pub const GLANCE_SHIFT: Vec2 = Vec2::new(-6.3, -1.9);
 // 11 units ahead (e2 log) gives C.xz = (216-480,270-345) * 11 * tan(vfov/2) / 270.
 const GLANCE_CENTRE: Vec3 = Vec3::new(-6.2, 11.0, -1.75);
 
-// Scale the whole posed arm about C: r*(k*arm + shift) + (1-r)*C.
-// Thus the new shift is shift + (r-1)*(shift-C), including depth in drive_body.
-// Scaling only x,z changes the screen normal before the eye-facing turn.
-// The tanh argument increases throughout 0.7..1.5 (slope 2.8 + 2.4*delta).
-// Its endpoints give about -20% and +30% without oversizing the fist.
-// Translate C by (110,-75) pixels per unit gain, equivalent to growing
-// about (106,420). Left = 40 - 66*gain, bottom = 450 + 30*gain, leaving
-// clearance even at maximum growth. Convert pixels to view units at C.
+// Scale the posed arm about the fixed lower-left anchor A at (106,420) in 960x540.
+// A + r*(k*arm + shift - A) gives shift + (r-1)*(shift - A) for the new shift.
+// The anchor and shift share the same FOV correction. glance_turn scales depth
+// about 11 by the same ratio to preserve the normal before the eye-facing turn.
 fn glance_frame(size: f32, vfov: f32) -> (f32, Vec2) {
     use nvf_play::pipboy::glance::{first_person_frame, fov_share, tuned_vfov};
-    let (size, shift) = first_person_frame(1.0, GLANCE_SHIFT, size, vfov);
-    let delta = size - 1.0;
-    let gain = 0.32 * (delta * (2.8 + 1.2 * delta)).tanh();
-    let scale = GLANCE_SCALE * (1.0 + gain);
+    let (scale, shift) = first_person_frame(GLANCE_SCALE, GLANCE_SHIFT, size, vfov);
+    let ratio = scale / GLANCE_SCALE;
     let centre = Vec2::new(GLANCE_CENTRE.x, GLANCE_CENTRE.z);
     let units_per_pixel = GLANCE_CENTRE.y * (tuned_vfov() / 2.0).tan() / 270.0;
-    let travel = Vec2::new(110.0, 75.0) * units_per_pixel;
-    (scale, shift + gain * (GLANCE_SHIFT - centre + travel) * fov_share(vfov))
+    let anchor = centre + Vec2::new(106.0 - 216.0, 345.0 - 420.0) * units_per_pixel;
+    (scale, shift + (ratio - 1.0) * (shift - anchor * fov_share(vfov)))
 }
 
 fn glance_turn(face: nvf_play::pipboy::glance::GlanceFace, scale: f32, shift: Vec2, ease: f32) -> (Quat, Vec3, f32) {
@@ -7552,47 +7546,42 @@ mod tests {
     }
 
     #[test]
-    fn the_glance_moves_the_screen_centre_and_clears_the_compass() {
+    fn the_glance_keeps_its_lower_left_anchor_and_clears_the_compass() {
         use nvf_play::pipboy::glance::{tuned_vfov, GlanceFace};
         let v = tuned_vfov();
         let mag = arms_magnification(v, GLANCE_FOV);
         let focal = 270.0 / (v / 2.0).tan();
-        let project = |p: Vec3| Vec2::new(480.0, 270.0) + Vec2::new(p.x, -p.z) * (focal / p.y);
-        // e2 at 8s: screen (216,345), casing x=40..330, y=267..450.
-        let c = Vec3::new(-264.0 * 11.0 / focal, 11.0, -75.0 * 11.0 / focal);
-        let face = GlanceFace { centre: c.to_array(), yaw: 32_f32.to_radians(), pitch: 8_f32.to_radians(), lag: 0.0 };
+        let c = GLANCE_CENTRE;
+        // Measure offsets from the logged centre (216,345) since c is rounded.
+        let pixels = |delta: Vec3| Vec2::new(delta.x, -delta.z) * (focal / c.y);
+        let anchor = Vec2::new(c.x, c.z) + Vec2::new(-110.0, -75.0) * (c.y / focal);
         let k0 = mag * GLANCE_SCALE;
         let arm = (c - Vec3::new(GLANCE_SHIFT.x, 0.0, GLANCE_SHIFT.y)) / Vec3::new(k0, 1.0, k0);
-        let expected = Quat::from_rotation_z(face.yaw) * Quat::from_rotation_x(face.pitch);
-        assert!((glance_frame(0.7, v).0 / GLANCE_SCALE - 0.8).abs() < 0.01);
-        assert!((glance_frame(1.5, v).0 / GLANCE_SCALE - 1.3).abs() < 0.01);
-        let mut last = 0.0;
+        let yaw = 32_f32.to_radians();
+        let pitch = 8_f32.to_radians();
+        let expected = Quat::from_rotation_z(yaw) * Quat::from_rotation_x(pitch);
         for step in 70..=150 {
             let size = step as f32 / 100.0;
             let (scale, shift) = glance_frame(size, v);
-            assert!(scale > last, "size {size}");
-            last = scale;
+            assert_eq!(scale, GLANCE_SCALE * size);
+            assert!((shift - anchor).distance(size * (GLANCE_SHIFT - anchor)) < 1e-5, "size {size}");
+
             let k = mag * scale;
-            let gain = k / k0 - 1.0;
-            let target = project(c) + Vec2::new(110.0, -75.0) * gain;
-            let moved = c + Vec3::new(110.0, 0.0, 75.0) * (gain * c.y / focal);
-            // Check both the original pivot and the next measured centre.
-            for pivot in [c, moved] {
-                let measured = GlanceFace { centre: pivot.to_array(), ..face };
-                let (turn, offset, depth) = glance_turn(measured, scale, shift, 1.0);
-                let middle = turn * (arm * Vec3::new(k, depth, k)) + offset;
-                let pixel = project(middle);
-                assert!(turn.dot(expected) > 0.99999);
-                assert!((k / k0 - depth).abs() < 1e-5, "preserve the normal before turning");
-                let ratio = k / k0 * c.y / middle.y;
-                let min = pixel - Vec2::new(176.0, 78.0) * ratio;
-                let max = pixel + Vec2::new(114.0, 105.0) * ratio;
-                assert!(min.x >= 8.0 && min.y >= 0.0 && max.x <= 960.0 && max.y <= 466.0,
-                    "size {size}: {min}..{max}");
-                if pivot == moved {
-                    assert!(pixel.distance(target) < 1.0);
-                }
-            }
+            let pivot = c + Vec3::new(c.x - anchor.x, 0.0, c.z - anchor.y) * (size - 1.0);
+            let face = GlanceFace { centre: pivot.to_array(), yaw, pitch, lag: 0.0 };
+            let (turn, offset, depth) = glance_turn(face, scale, shift, 1.0);
+            let middle = turn * (arm * Vec3::new(k, depth, k)) + offset;
+            assert!(turn.dot(expected) > 0.99999);
+            assert!((k / k0 - depth).abs() < 1e-5, "preserve the normal before turning");
+            assert!(middle.distance(pivot) < 1e-5, "size {size}");
+
+            // Default casing x=40..330, y=267..450.
+            let pixel = Vec2::new(216.0, 345.0) + pixels(middle - c);
+            let ratio = k / k0 * c.y / middle.y;
+            let min = pixel - Vec2::new(176.0, 78.0) * ratio;
+            let max = pixel + Vec2::new(114.0, 105.0) * ratio;
+            assert!(min.x >= 0.0 && min.y >= 0.0 && max.x <= 960.0 && max.y <= 466.0,
+                "size {size}: {min}..{max}");
         }
     }
 
