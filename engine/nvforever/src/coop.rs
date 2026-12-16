@@ -248,6 +248,26 @@ fn carry_join(code: &str, password: &str) {
     std::env::set_var(SYNC_ENV, "1");
 }
 
+/// What a join from the main menu does this frame (pure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuJoin {
+    /// No such join, or the host has not answered yet.
+    Wait,
+    /// The host welcomed this game: its save loads now.
+    Load,
+    /// The join failed or was called off: no save loads, the Join screen says why.
+    Forget,
+}
+
+/// A join from the main menu (`pending`): its save loads only once the host welcomed it.
+fn menu_join_step(pending: bool, joining: &Joining) -> MenuJoin {
+    match (pending, joining) {
+        (false, _) | (true, Joining::Finding) => MenuJoin::Wait,
+        (true, Joining::Found) => MenuJoin::Load,
+        (true, Joining::Idle | Joining::Failed(_)) => MenuJoin::Forget,
+    }
+}
+
 /// The join a load carried to this run ([`carry_join`]), taken out of the environment so
 /// a later run does not join again by itself: the code, and the password.
 fn carried_join() -> Option<(String, String)> {
@@ -351,6 +371,9 @@ pub(crate) struct Coop {
     /// [`tell_failed_join`]).
     untold_failure: Option<String>,
     finding_since: Option<f32>,
+    /// A join from the main menu: the save that loads once the host welcomes this game,
+    /// and the lobby's code and password the load carries ([`menu_join_step`]).
+    load_on_welcome: Option<(std::path::PathBuf, String, String)>,
     /// The host's checks were given the load order and the world's rules.
     forms_set: bool,
     /// The host's checks on shared progress are on its link ([`host_progress_rules`]).
@@ -520,6 +543,7 @@ impl Coop {
             joining: Joining::Idle,
             untold_failure: None,
             finding_since: None,
+            load_on_welcome: None,
             forms_set: false,
             rules_set: false,
             state_logged: BTreeMap::new(),
@@ -1433,13 +1457,18 @@ fn lobby(
             LobbyRequest::Find { .. } if !switch.on => info!("co-op: the Co-op switch is off: not joining"),
             LobbyRequest::Find { .. } if coop.is_host() => info!("co-op: close your own lobby to join another"),
             // From the main menu there is no world to join in: the newest save is loaded
-            // and its run joins (#5019); with no save, there is no character to bring.
+            // and its run joins (#5019); with no save, there is no character to bring. The
+            // host answers first: the save loads only once it welcomed this game, and a join
+            // it turns away stays on the Join screen with the reason (#7278, [`menu_join_step`]).
             LobbyRequest::Find { code, password } if at_main_menu(main_menu.as_deref()) => match main_menu.as_deref().and_then(|m| m.newest()) {
                 Some(save) => {
-                    info!("co-op: joining {code} from the main menu: loading {} first", save.display());
-                    carry_join(code, password);
-                    coop.joining = Joining::Finding;
-                    loads.write(nvf_play::save::LoadRequest { path: save.to_path_buf() });
+                    info!("co-op: joining {code} from the main menu: {} loads once the host lets this game in", save.display());
+                    coop.join_password = password.clone();
+                    coop.stop_joining();
+                    coop.start_joining(code);
+                    if coop.joining == Joining::Finding {
+                        coop.load_on_welcome = Some((save.to_path_buf(), code.clone(), password.clone()));
+                    }
                 }
                 None => coop.fail("Joining needs a character: start a New Game, then join from the pause menu's Co-op."),
             },
@@ -1509,6 +1538,23 @@ fn lobby(
             coop.link = None;
             coop.control = None;
             coop.fail(tr("No answer from the host: check the code, and that their lobby is open."));
+        }
+    }
+    match menu_join_step(coop.load_on_welcome.is_some(), &coop.joining) {
+        MenuJoin::Wait => {}
+        MenuJoin::Forget => coop.load_on_welcome = None,
+        MenuJoin::Load => {
+            if let Some((save, code, password)) = coop.load_on_welcome.take() {
+                // The load restarts the game and the link does not go across ([`carry_join`]):
+                // this one says goodbye, and the save's run joins again.
+                info!("co-op: the host let this game in: loading {} to join with", save.display());
+                coop.link = None;
+                coop.control = None;
+                carry_join(&code, &password);
+                coop.joining = Joining::Finding;
+                coop.finding_since = None;
+                loads.write(nvf_play::save::LoadRequest { path: save });
+            }
         }
     }
     let hosting = hosting_of(coop);
@@ -5552,6 +5598,45 @@ mod tests {
         assert!(reach.is_ok());
         assert!(coop.link.as_ref().is_some_and(Link::is_host), "{:?}", coop.note);
         assert!(!coop.online_pending && coop.reaching.is_some(), "LAN only: an address code");
+    }
+
+    /// A join from the main menu loads its save only once the host welcomed it.
+    #[test]
+    fn a_menu_join_loads_only_when_welcomed() {
+        assert_eq!(menu_join_step(true, &Joining::Finding), MenuJoin::Wait);
+        assert_eq!(menu_join_step(true, &Joining::Found), MenuJoin::Load);
+        assert_eq!(menu_join_step(true, &Joining::Idle), MenuJoin::Forget);
+        assert_eq!(menu_join_step(true, &Joining::Failed("x".into())), MenuJoin::Forget);
+        for j in [Joining::Idle, Joining::Finding, Joining::Found, Joining::Failed("x".into())] {
+            assert_eq!(menu_join_step(false, &j), MenuJoin::Wait);
+        }
+    }
+
+    /// Each way a join from the main menu fails: no save loads, and the Join screen says
+    /// what to fix.
+    #[test]
+    fn a_failed_menu_join_loads_nothing_and_says_why() {
+        let mut app = App::new();
+        app.add_plugins(CoopPlugin(Config { host: None, join: None, name: "Courier".into() }));
+        let mut coop = app.world_mut().resource_mut::<Coop>();
+        let pending = || Some((std::path::PathBuf::from("a.fos"), "code".to_string(), String::new()));
+        coop.load_on_welcome = pending();
+        coop.start_joining("anything");
+        assert_eq!(coop.joining, Joining::Failed("That is not a lobby code: check it with the host.".into()));
+        assert_eq!(menu_join_step(coop.load_on_welcome.is_some(), &coop.joining), MenuJoin::Forget);
+        for why in [
+            "The host runs a different load order: both games need the same plugins in the same order.",
+            "Wrong password for this lobby.",
+            "The host's lobby is full.",
+            "The host turned your request to join away.",
+            "No answer from the host: check the code, and that their lobby is open.",
+        ] {
+            coop.load_on_welcome = pending();
+            coop.joining = Joining::Finding;
+            connect::online_event(&mut coop, nvf_coop::online::OnlineEvent::Failed(why.into()), &mut Vec::new());
+            assert_eq!(coop.joining, Joining::Failed(why.into()));
+            assert_eq!(menu_join_step(coop.load_on_welcome.is_some(), &coop.joining), MenuJoin::Forget, "{why}");
+        }
     }
 
     /// #6312: a join a load restarted, refused by the host (another version) while the
