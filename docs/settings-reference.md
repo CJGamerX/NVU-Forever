@@ -2014,8 +2014,12 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
   edges by a fixed width. A point light's maps are in two sizes on Quality: the 8 lights
   nearest the camera take 1024², the rest 512²; a light changes size as you move, drawn anew
   in that frame. On Performance all are 512² (1024² with Shadow resolution 4096). The video
-  memory is logged at the start (`light shadows: … cast`): about 0.7 GB with 28 lights on
-  Quality. Under a loading screen every casting
+  memory is logged at the start (`light shadows: … cast`): about 0.25-0.3 GB on Performance
+  and 0.6-0.9 GB on Quality, the static shadow cache included [observed: #8276, Novac and
+  Lucky 38 at night]. The pools never grow past the mode's lights: lamps fading out give
+  their maps up to those arriving. When the game's GPU memory nears its budget, no more
+  lamps cast than the room left fits, and if it stays over the budget the row is lowered
+  (Quality to Performance, then Off) before the anti-aliasing (#8276). Under a loading screen every casting
   light's maps are drawn before play, those in view first, within 3 seconds. The flashlight
   casts as before.
   A lamp's shadow weighs 1.1: where a lamp is blocked in full the place loses that lamp's
