@@ -407,6 +407,7 @@ fn the_reflection_pass_composes() {
     for defs in [&[][..], &["FILTER"][..], &["MULTISAMPLED"][..], &["MULTISAMPLED", "FILTER"][..]] {
         let pass = compiler.compile("nvforever/surface_reflections.wesl", defs);
         assert!(!has_mask(&pass, "trace_view"), "{defs:?}: the view's trace writes one sample");
+        assert!(has_function(&pass, "opaque_picture"), "{defs:?}: opaque_picture composed");
     }
     let view = compiler.compile("nvforever/surface_reflections_view.wesl", &[]);
     assert!(view.module.entry_points.iter().any(|e| e.name == "view" && e.stage == naga::ShaderStage::Fragment));
@@ -415,6 +416,15 @@ fn the_reflection_pass_composes() {
     assert!(check.module.entry_points.iter().any(|e| e.name == "check" && e.stage == naga::ShaderStage::Compute));
     let downsample = compiler.compile("nvforever/surface_reflections_downsample.wesl", &[]);
     assert!(downsample.module.entry_points.iter().any(|e| e.name == "downsample" && e.stage == naga::ShaderStage::Fragment));
+    assert!(has_function(&downsample, "axis_weights"), "odd-aware downsample helper composed");
+    assert_eq!(sampled_2d(&downsample), 1, "downsample keeps its source texture binding");
+    let downsample_samplers = downsample
+        .module
+        .global_variables
+        .iter()
+        .filter(|(_, v)| matches!(downsample.module.types[v.ty].inner, naga::TypeInner::Sampler { .. }))
+        .count();
+    assert_eq!(downsample_samplers, 1, "downsample keeps its sampler binding for the even fast path");
 }
 
 /// The production local is a plain `var out: FragmentOutput;`: no value of its own, so each
