@@ -447,6 +447,8 @@ fn drive_devtools_toggle_system(
     mut state: ResMut<CodemodDevToolsState>,
     mut panel: ResMut<crate::tool_panel::ToolPanel>,
     phase3g: Option<Res<Phase3gBridge>>,
+    console: Option<Res<nvf_play::console::Console>>,
+    egui_input: Option<Res<bevy_egui::input::EguiWantsInput>>,
 ) {
     // Apply --codemod-dev-open / NVF_CODEMOD_DEV_OPEN once at startup.
     if config.auto_open && !state.auto_applied {
@@ -469,8 +471,11 @@ fn drive_devtools_toggle_system(
             .as_deref()
             .is_some_and(|bindings| !bindings.all().any(|(_, binding)| binding.key == Some(key)))
     };
+    // [design] A key typed into the console or a text field is not the refresh key.
+    let typing = console.is_some_and(|console| console.open)
+        || egui_input.is_some_and(|egui| egui.wants_keyboard_input());
     if let Some(key) = launch.as_deref().and_then(Launch::refresh_key) {
-        if keys.just_pressed(key) && unbound(key) {
+        if keys.just_pressed(key) && unbound(key) && !typing {
             state.pending_actions.push(PendingAction::Refresh);
         }
     }
@@ -554,9 +559,11 @@ fn run_refresh(
     }
     let summary = format!("refreshed, {} mod(s) running", done.loaded.len());
     log(DevLogLevel::Reload, "refresh", format!("{summary}: {}", done.loaded.join(", ")));
-    state.last_reload_banner = Some(match done.failed.first() {
-        Some((id, _)) => (false, format!("{summary}, {} failed (first: {id})", done.failed.len())),
-        None => (true, summary),
+    state.last_reload_banner = Some(if done.failed.is_empty() {
+        (true, summary)
+    } else {
+        let ids: Vec<_> = done.failed.iter().map(|(id, _)| id.as_str()).collect();
+        (false, format!("{summary}; did not start: {}", ids.join(", ")))
     });
 }
 
@@ -571,6 +578,8 @@ fn poll_hot_reload_and_actions_system(
     mut targets: RefreshTargets,
 ) {
     let (Some(script), Some(sim)) = (script.as_deref_mut(), sim.as_deref_mut()) else {
+        // A refresh pressed with no game loaded is dropped, not kept for the next one.
+        state.pending_actions.retain(|action| !matches!(action, PendingAction::Refresh));
         return;
     };
 
@@ -1631,7 +1640,7 @@ mod tests {
 
     #[test]
     fn the_refresh_key_queues_a_refresh_unless_a_game_control_has_it() {
-        let (mut app, _temp) = refresh_app("RefreshKey=F6\n");
+        let (mut app, _temp) = refresh_app("Refresh_Key=F6\n");
         bind_refresh_key(&mut app, KeyCode::F7);
         assert_eq!(refreshes_queued(&app), 0);
         bind_refresh_key(&mut app, KeyCode::F6);
@@ -1641,6 +1650,72 @@ mod tests {
             .rebind(Control::QuickLoad, Input::Key(KeyCode::F6));
         bind_refresh_key(&mut app, KeyCode::F6);
         assert_eq!(refreshes_queued(&app), 1);
+    }
+
+    #[test]
+    fn the_refresh_key_does_nothing_while_the_console_is_open() {
+        let (mut app, _temp) = refresh_app("Refresh_Key=F6\n");
+        app.init_resource::<nvf_play::console::Console>();
+        app.world_mut().resource_mut::<nvf_play::console::Console>().open = true;
+        bind_refresh_key(&mut app, KeyCode::F6);
+        assert_eq!(refreshes_queued(&app), 0);
+        // F8 keeps its behaviour.
+        bind_refresh_key(&mut app, DEVTOOLS_KEY);
+        assert!(app.world().resource::<CodemodDevToolsState>().open);
+        app.world_mut().resource_mut::<nvf_play::console::Console>().open = false;
+        bind_refresh_key(&mut app, KeyCode::F6);
+        assert_eq!(refreshes_queued(&app), 1);
+    }
+
+    #[test]
+    fn the_refresh_key_does_nothing_while_a_text_field_wants_the_keyboard() {
+        use bevy_egui::input::{write_egui_wants_input_system, EguiWantsInput};
+        let (mut app, _temp) = refresh_app("Refresh_Key=F6\n");
+        let mut context = bevy_egui::EguiContext::default();
+        let ctx = context.get_mut().clone();
+        let mut text = String::new();
+        for _ in 0..2 {
+            ctx.run_ui(Default::default(), |ui| {
+                ui.text_edit_singleline(&mut text).request_focus();
+            })
+            .drop_without_applying_deltas();
+        }
+        app.world_mut().spawn(context);
+        app.init_resource::<EguiWantsInput>();
+        app.world_mut().run_system_once(write_egui_wants_input_system).unwrap();
+        assert!(app.world().resource::<EguiWantsInput>().wants_keyboard_input());
+        bind_refresh_key(&mut app, KeyCode::F6);
+        assert_eq!(refreshes_queued(&app), 0);
+        bind_refresh_key(&mut app, DEVTOOLS_KEY);
+        assert!(app.world().resource::<CodemodDevToolsState>().open);
+    }
+
+    #[test]
+    fn a_refresh_press_without_a_loaded_game_is_dropped() {
+        let (mut app, _temp) = refresh_app("");
+        app.init_resource::<CodemodDevWatcher>();
+        let sim = app.world_mut().remove_resource::<SimState>().unwrap();
+        app.world_mut().resource_mut::<CodemodDevToolsState>().pending_actions.push(PendingAction::Refresh);
+        app.world_mut().run_system_once(poll_hot_reload_and_actions_system).unwrap();
+        assert_eq!(refreshes_queued(&app), 0);
+        app.insert_resource(sim);
+    }
+
+    #[test]
+    fn the_status_line_names_every_mod_that_did_not_start() {
+        let (mut app, _temp) = refresh_app("bravo=1\ncharlie=1\n");
+        let home = _temp.path();
+        for id in ["bravo", "charlie"] {
+            std::fs::create_dir_all(home.join("codemods").join(id)).unwrap();
+        }
+        app.init_resource::<CodemodDevWatcher>();
+        app.world_mut().resource_mut::<CodemodDevToolsState>().pending_actions.push(PendingAction::Refresh);
+        app.world_mut().run_system_once(poll_hot_reload_and_actions_system).unwrap();
+        let (ok, banner) = app.world().resource::<CodemodDevToolsState>().last_reload_banner.clone().unwrap();
+        assert!(!ok, "{banner}");
+        for id in ["alpha", "bravo", "charlie"] {
+            assert!(banner.contains(id), "{banner}");
+        }
     }
 
     #[test]
@@ -1684,7 +1759,7 @@ mod tests {
 
     #[test]
     fn file_reload_off_stops_the_watcher() {
-        for (rows, watched) in [("", 1), ("FileReload=0\n", 0)] {
+        for (rows, watched) in [("", 1), ("File_Reload=0\n", 0)] {
             let (mut app, _temp) = refresh_app(rows);
             app.world_mut().resource_mut::<CodemodDevToolsState>().pending_actions.push(PendingAction::Refresh);
             for _ in 0..2 {

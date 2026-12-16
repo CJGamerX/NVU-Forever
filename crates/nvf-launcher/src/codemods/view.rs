@@ -37,6 +37,8 @@ struct DeveloperPopup {
     first: bool,
     /// Waiting for the key to set.
     listening: bool,
+    /// F8, the panel's own key, was just pressed for it.
+    refused_f8: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +112,7 @@ impl Browser {
             draft: self.developer.clone(),
             first,
             listening: false,
+            refused_f8: false,
         });
     }
 
@@ -173,6 +176,10 @@ impl Browser {
             });
             match pressed.map(|key| (key, developer::key_name(key))) {
                 Some((egui::Key::Escape, _)) => popup.listening = false,
+                Some((egui::Key::F8, _)) => {
+                    popup.listening = false;
+                    popup.refused_f8 = true;
+                }
                 Some((_, Some(name))) => {
                     popup.draft.key = name.to_owned();
                     popup.listening = false;
@@ -194,6 +201,7 @@ impl Browser {
                 };
                 if ui.button(shown).clicked() {
                     popup.listening = true;
+                    popup.refused_f8 = false;
                 }
                 if ui
                     .add_enabled(!popup.draft.key.is_empty(), egui::Button::new("Clear"))
@@ -202,6 +210,9 @@ impl Browser {
                     popup.draft.key.clear();
                 }
             });
+            if popup.refused_f8 {
+                ui.colored_label(theme::p().gold, "F8 opens the panel, so it cannot be the refresh key.");
+            }
             if let Some(control) = developer::control_using(ini, &popup.draft.key) {
                 ui.colored_label(
                     theme::p().gold,
@@ -211,7 +222,7 @@ impl Browser {
             ui.checkbox(&mut popup.draft.file_reload, "Reload when files change");
             ui.colored_label(
                 theme::p().gold,
-                "Refreshed mods don't ask for permissions again. Use developer mode only with mods you trust.",
+                "A refresh restarts all code mods: saved storage is kept, what they made while running (quests, markers, orders) goes. Refreshed mods don't ask for permissions again. Use developer mode only with mods you trust.",
             );
             ui.label(
                 "Changes made in the launcher apply in a running game with \"Refresh code mods\" (F8) or your refresh key.",

@@ -66,9 +66,10 @@ pub(crate) fn write(home: &EngineHome, options: &Options) -> Result<(), String> 
     install::edit_switches(home, |ini| options.edit(ini))
 }
 
-/// What the launcher's Play adds to the game's arguments.
-pub(crate) fn launch_args(home: &EngineHome) -> Vec<String> {
-    if read(home).is_ok_and(|options| options.mode) {
+/// What the launcher's Play adds to the game's arguments. `shown`: the Code Mods page, where
+/// developer mode can be turned off, is there.
+pub(crate) fn launch_args(home: &EngineHome, shown: bool) -> Vec<String> {
+    if shown && read(home).is_ok_and(|options| options.mode) {
         vec!["--codemod-dev".into()]
     } else {
         Vec::new()
@@ -150,7 +151,7 @@ mod tests {
         let (_temp, home) = temp_home();
         assert_eq!(read(&home).unwrap(), Options::default());
         assert!(!Options::default().mode && Options::default().file_reload);
-        assert!(launch_args(&home).is_empty());
+        assert!(launch_args(&home, true).is_empty());
     }
 
     #[test]
@@ -167,13 +168,44 @@ mod tests {
         };
         write(&home, &options).unwrap();
         assert_eq!(read(&home).unwrap(), options);
-        assert_eq!(launch_args(&home), ["--codemod-dev"]);
+        assert_eq!(launch_args(&home, true), ["--codemod-dev"]);
+        // With the Code Mods page hidden there is no box to turn it off with.
+        assert!(launch_args(&home, false).is_empty());
         let text = std::fs::read_to_string(&ini).unwrap();
         assert!(text.contains("test-mod=1\n") && text.contains("test-mod=events\n"), "{text}");
         // None of the rows can be taken for a mod ID.
         for (key, _) in ini_pairs(&text, "CodeMods") {
             assert_eq!(super::super::valid_id(&key), key == "test-mod", "{key}");
         }
+    }
+
+    #[test]
+    fn a_mods_own_row_and_the_developer_rows_stay_apart() {
+        for key in [rows::DEVELOPER_MODE, rows::NOTICE_SEEN, rows::REFRESH_KEY, rows::FILE_RELOAD] {
+            assert!(!super::super::valid_id(key), "{key}");
+            assert!(!super::super::valid_id(&key.to_ascii_lowercase()), "{key}");
+        }
+        let (_temp, home) = temp_home();
+        let ini = home.root.join("codemods.ini");
+        let ids = ["developermode", "developernoticeseen", "refreshkey", "filereload"];
+        let mods: String = ids.iter().map(|id| format!("{id}=1\n")).collect();
+        std::fs::write(&ini, format!("[CodeMods]\n{mods}")).unwrap();
+        let options = Options {
+            mode: true,
+            seen: true,
+            key: "F6".into(),
+            file_reload: false,
+        };
+        write(&home, &options).unwrap();
+        let on = |id: &str| ini_get(&std::fs::read_to_string(&ini).unwrap(), rows::SECTION, id);
+        for id in ids {
+            assert_eq!(on(id).as_deref(), Some("1"), "{id}");
+        }
+        for id in ids {
+            install::disable(&home, id).unwrap();
+            assert_eq!(on(id).as_deref(), Some("0"), "{id}");
+        }
+        assert_eq!(read(&home).unwrap(), options);
     }
 
     #[test]
@@ -196,6 +228,8 @@ mod tests {
             (Key::ArrowUp, Some("Up")),
             (Key::Backtick, Some("`")),
             (Key::Escape, None),
+            // The panel's own key.
+            (Key::F8, None),
         ] {
             assert_eq!(key_name(key), name, "{key:?}");
         }

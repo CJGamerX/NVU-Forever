@@ -193,7 +193,7 @@ pub struct Launch {
     /// permissions it asks for now, without a new approval (#8186).
     keep_approvals: bool,
     refresh_key: Option<KeyCode>,
-    /// The `RefreshKey` value already warned about.
+    /// The `Refresh_Key` value already warned about.
     bad_refresh_key: Option<String>,
     file_reload: bool,
 }
@@ -203,7 +203,7 @@ pub struct Launch {
 pub struct Refreshed {
     /// Mods now running, in load order.
     pub loaded: Vec<String>,
-    /// Mods the plan has that did not load, with why.
+    /// Mods that were running or are switched on and did not start, with why.
     pub failed: Vec<(String, String)>,
     /// Packages discovery could not take, and other notes from it.
     pub notes: Vec<String>,
@@ -408,16 +408,66 @@ impl Launch {
         self.file_reload = self.ini.file_reload();
         let text = self.ini.refresh_key();
         self.refresh_key = text.and_then(|name| match parse_input(name) {
-            Some(Input::Key(key)) if !RESERVED_KEYS.contains(&key) => Some(key),
+            // F8 opens the panel.
+            Some(Input::Key(key)) if !RESERVED_KEYS.contains(&key) && key != KeyCode::F8 => {
+                Some(key)
+            }
             _ => None,
         });
         let bad = text
             .filter(|_| self.refresh_key.is_none())
             .map(str::to_owned);
         if let Some(name) = bad.as_ref().filter(|_| bad != self.bad_refresh_key) {
-            warn!("codemod[dev]: RefreshKey={name} in codemods.ini is not a key; none is set");
+            warn!("codemod[dev]: Refresh_Key={name} in codemods.ini cannot be the refresh key; none is set");
         }
         self.bad_refresh_key = bad;
+    }
+
+    /// The mods the plan runs, with their package folders.
+    fn planned_folders(&self) -> Vec<(String, PathBuf)> {
+        self.plan
+            .order
+            .iter()
+            .filter_map(|id| {
+                let package = self.discovery.packages.get(id)?;
+                Some((id.clone(), package.folder().to_path_buf()))
+            })
+            .collect()
+    }
+
+    /// Mods switched on, or running `before`, that the plan leaves out, with why. A package
+    /// whose folder is gone was removed: not named.
+    fn left_out(&self, before: &[(String, PathBuf)]) -> BTreeMap<String, String> {
+        let mut out: BTreeMap<String, String> = self
+            .plan
+            .disabled
+            .iter()
+            .filter(|(id, _)| {
+                self.ini.switched_on(id) || self.discovery.dev_id() == Some(id.as_str())
+            })
+            .map(|(id, reason)| (id.clone(), reason.clone()))
+            .collect();
+        // Packages discovery could not take are in no plan: its notes name them.
+        for note in &self.discovery.diagnostics {
+            let Some((id, reason)) = note
+                .strip_prefix("codemod[")
+                .and_then(|rest| rest.split_once("]: "))
+            else {
+                continue;
+            };
+            if !self.discovery.packages.contains_key(id)
+                && (self.ini.switched_on(id) || before.iter().any(|(was, _)| was == id))
+            {
+                out.insert(id.to_owned(), reason.to_owned());
+            }
+        }
+        for (id, folder) in before {
+            if !self.discovery.packages.contains_key(id) && folder.exists() {
+                out.entry(id.clone())
+                    .or_insert_with(|| "its package could not be read".into());
+            }
+        }
+        out
     }
 
     /// Read the home and the packages again. On an error nothing changes.
@@ -1538,10 +1588,12 @@ pub fn refresh_mods(
     if !launch.developer() {
         return None;
     }
+    let before = launch.planned_folders();
     if let Err(error) = launch.rescan() {
         return Some(Err(error));
     }
     let mut done = Refreshed {
+        failed: launch.left_out(&before).into_iter().collect(),
         notes: launch.discovery.diagnostics.clone(),
         ..Refreshed::default()
     };

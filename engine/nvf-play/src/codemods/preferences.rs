@@ -126,7 +126,12 @@ impl Ini {
     /// Switched on, with an approval of some permissions on record: what developer mode's
     /// refresh takes without asking again (#8186).
     pub(super) fn approved_before(&self, id: &str) -> bool {
-        self.get(ENABLED, id) == Some("1") && self.get(APPROVED, id).is_some()
+        self.switched_on(id) && self.get(APPROVED, id).is_some()
+    }
+
+    /// The mod's own on/off row says on, approved or not.
+    pub(super) fn switched_on(&self, id: &str) -> bool {
+        self.get(ENABLED, id) == Some("1")
     }
 
     /// The developer's refresh key, as the file names it.

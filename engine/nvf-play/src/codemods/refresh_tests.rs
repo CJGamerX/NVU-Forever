@@ -99,7 +99,8 @@ fn refresh_turns_mods_on_and_off_and_off_stays_off() {
     );
     let done = run.refreshed();
     assert_eq!(done.loaded, ["alpha"]);
-    assert!(done.failed.is_empty() && done.live);
+    // Switched off is not a failure.
+    assert!(done.failed.is_empty() && done.live, "{:?}", done.failed);
     assert!(run.version("alpha").is_some());
     assert_eq!(run.version("bravo"), None);
     assert_eq!(run.version("charlie"), None);
@@ -133,7 +134,10 @@ fn refresh_loads_a_new_mod_and_drops_a_removed_one() {
     assert_eq!(run.refreshed().loaded, ["alpha", "bravo"]);
 
     fs::remove_dir_all(run.home.root.join("codemods/bravo")).unwrap();
-    assert_eq!(run.refreshed().loaded, ["alpha"]);
+    let done = run.refreshed();
+    assert_eq!(done.loaded, ["alpha"]);
+    // Removed, row and all, is not a failure.
+    assert!(done.failed.is_empty(), "{:?}", done.failed);
     assert_eq!(run.version("bravo"), None);
     assert!(run.version("alpha").is_some());
 }
@@ -242,28 +246,80 @@ fn the_refresh_key_and_file_reload_are_read_from_codemods_ini() {
 
     let ini = run.home.root.join("codemods.ini");
     let write = |lines: &str| fs::write(&ini, format!("[CodeMods]\nalpha=1\n{lines}")).unwrap();
-    write("RefreshKey=F6\nFileReload=0\n");
+    write("Refresh_Key=F6\nFile_Reload=0\n");
     run.refreshed();
     assert_eq!(run.launch.refresh_key(), Some(KeyCode::F6));
     assert!(!run.launch.file_reload());
 
-    for bad in ["nonsense", "Left Mouse", "Escape", ""] {
-        write(&format!("RefreshKey={bad}\n"));
+    // F8 is the panel's own key.
+    for bad in ["nonsense", "Left Mouse", "Escape", "F8", ""] {
+        write(&format!("Refresh_Key={bad}\n"));
         run.refreshed();
         assert_eq!(run.launch.refresh_key(), None, "{bad}");
     }
 }
 
+/// Mod IDs that the developer rows' first names would have taken.
+const LOOKALIKES: [&str; 4] = ["developermode", "developernoticeseen", "refreshkey", "filereload"];
+
 #[test]
-fn switching_a_mod_in_game_keeps_the_developer_keys() {
-    let mut run = start(true, &[("alpha", false)]);
+fn a_mods_own_row_and_the_developer_rows_stay_apart() {
+    use nvf_settings_layout::codemod_dev as rows;
+    let keys = [rows::DEVELOPER_MODE, rows::NOTICE_SEEN, rows::REFRESH_KEY, rows::FILE_RELOAD];
+    for key in keys {
+        assert!(fnv_codemod::validate_id(key).is_err(), "{key}");
+        assert!(fnv_codemod::validate_id(&key.to_ascii_lowercase()).is_err(), "{key}");
+    }
+    let mods: Vec<_> = LOOKALIKES.iter().map(|id| (*id, false)).collect();
+    let mut run = start(true, &mods);
     let ini = run.home.root.join("codemods.ini");
-    let developer = "DeveloperMode=1\nDeveloperNoticeSeen=1\nRefreshKey=F6\nFileReload=0\n";
-    fs::write(&ini, format!("[CodeMods]\nalpha=0\n{developer}")).unwrap();
-    run.launch.set_enabled("alpha", Some("")).unwrap();
-    run.launch.set_enabled("alpha", None).unwrap();
+    let developer = format!(
+        "{}=1\n{}=1\n{}=F6\n{}=0\n",
+        keys[0], keys[1], keys[2], keys[3]
+    );
     let text = fs::read_to_string(&ini).unwrap();
-    for line in developer.lines() {
+    fs::write(&ini, text.replace("[CodeMods]\n", &format!("[CodeMods]\n{developer}"))).unwrap();
+    for id in LOOKALIKES {
+        run.launch.set_enabled(id, Some("")).unwrap();
+    }
+    let text = fs::read_to_string(&ini).unwrap();
+    for line in developer.lines().map(str::to_owned).chain(LOOKALIKES.map(|id| format!("{id}=1"))) {
         assert!(text.lines().any(|kept| kept == line), "{line} in {text}");
     }
+}
+
+#[test]
+fn refresh_names_a_running_mod_with_a_broken_manifest() {
+    let mut run = start(true, &[("alpha", true), ("bravo", true)]);
+    fs::write(run.home.root.join("codemods/alpha/codemod.toml"), "not = [a manifest").unwrap();
+    let done = run.refreshed();
+    assert_eq!(done.loaded, ["bravo"]);
+    assert_eq!(done.failed.len(), 1, "{:?}", done.failed);
+    assert_eq!(done.failed[0].0, "alpha");
+    assert!(run.version("bravo").is_some());
+}
+
+#[test]
+fn refresh_names_a_switched_on_folder_without_a_manifest() {
+    let mut run = start(true, &[("bravo", true)]);
+    fs::create_dir_all(run.home.root.join("codemods/charlie")).unwrap();
+    switch(&run.home, &[("bravo", true), ("charlie", true)]);
+    let done = run.refreshed();
+    assert_eq!(done.loaded, ["bravo"]);
+    assert_eq!(done.failed.len(), 1, "{:?}", done.failed);
+    assert_eq!(done.failed[0].0, "charlie");
+}
+
+#[test]
+fn refresh_names_a_switched_on_mod_the_plan_leaves_out_with_its_reason() {
+    let mut run = start(true, &[("alpha", true), ("bravo", true)]);
+    let manifest = run.home.root.join("codemods/bravo/codemod.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, format!("{text}[dependencies]\nalpha = \"^0.1\"\n")).unwrap();
+    switch(&run.home, &[("alpha", false), ("bravo", true)]);
+    let done = run.refreshed();
+    assert!(done.loaded.is_empty());
+    assert_eq!(done.failed.len(), 1, "{:?}", done.failed);
+    assert_eq!(done.failed[0].0, "bravo");
+    assert!(done.failed[0].1.contains("disabled dependency alpha"), "{:?}", done.failed);
 }

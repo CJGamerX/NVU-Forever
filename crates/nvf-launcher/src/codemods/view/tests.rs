@@ -144,3 +144,22 @@ fn the_popup_takes_a_pressed_key_and_warns_when_a_control_has_it() {
     assert!(!popup.listening);
     assert_eq!(popup.draft.key, "F5");
 }
+
+#[test]
+fn the_popup_refuses_f8_and_says_what_it_does() {
+    let (_temp, home, mut browser) = developer_browser();
+    browser.open_developer_options(false);
+    browser.developer_popup.as_mut().unwrap().listening = true;
+    let press = egui::Event::Key {
+        key: egui::Key::F8,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut words = frames(&mut browser, &home, "", vec![press]);
+    words.extend(frames(&mut browser, &home, "", Vec::new()));
+    assert_eq!(browser.developer_popup.as_ref().unwrap().draft.key, "");
+    assert!(says(&words, "F8 opens the panel"), "{words:?}");
+    assert!(says(&words, "restarts all code mods"), "{words:?}");
+}

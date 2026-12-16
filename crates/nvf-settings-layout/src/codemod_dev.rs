@@ -1,20 +1,21 @@
 /// The section the rows stand in, beside the mods' own on/off rows.
 pub const SECTION: &str = "CodeMods";
 /// `1`: the launcher's Play starts the game with `--codemod-dev`.
-pub const DEVELOPER_MODE: &str = "DeveloperMode";
+pub const DEVELOPER_MODE: &str = "Developer_Mode";
 /// `1`: the developer options pop-up has been accepted once.
-pub const NOTICE_SEEN: &str = "DeveloperNoticeSeen";
+pub const NOTICE_SEEN: &str = "Developer_Notice_Seen";
 /// The refresh key by its Controls-page name (`F6`); empty or missing: none.
-pub const REFRESH_KEY: &str = "RefreshKey";
+pub const REFRESH_KEY: &str = "Refresh_Key";
 /// `0`: loaded mods are not reloaded when their files change.
-pub const FILE_RELOAD: &str = "FileReload";
+pub const FILE_RELOAD: &str = "File_Reload";
 
 /// The key names the launcher stores for [`REFRESH_KEY`], as the game's Controls page spells
-/// them; a test in `nvf-play` holds the game to reading each.
+/// them; a test in `nvf-play` holds the game to reading each. `F8` is not one: it opens the
+/// panel.
 pub const KEY_NAMES: &[&str] = &[
     "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
     "T", "U", "V", "W", "X", "Y", "Z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "F1",
-    "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "`", "Space", "Tab",
+    "F2", "F3", "F4", "F5", "F6", "F7", "F9", "F10", "F11", "F12", "`", "Space", "Tab",
     "Enter", "Backspace", "Up", "Down", "Left", "Right", "Insert", "Delete", "Home", "End",
     "Page Up", "Page Down", "Minus", "Equals", "Left Bracket", "Right Bracket", "Semicolon",
     "Apostrophe", "Backslash", "Comma", "Period", "Slash",

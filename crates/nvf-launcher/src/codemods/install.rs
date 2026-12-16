@@ -582,7 +582,7 @@ pub(super) fn edit_switches(
     Ok(())
 }
 
-fn disable(home: &EngineHome, id: &str) -> Result<(), String> {
+pub(super) fn disable(home: &EngineHome, id: &str) -> Result<(), String> {
     let ini = switches(home).map_err(string)?;
     let disabled = ini_set(&ini, "CodeMods", id, "0");
     // ini_set replaces the first occurrence. Refuse ambiguous hand-edited settings.
