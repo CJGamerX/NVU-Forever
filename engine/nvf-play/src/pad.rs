@@ -1238,6 +1238,11 @@ pub fn menu_buttons(at: MenuAt) -> &'static [(GamepadButton, KeyCode)] {
         // topic list's end). While the actor speaks Tab does nothing, so B does nothing
         // there too, matching the original [observed: play, issue #1657].
         menus::DIALOGUE => &[(East, Tab)],
+        // A terminal (1057): B goes back a page as Backspace does (from an entry or a
+        // sub-menu to the page before; from the top page Back closes the terminal), not out
+        // of the whole terminal as the shared Esc [hypothesis: a player's report of the
+        // original, #8304]. Its hacking game (1055) keeps B as Esc, which leaves it.
+        crate::terminal::MENU_TERMINAL => &[(East, Backspace)],
         // Caravan (its menu files are not read yet: NVForever's choice, by the other
         // card games' pattern of A the main action, Y the second, X the third, B leave)
         // [design, #1662]. The page is the screen's stage (`crate::caravan::Session::
@@ -1996,6 +2001,7 @@ mod tests {
             (at_menu(menus::LOCKPICK), &[KeyF], "F", "X"),
             (at_menu(menus::LOCKPICK), &[KeyE, Escape], "E", "B"),
             (at_menu(menus::DIALOGUE), &[Tab], "Tab", "B"),
+            (at_menu(crate::terminal::MENU_TERMINAL), &[Backspace], "Backspace", "B"),
             (at_menu(crate::script::MENU_SLEEP_WAIT), &[KeyE, Enter], "E", "A"),
             (at_menu(crate::script::MENU_SLEEP_WAIT), &[KeyX, Escape], "X", "B"),
             (at_menu(fnv_game::blackjack::MENU_CODE), &[KeyF], "F", "A"),
@@ -2019,6 +2025,16 @@ mod tests {
         }
         // No button presses a key: the key's name stays (the test's gap finder).
         assert_eq!(hint_name_as(&[KeyZ], at_menu(menus::BARTER), Labels::Xbox), "Z");
+    }
+
+    /// #8304: B in a terminal goes back a page (Backspace, which from the top page closes
+    /// the terminal); in its hacking game, and in the other menus, B stays the shared Esc.
+    #[test]
+    fn b_goes_back_a_page_in_a_terminal() {
+        use GamepadButton::East;
+        assert_eq!(menu_key_at(East, at_menu(crate::terminal::MENU_TERMINAL)), Some(KeyCode::Backspace));
+        assert_eq!(menu_key_at(East, at_menu(crate::terminal::MENU_HACKING)), Some(KeyCode::Escape));
+        assert_eq!(menu_key_at(East, at_menu(fnv_game::game::menus::BARTER)), Some(KeyCode::Escape));
     }
 
     #[test]
