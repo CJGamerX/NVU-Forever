@@ -775,20 +775,16 @@ fn stop_filtering(state: &mut SceneCube, commands: &mut Commands) {
 
 /// Abort an in-flight capture or filter on a recoverable early return (`FlyCam` or its
 /// synthetic cube temporarily missing): drop any active filter light, return to
-/// [`Stage::Idle`] so partial faces are never resumed later, and re-arm `room_pending` when
-/// no capture of this room has finished yet (else `settle_at` for an aborted settle capture)
-/// so capture resumes once the camera or synthetic cube returns.
+/// [`Stage::Idle`] so partial faces are never resumed later, and re-arm `room_pending` so a
+/// capture of the current room starts once the camera or synthetic cube returns.
 fn abort_in_flight(state: &mut SceneCube, commands: &mut Commands) {
     match state.stage {
         Stage::Capturing { .. } | Stage::Filtering { .. } => {
             stop_filtering(state, commands);
             state.stage = Stage::Idle;
-            if !state.has_result {
-                state.room_pending = true;
-            } else if state.reason == Some(Reason::Settle) {
-                // The settle capture is due again (it cleared `settle_at` when it started).
-                state.settle_at = state.started_at;
-            }
+            // Its start consumed what made it due (`room_at`, `eye`, `light_at`, `settle_at`),
+            // so a capture of the room is due again, result or not: a Room capture.
+            state.room_pending = true;
         }
         Stage::Idle | Stage::Fading => {}
     }
@@ -1833,16 +1829,35 @@ mod tests {
         assert_eq!(app.world().resource::<SceneCube>().stage, Stage::Idle);
         assert!(matches!(app.world().resource::<SceneCube>().phase, Phase::Off(_)));
 
-        // Recoverable interruptions while `!has_result && settle_at.is_none()`:
-        // both Stage::Capturing and Stage::Filtering reset to Idle, clear any active filter
-        // light, re-arm room_pending, and resume a fresh capture when FlyCam / synthetic cube
-        // returns.
-        for (label, stage) in [
-            ("capturing", Stage::Capturing { scheduled: 0b00_0111, last: 1 }),
-            ("filtering", Stage::Filtering { since: 1, into: 1 }),
-        ] {
-            // Missing FlyCam.
+        // Recoverable interruptions, with no result yet and with one shown (an aborted settle
+        // capture drawn from elsewhere, whose start consumed `settle_at`): both
+        // Stage::Capturing and Stage::Filtering reset to Idle, clear any active filter light,
+        // re-arm room_pending, and resume a fresh capture of the current room, from the eye,
+        // when FlyCam / synthetic cube returns.
+        let cases = [false, true].into_iter().flat_map(|has_result| {
+            [
+                ("capturing", Stage::Capturing { scheduled: 0b00_0111, last: 1 }, has_result),
+                ("filtering", Stage::Filtering { since: 1, into: 1 }, has_result),
+            ]
+        });
+        let in_flight = |stage: Stage, has_result: bool| {
             let (mut app, fly, filter) = in_flight_app(stage);
+            if has_result {
+                let mut state = app.world_mut().resource_mut::<SceneCube>();
+                state.has_result = true;
+                state.reason = Some(Reason::Settle);
+                state.point = Vec3::splat(1000.0);
+            }
+            (app, fly, filter)
+        };
+        let resumed_for_this_room = |app: &App, label: &str, has_result: bool| {
+            let state = app.world().resource::<SceneCube>();
+            assert_eq!(state.reason, Some(Reason::Room), "{label} (result {has_result}): a capture of the current room");
+            assert_eq!(state.point, Vec3::ZERO, "{label} (result {has_result}): drawn from the eye");
+        };
+        for (label, stage, has_result) in cases {
+            // Missing FlyCam.
+            let (mut app, fly, filter) = in_flight(stage, has_result);
             app.world_mut().despawn(fly);
             app.update();
             if let Some(f) = filter {
@@ -1861,9 +1876,10 @@ mod tests {
                 assert_eq!(state.refresh, 2, "{label}: new refresh started");
                 assert!(!state.room_pending, "{label}: room_pending consumed on resume");
             }
+            resumed_for_this_room(&app, label, has_result);
 
             // Missing synthetic cube on FlyCam.
-            let (mut app, fly, filter) = in_flight_app(stage);
+            let (mut app, fly, filter) = in_flight(stage, has_result);
             let saved_cube = app.world().get::<ReflectionCube>(fly).expect("synthetic cube").clone();
             app.world_mut().entity_mut(fly).remove::<ReflectionCube>();
             app.update();
@@ -1883,6 +1899,7 @@ mod tests {
                 assert_eq!(state.refresh, 2, "{label}: new refresh started");
                 assert!(!state.room_pending, "{label}: room_pending consumed on resume");
             }
+            resumed_for_this_room(&app, label, has_result);
         }
     }
 }
