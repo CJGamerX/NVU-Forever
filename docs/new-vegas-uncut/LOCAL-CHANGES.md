@@ -1658,9 +1658,14 @@ took off in an upward arc and came down gradually (change 28, "Played" again).
 their own. The player's step passes its gravity to the fall tracker as the NPCs' step does;
 the `player::` test covers the NPCs' line, not the player's.
 
+**Played** on 2026-12-15 (21:07): it works. The owner: "the cazador works now".
+[observed: play log `nvforever-20261216-030703-1756.log`]
+- Its climbs ran from 1 to 187 frames of steps, up to 374 units each.
+- No landing dealt it fall damage. The two that came down 100 units or more counted 484
+  and 288.
+
 **Known limits.**
 
-- Not yet played.
 - The climb stays the script's: 2 units a frame. At the 38 frames a second of the 22:29
   log, it rises about 76 units a second while it runs about 1,909 ahead, a climb of about
   2 degrees. The original's frame rate set its own climb.
@@ -1669,16 +1674,18 @@ the `player::` test covers the NPCs' line, not the player's.
   or kills it.
 - A long glide still hurts. From about 3,000 units up at 0.2, the fall counts 600, where
   damage starts. From about 5,000 it counts 1,000, about 495 damage of its 800.
-- Its health, open [observed: both play logs]. Under bloatfly fire it loses far more than
-  the hits the log shows, 0.7 each:
-  - 19:02: the HUD read 97 % (775 of 800) 7 seconds before the first bloatfly opened fire.
-    The first hit, 2.4 seconds after, left 29.
+- Its health, open [observed: three play logs]. It loses far more than the hits the log
+  shows:
+  - 19:02: the HUD read 97 % (775 of 800) 7 seconds before the first bloatfly opened
+    fire. The first hit, 2.4 seconds after, left 29.
   - 22:29 (back from an autosave): the first hit, 2.5 seconds after they opened fire, left
     58. Between the next two hits it fell from 54 to 3.
+  - 21:07 (change 31 played): the HUD read 7 % before any hit. A hit of 1.7 then took it
+    from 51 to 26.
 
-  After the first hit its maximum reads 59, where its record (CREA DATA) says 800. In both
-  windows Critical Damage Overhaul's scripts fail each frame ("getequippedobject called on
-  no reference"). Not looked into yet.
+  After the first hit its maximum reads 59, where its record (CREA DATA) says 800. In the
+  19:02 and 22:29 windows Critical Damage Overhaul's scripts fail each frame
+  ("getequippedobject called on no reference"). Not looked into yet.
 
 ## Moved to the nightly (2026-12-13)
 
@@ -1766,5 +1773,5 @@ With changes 1 to 31 in place, on nightly upstream `82dd533`:
 - Not done: playing the list. Nothing above starts the game with the list's data. The B42
   Melee Bash report (see CODE-MODS.md) stays open until changes 20 to 23 are played,
   Fallout 4 Power Armor Features' uNPCPerks report until change 24 is. Changes 25 to 30
-  were played on 2026-12-14 and 15. The portable bed works. The giant cazador's flight
-  went straight up in jerks, and a landing killed it: change 31, not yet played.
+  were played on 2026-12-14 and 15, and change 31 on 2026-12-15. The portable bed works,
+  and the giant cazador flies.

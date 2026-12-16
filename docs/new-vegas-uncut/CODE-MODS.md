@@ -91,7 +91,7 @@ again. Each could become a code mod (route 3) where the API can express it.
 | Script Runner files and user-defined functions (the active mods' loose `NVSE` files) | 1 | 75 Script Runner files and 49 user-defined functions compile; restart, new game and exit ran | 5 |
 | Climbing: the `Climbing` user-defined functions in the game's `Data\NVSE` (no plugin), ClimbingNV.esp (mod folder `Rappel`), ATE_LetMeClimbThat.esp | 1 | All compile; ClimbingNV's wall check `GetVATSFrontAreaFree` is answered; the no-plugin mod's lift is made and its contact check answered | 6, 9, 15 |
 | Another Kick in the Head's dream conversation | 1 | `GetVATSFrontTargetVisible` is answered | 6 |
-| Um Mounts III (`UmMountsIII.esp`) | 2 | Its scripts run headless: buying a mount, getting on, turning, getting off. The mount walks by the movement groups its script plays. The rider stays on it while it walks, kept at the mount's bone, on all four mounts (mole rat, bighorner, giant ant, giant cazador). Chet sells the mounts' deeds from the mod's sack in his store. The giant cazador flies: running lowers its gravity, holding B lifts it as it runs on, and its glide down lands as a fall at that gravity (played before change 31: it climbed straight up in jerks, and a landing killed it; change 31 not yet played) | 25, 26, 27, 28, 31 |
+| Um Mounts III (`UmMountsIII.esp`) | 2 | Its scripts run headless: buying a mount, getting on, turning, getting off. The mount walks by the movement groups its script plays. The rider stays on it while it walks, kept at the mount's bone, on all four mounts (mole rat, bighorner, giant ant, giant cazador). Chet sells the mounts' deeds from the mod's sack in his store. The giant cazador flies: running lowers its gravity, holding B lifts it as it runs on, and its glide down lands as a fall at that gravity (played: it climbs as it runs and lands alive) | 25, 26, 27, 28, 31 |
 | Illyism's rideable creatures ported to NV (`IllyismRideableCreaturesNV.esp`) | 2 | The same; the rider is carried from the mount's character. `RideableCreatureFO3.esp` needs Fallout3.esm and stays off | 25, 27 |
 | NV Animated Portable Bed (`NVxAnimatedPortableBed.esp`) | 2 | Its item sets the bed down; the bed unfolds, Sleep uses it, and Pick up folds it and gives the item back (played, all three) | 10, 19, 29, 30 |
 | Vendor stock that mods place: Another Kick in the Head, Ammo Crafting Schematics, Cowboy Coffee, Classic Fallout Weapons Remastered, Dragonskin Tactical Outfit, Cyberware, AQS Sackful of Hats | 2 | Each puts a container its vendor owns in the vendor's cell (72 containers at 31 vanilla vendors, with Um Mounts III's); the vendors sell from them | 26 |
@@ -321,7 +321,7 @@ Reported from play on 2026-12-15 (19:02), with change 30:
     from the highest point of its flight, over climbs and glides. Its last climb had ended
     1.6 seconds before, about 300 units above where it landed.
 
-  Fixed in change 31, not yet played:
+  Fixed in change 31, played on 2026-12-15 (21:07): "the cazador works now".
   - a script's step moves the character by the step, so the cazador climbs as it runs;
   - a step measures its fall from there;
   - a fall counts at the gravity it was fallen at, so its glide at 0.2 lands as a fall of
@@ -329,5 +329,6 @@ Reported from play on 2026-12-15 (19:02), with change 30:
 - Open: the cazador's health. Under bloatfly fire it loses far more than the hits the log
   shows, 0.7 each. At 19:02 the HUD read 97 % (775 of 800) 7 seconds before the first
   bloatfly opened fire, and the first hit, 2.4 seconds after, left 29. At 22:29 (back from
-  an autosave) the first hit left 58, and between the next two it fell from 54 to 3. After
-  the first hit its maximum reads 59, where its record says 800. Not looked into yet.
+  an autosave) the first hit left 58, and between the next two it fell from 54 to 3. At
+  21:07 the HUD read 7 % before any hit, and a hit of 1.7 took it from 51 to 26. After the
+  first hit its maximum reads 59, where its record says 800. Not looked into yet.

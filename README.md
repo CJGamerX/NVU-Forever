@@ -84,14 +84,13 @@ B42 fires a fan of short "rays" with FireWeapon from a hidden marker at the play
 - `nvforever`: the `furniture::` tests pass, 11 of them, with change 30's new test, which runs the furniture system itself.
 - Mutation checks: with each new fix taken out, its test fails. Change 29 has no test of its own; see LOCAL-CHANGES.md.
 - Clippy is clean at the root and in `engine/`, apart from the vendored `gilrs`'s two deprecation warnings.
-- Played on Windows under Proton for changes up to 30. The Portable Bed works: it unfolds, Sleep works, and Pick up gives it back. The cazador flew, but climbed straight up in jerks, and a landing killed it; change 31 is meant to fix both and hasn't been played yet.
+- Played on Windows under Proton for all 31 changes. The Portable Bed works: it unfolds, Sleep works, and Pick up gives it back. The giant cazador flies: it climbs as it runs, glides down and lands alive (change 31).
 
 ## Clean-room
 No xNVSE, JIP LN or JohnnyGuitar source was used, and no game executable was read. Mod behaviour comes from `fnvtool` decompiles of the plugins and from NVForever's own play logs.
 
 ## Still open
-- Not yet played: change 31, the giant cazador's climb and landing.
-- Under bloatfly fire the giant cazador loses far more health than the hits the log shows (0.7 each), and after the first hit its maximum reads 59 where its record says 800.
+- The giant cazador loses far more health than the hits the log shows, and after the first hit its maximum reads 59 where its record says 800.
 - The rest of what is open is in [CODE-MODS.md](docs/new-vegas-uncut/CODE-MODS.md).
 
 ---
