@@ -1470,6 +1470,7 @@ fn kinds(filtered: bool) -> &'static [TraceKind] {
 }
 
 /// Give the world camera's view its cube, as the forward shading takes it, or take it away.
+#[allow(clippy::type_complexity)]
 fn extract_cube(
     mut commands: Commands,
     cameras: Extract<Query<(RenderEntity, Option<&EnvironmentMapLight>, Has<crate::taa::TemporalAa>), With<FlyCam>>>,
