@@ -50,6 +50,9 @@ mod reports;
 mod native_crash;
 mod exit_watch;
 mod log_queue;
+// Android ends a lost device through its own GPU stop (crash.rs `stop_android_gpu`).
+#[cfg_attr(target_os = "android", allow(dead_code))]
+mod lost_exit;
 mod run_end;
 mod stall_watch;
 #[cfg(target_os = "linux")]
