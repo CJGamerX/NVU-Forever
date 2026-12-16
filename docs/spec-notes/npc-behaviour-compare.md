@@ -1141,7 +1141,10 @@ Re-read for GetFurnitureMarkerID of a six-hour Gomorrah capture from a sandbox c
 - One target, 0x00122BC4, is a placed furniture whose Editor ID is `BarKeep` (base
   0x000B24DB). Actor 0x00122BC1 used it for 2,521 samples, and 0x00122BC5 used 0x00122BC7
   likewise.
-- **So.** These bartenders stayed on their BarKeep work spots (marker 22) for hours. NVForever does not use work spots (furniture.md §7, "Not done").
+- **So.** These bartenders stayed on their BarKeep work spots (marker 22) for hours. NVForever
+  uses work spots since #5550, reading GetSitting 4 (so procedure 21) while on one
+  (furniture.md §7, Work spots); how the original gets an actor onto a spot with no clip,
+  and whether its sandboxers choose spots, is observer check 5550-work-spot-step-on.
 - The two Goodsprings captures re-read the same way showed chairs only (markers 14, 15).
 
 ### 15.9 Inconclusive sessions
