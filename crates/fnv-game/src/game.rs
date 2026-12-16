@@ -7215,6 +7215,55 @@ impl<'a> Game<'a> {
         }
     }
 
+    /// One hour of a wait or a sleep has passed (the Sleep / Wait menu, [`Game::rest`]):
+    /// the GameMode block of every running quest's script runs once, and GetSecondsPassed
+    /// in that run is `seconds`, the seconds of play the hour stands for (3600 over the
+    /// TimeScale global), as if the quest had run an hour of play before. The game clock
+    /// ([`Game::time`]) is not moved, so object scripts, timers and the GameMode run after
+    /// the menu closes count no waited time; that run's GetSecondsPassed is one frame.
+    /// Object scripts and carried items do not run here: only quests, whose scripts keep
+    /// the world's state over time (docs/spec-notes/wait-menu.md §7).
+    ///
+    /// Why: a quest that counts seconds of play across GameMode runs was stopped part-way
+    /// by a wait, which ran MenuMode blocks only. The Strip's street-light show
+    /// (VStreetLighting, FalloutNV.esm SCPT 0x00127E9E) sets `LightsOn` only when its
+    /// last stage has flickered through, and by day turns the lamps off only when
+    /// `LightsOn` is 1, so a wait begun during the dusk show left the beams on by day
+    /// until the next night [observed: NVForever, #5766]. [hypothesis: the original's wait
+    /// runs quest scripts during the waited hours; observer check
+    /// 5766-strip-lights-after-a-wait settles it.] A quest whose script has not run yet
+    /// gets 0, as on any first run. Nothing runs while no hours are passing, under a
+    /// loading screen, with scripts off, or for a co-op guest's story quests (as in
+    /// [`Game::run_frame_blocks`]). Quests run in FormID order; one stopped by an earlier
+    /// one does not run. The quest delay counts from here.
+    pub fn run_quests_for_waited_hour(&mut self, seconds: f64) {
+        if self.toggles.scripts_off || self.loading || !self.rest.time_passing() {
+            return;
+        }
+        let data = self.data;
+        let story: &[u8] = if self.world_logic_off { &self.story_plugins } else { &[] };
+        let due: Vec<(FormId, FormId)> = self
+            .quests
+            .iter()
+            .filter(|(_, s)| s.running)
+            .filter(|(q, _)| !story.contains(&((q.0 >> 24) as u8)) || self.guest_own_quests.contains(q))
+            .filter_map(|(q, _)| Some((*q, data.quests.get(q)?.script?)))
+            .filter(|(_, s)| data.script(*s).is_some_and(|u| u.has_block(event::GAME_MODE)))
+            .collect();
+        let now = functions::clock_now(self.time);
+        let seconds = seconds.max(0.0);
+        for (q, script) in due {
+            let Some(s) = self.quests.get_mut(&q).filter(|s| s.running) else { continue };
+            s.since_run = 0.0;
+            let key = InstKey::Quest { quest: q };
+            let inst = self.instance(key, Some(script));
+            // GetSecondsPassed reads `run_last - run_prev` while `run_last` is now.
+            inst.run_prev = inst.run_last.map(|_| now - seconds);
+            inst.run_last = Some(now);
+            self.run_event(key, script, event::GAME_MODE, None, RunCtx { quest: Some(q), ..Default::default() });
+        }
+    }
+
     /// An instance's per-frame block is about to run: GetSecondsPassed in this run
     /// returns the clock time since the previous run started [observed: quest timers
     /// counted down by GetSecondsPassed came 0.95–1.0 × their fTimer after the stage
