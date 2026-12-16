@@ -3725,8 +3725,8 @@ mod fsr_settings_tests {
             settings.choice_unavailable(app.world(), u, "MetalFX")
         };
         let unsupported = Some(Unavailable::MetalFxUnsupported.words().to_string());
-        if !cfg!(target_os = "macos") {
-            assert_eq!(reason(READY), unsupported, "off macOS");
+        if !cfg!(apple_metal) {
+            assert_eq!(reason(READY), unsupported, "off macOS and iPadOS");
             return;
         }
         assert_eq!(reason(READY), None, "in reach on a Mac that can run it");

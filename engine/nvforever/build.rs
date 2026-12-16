@@ -24,10 +24,12 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/nvforever.ico");
+    apple_cfgs();
     let commit = commit_file();
     println!("cargo:rustc-env=NVF_COMMIT_FILE={}", commit.display());
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
-        println!("cargo:rerun-if-changed=src/ios_input.m");
+        println!("cargo:rerun-if-changed=src/apple/ios_input.m");
+        println!("cargo:rerun-if-changed=src/apple/gamepad.m");
         build_ios_input();
     }
     // Official release builds may send player reports to the project's server (reports/mod.rs).
@@ -49,6 +51,22 @@ fn main() {
         // (docs/design/streaming-hitches.md section 3.6). Nothing else changes.
         res.set_manifest(MANIFEST);
         res.compile().expect("embedding the program icon (needs the Windows SDK's rc.exe)");
+    }
+}
+
+/// The Apple platforms' shared names for `cfg` (docs/design/apple-platforms.md):
+/// `apple_metal` on macOS and iOS (the Metal renderer's rules and MetalFX, `src/apple/`),
+/// `uikit` on iOS but not Mac Catalyst (UIKit input, the app sandbox). Off Apple neither is set.
+fn apple_cfgs() {
+    println!("cargo::rustc-check-cfg=cfg(apple_metal)");
+    println!("cargo::rustc-check-cfg=cfg(uikit)");
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let abi = std::env::var("CARGO_CFG_TARGET_ABI").unwrap_or_default();
+    if os == "macos" || os == "ios" {
+        println!("cargo::rustc-cfg=apple_metal");
+    }
+    if os == "ios" && abi != "macabi" {
+        println!("cargo::rustc-cfg=uikit");
     }
 }
 
@@ -124,32 +142,19 @@ fn build_ios_input() {
     let sdk_path = Command::new("xcrun").args(["--sdk", sdk, "--show-sdk-path"]).output().expect("finding the iOS SDK");
     assert!(sdk_path.status.success(), "finding the iOS SDK");
     let sdk_path = String::from_utf8(sdk_path.stdout).unwrap();
-    let object = out.join("ios_input.o");
-    assert!(Command::new("xcrun")
-        .args([
-            "--sdk",
-            sdk,
-            "clang",
-            "-target",
-            target.as_str(),
-            "-isysroot",
-            sdk_path.trim(),
-            "-fobjc-arc",
-            "-fblocks",
-            "-Wall",
-            "-Werror",
-            "-c",
-            "src/ios_input.m",
-            "-o"
-        ])
-        .arg(&object)
-        .status()
-        .expect("compiling iOS physical input")
-        .success());
+    // Keyboard and mouse (ios_input.m) and game controllers (gamepad.m), one static library.
+    let mut objects = Vec::new();
+    for source in ["ios_input", "gamepad"] {
+        let input = format!("src/apple/{source}.m");
+        let object = out.join(format!("{source}.o"));
+        let flags = ["--sdk", sdk, "clang", "-target", target.as_str(), "-isysroot", sdk_path.trim(), "-fobjc-arc", "-fblocks", "-Wall", "-Werror", "-c", input.as_str(), "-o"];
+        assert!(Command::new("xcrun").args(flags).arg(&object).status().expect("compiling iOS input").success(), "compiling {input}");
+        objects.push(object);
+    }
     assert!(Command::new("xcrun")
         .args(["libtool", "-static", "-o"])
         .arg(out.join("libnvf_ios_input.a"))
-        .arg(object)
+        .args(&objects)
         .status()
         .expect("archiving iOS physical input")
         .success());

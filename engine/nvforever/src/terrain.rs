@@ -323,8 +323,8 @@ const SURFACE_BAKE_SHADER: Handle<Shader> = uuid_handle!("6da97f8c-732c-4697-b34
 /// do (nvf_assets nif_material.rs "Bindless"), so quadrants still draw in one batch.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 #[data(50, TerrainLayersUniform, binding_array(101))]
-#[cfg_attr(any(target_os = "macos", target_os = "ios"), bindless(index_table(range(50..71), binding(100))))]
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), bindless(limit(512), index_table(range(50..71), binding(100))))]
+#[cfg_attr(apple_metal, bindless(index_table(range(50..71), binding(100))))]
+#[cfg_attr(not(apple_metal), bindless(limit(512), index_table(range(50..71), binding(100))))]
 #[bind_group_data(TerrainLayersKey)]
 pub struct TerrainLayers {
     /// [design] Dedicated unlit surface capture of a folded base, terrain_surface.rs

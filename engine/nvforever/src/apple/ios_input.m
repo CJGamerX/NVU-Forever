@@ -7,6 +7,7 @@
 typedef void (*InputSink)(unsigned kind, unsigned code, float x, float y);
 static InputSink sink;
 static BOOL capture;
+static BOOL pointer_hidden;
 static GCKeyboard *keyboard;
 static GCMouse *mouse;
 
@@ -60,10 +61,17 @@ static void send_if_held(GCKeyCode code) {
 
 static BOOL wants_lock(id object, SEL command) { return capture; }
 
-@interface NVFPointerObserver : NSObject
+// Hides the system pointer over the game while the game hides its cursor (bevy's
+// CursorOptions.visible; winit ignores it on iOS). Pointer lock hides it too, but UIKit
+// grants the lock only to a full-screen scene [documented: UIViewController.h,
+// prefersPointerLocked], which a windowed iPad app is not.
+@interface NVFPointerObserver : NSObject <UIPointerInteractionDelegate>
 - (void)hover:(UIHoverGestureRecognizer *)recognizer;
 @end
 @implementation NVFPointerObserver
+- (UIPointerStyle *)pointerInteraction:(UIPointerInteraction *)interaction styleForRegion:(UIPointerRegion *)region {
+    return pointer_hidden ? [UIPointerStyle hiddenPointerStyle] : nil;
+}
 - (void)hover:(UIHoverGestureRecognizer *)recognizer {
     if (!capture && recognizer.state != UIGestureRecognizerStateEnded) {
         CGPoint p = [recognizer locationInView:recognizer.view];
@@ -73,12 +81,17 @@ static BOOL wants_lock(id object, SEL command) { return capture; }
 @end
 
 // Called only on Bevy's main thread. GC callbacks use the main queue too.
-void nvf_ios_input_poll(InputSink callback, BOOL locked) {
+void nvf_ios_input_poll(InputSink callback, BOOL locked, BOOL hide_pointer) {
     sink = callback;
     static id resign_observer;
     if (!resign_observer) {
         resign_observer = [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification
             object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { sink(4, 0, 0, 0); }];
+        [NSNotificationCenter.defaultCenter addObserverForName:UIPointerLockStateDidChangeNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                UIScene *scene = note.userInfo[UIPointerLockStateSceneUserInfoKey];
+                NSLog(@"NVForever pointer lock: %@", scene.pointerLockState.isLocked ? @"locked" : @"unlocked");
+            }];
     }
     GCKeyboard *next_keyboard = GCKeyboard.coalescedKeyboard;
     GCMouse *next_mouse = GCMouse.current ?: GCMouse.mice.firstObject;
@@ -120,9 +133,12 @@ void nvf_ios_input_poll(InputSink callback, BOOL locked) {
     UIViewController *controller = window.rootViewController;
     static __weak UIView *observed;
     static NVFPointerObserver *observer;
+    static UIPointerInteraction *pointer;
     if (controller && observed != controller.view) {
         observer = [NVFPointerObserver new];
         [controller.view addGestureRecognizer:[[UIHoverGestureRecognizer alloc] initWithTarget:observer action:@selector(hover:)]];
+        pointer = [[UIPointerInteraction alloc] initWithDelegate:observer];
+        [controller.view addInteraction:pointer];
         // Add only to winit's application controller, never UIKit's base class. This
         // relies on winit not defining prefersPointerLocked itself; say so if it ever does.
         SEL locked_sel = @selector(prefersPointerLocked);
@@ -137,6 +153,10 @@ void nvf_ios_input_poll(InputSink callback, BOOL locked) {
     if (capture != wanted) {
         capture = wanted;
         [controller setNeedsUpdateOfPrefersPointerLocked];
+    }
+    if (pointer_hidden != hide_pointer) {
+        pointer_hidden = hide_pointer;
+        [pointer invalidate];
     }
 }
 

@@ -42,9 +42,9 @@ mod quality_governor;
 mod gpu_choice;
 mod gpu_occlusion;
 mod texture_size;
-// Physical keyboard and mouse on iPad (UIKit through ios_input.m, built by build.rs).
-#[cfg(target_os = "ios")]
-mod ios_input;
+// What macOS and iPadOS share (MetalFX) and iPad's UIKit input (apple/).
+#[cfg(apple_metal)]
+mod apple;
 mod fos_start;
 mod reports;
 mod native_crash;
@@ -340,8 +340,6 @@ mod ffx_api;
 mod fg_ui_layer;
 mod frame_gen;
 mod fsr;
-#[cfg(target_os = "macos")]
-mod metalfx;
 mod upscaler;
 mod speech_look;
 mod stream_pace;
@@ -1625,7 +1623,7 @@ pub fn run() -> AppExit {
     crash::tune_allocator();
     // [design] iOS has no desktop folder picker. The user's own game files are copied
     // into Documents/Game; settings and saves stay outside that read-only input tree.
-    #[cfg(target_os = "ios")]
+    #[cfg(uikit)]
     if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
         if std::env::var_os("NVFOREVER_DATA").is_none() {
             std::env::set_var("NVFOREVER_DATA", home.join("Documents/Game/Data"));
@@ -2744,12 +2742,12 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             // density (iPad: its native Retina scale for the full drawable).
             primary_window: Some(Window {
                 title: "NVForever".into(),
-                mode: if cfg!(target_os = "ios") {
+                mode: if cfg!(uikit) {
                     bevy::window::WindowMode::BorderlessFullscreen(bevy::window::MonitorSelection::Primary)
                 } else {
                     args.window.mode()
                 },
-                resolution: if cfg!(any(target_os = "android", target_os = "ios")) {
+                resolution: if cfg!(any(target_os = "android", uikit)) {
                     bevy::window::WindowResolution::new(w, h)
                 } else {
                     bevy::window::WindowResolution::new(w, h).with_scale_factor_override(1.0)
@@ -2778,6 +2776,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         });
     // Android handles controllers natively via ControllerDevices.java; gilrs does not support Android.
     #[cfg(target_os = "android")]
+    let default_plugins = default_plugins.disable::<bevy::gilrs::GilrsPlugin>();
+    // UIKit: gilrs has no iOS backend either; controllers come through GameController
+    // (apple/gamepad.rs).
+    #[cfg(uikit)]
     let default_plugins = default_plugins.disable::<bevy::gilrs::GilrsPlugin>();
     pre_window.total = pre_window_start.elapsed().as_secs_f64();
     eprintln!("{}", pre_window.line());
@@ -3676,8 +3678,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     }
     #[cfg(not(target_os = "android"))]
     deferred_present::install(&mut app);
-    #[cfg(target_os = "ios")]
-    app.add_plugins(ios_input::IosInputPlugin);
+    #[cfg(uikit)]
+    app.add_plugins((apple::ios_input::IosInputPlugin, apple::gamepad::GamepadPlugin));
     let exit = app.run();
     // The device-polling thread ended and waited for before anything else (gpu_poll.rs, #1825):
     // on Linux a thread still polling while `main` returns faults inside the GPU driver's
@@ -3771,7 +3773,7 @@ impl Plugin for SingleThreadedSchedulesPlugin {
                     // default executor honours, so `Render` keeps the default there. It is the
                     // only system pinned to the main thread in the render sub-app's schedules.
                     use bevy::ecs::schedule::ScheduleLabel;
-                    let keep_default = cfg!(any(target_os = "macos", target_os = "ios")).then(|| bevy::render::Render.intern());
+                    let keep_default = cfg!(apple_metal).then(|| bevy::render::Render.intern());
                     set_all_schedules_single_threaded(render.world_mut(), keep_default);
                 }
             }
@@ -4825,7 +4827,7 @@ End)"#, Default::default()).unwrap();
         // On macOS and iOS `Render` keeps Bevy's default (its own test below), so it is left
         // out of this one there.
         pool_has_workers();
-        let render_labels = if cfg!(any(target_os = "macos", target_os = "ios")) { vec![RenderGraph.intern()] } else { vec![Render.intern(), RenderGraph.intern()] };
+        let render_labels = if cfg!(apple_metal) { vec![RenderGraph.intern()] } else { vec![Render.intern(), RenderGraph.intern()] };
         let caller = std::thread::current().id();
         let seen = Arc::new(Mutex::new(Vec::new()));
 
