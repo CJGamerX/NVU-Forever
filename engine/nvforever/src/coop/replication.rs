@@ -138,7 +138,7 @@ pub const HUD_ENV: &str = "NVF_REPLICATION_HUD";
 /// host's numbers are compared with. Without it solo runs none of this module.
 pub const PERF_ENV: &str = "NVF_REPLICATION_PERF";
 
-fn solo_perf() -> bool {
+pub(super) fn solo_perf() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var(PERF_ENV).is_ok_and(|v| v == "1"))
 }

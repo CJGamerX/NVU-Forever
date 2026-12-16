@@ -10,7 +10,8 @@
 //!
 //! **Off by default.** Nothing here opens a socket until the Co-op switch is on and a
 //! lobby is created or joined [design]. Without a link every system here returns at once,
-//! so single player is as it was.
+//! so single player is as it was; a run that never had a lobby does not even run most of
+//! them ([`coop_runs`]).
 //!
 //! **The connection** ([`connect`]): the internet transport (`nvf_coop::stack`) under the
 //! session, every packet sealed with Noise and each player known by its key. A host's
@@ -307,6 +308,10 @@ pub(crate) struct Coop {
     link: Option<Link>,
     /// Voice frames taken from other players, waiting for `voice::pump`.
     voice_heard: Vec<nvf_coop::voice::VoiceFrame>,
+    /// A lobby was opened or a join begun in this run (every place that sets [`Coop::link`]
+    /// sets this too), and it stays set after the lobby ends: the systems that clean up
+    /// after a session keep running ([`coop_runs`]).
+    session_seen: bool,
     /// Item uses taken from other players on the optional lane, waiting for `peer_uses`.
     uses_heard: Vec<nvf_coop::item_use::ItemUse>,
     /// The loopback port and secret of the lobby this game opened for split screen's player 2
@@ -507,6 +512,7 @@ impl Coop {
         Coop {
             link: None,
             voice_heard: Vec::new(),
+            session_seen: false,
             uses_heard: Vec::new(),
             local: None,
             name,
@@ -607,6 +613,34 @@ impl Coop {
     }
 }
 
+/// Whether the co-op systems have anything to do (pure, for the tests): a lobby is open,
+/// joined or being joined now (`linked`), one was in this run (`seen`: what a session
+/// leaves behind, puppets, the guest's world logic, hidden references, is cleaned up by
+/// the same systems after it ends), or the replication perf readout's test aid is on
+/// (`solo_perf`: it measures a game alone too). Otherwise the game is single player and
+/// has never been anything else in this run, and every system this gates would return at
+/// once.
+fn runs_coop(linked: bool, seen: bool, solo_perf: bool) -> bool {
+    linked || seen || solo_perf
+}
+
+impl Coop {
+    /// [`runs_coop`] for this game.
+    fn runs(&self) -> bool {
+        runs_coop(self.link.is_some(), self.session_seen, replication::solo_perf())
+    }
+}
+
+/// The run condition of the co-op systems that have nothing to do in single player
+/// ([`runs_coop`]): a single player game dispatches only the few left without it (the
+/// lobby screens' asks, the shared world's pause, the settings the next lobby opens with,
+/// the environment a load carried, shared progress's mailbox), so a game with co-op idle
+/// costs next to nothing a frame. Read before every gated group each frame, so a lobby
+/// opened by [`lobby`] earlier in the frame runs the systems after it in that same frame.
+fn coop_runs(coop: Res<Coop>) -> bool {
+    coop.runs()
+}
+
 impl Plugin for CoopPlugin {
     fn build(&self, app: &mut App) {
         net_settings::register(app);
@@ -653,52 +687,90 @@ impl Plugin for CoopPlugin {
                 })
                 .after(nvf_play::lobby::load_switch),
             )
+            // The same order as one chain; what has nothing to do in single player runs only
+            // with [`coop_runs`]. The systems a single player game still runs say why.
             .add_systems(
                 Update,
                 (
-                    host_progress_rules,
-                    host_forms,
-                    replication::frame_clock,
-                    connect::poll,
+                    (host_progress_rules, host_forms, replication::frame_clock, connect::poll).chain().run_if(coop_runs),
+                    // The lobby screens' asks (a lobby opened or joined from the menus, the
+                    // Browse tab, a join from the main menu) and the page they show: always.
                     lobby,
-                    send,
-                    take_events,
-                    (social::pump, voice::pump, send_uses, matches::near, matches::mirror_extra).chain(),
-                    share_doors,
-                    social_mates,
-                    share_npcs,
-                    areas::coop_areas,
-                    replication::replicate,
-                    follow_looks,
-                    follow_npcs,
-                    (leash, rejoin::rejoin_host, syncing::syncing, games::sync_extra_games, games::sync_lobby_settings).chain(),
-                    scene::share_scene,
-                    downed,
-                    revive::bodies,
-                    replication::hud,
+                    (
+                        send,
+                        // Its `LockOpened` reader, skipped in single player, may read the
+                        // last frame's unlocks on the frame a lobby opens: a host has no
+                        // guest to tell yet, and the host checks a guest's at the lock
+                        // (`checks::unlock`), so nothing comes of them. `share_npcs`,
+                        // `share_doors` and the replication readers likewise.
+                        take_events,
+                        (social::pump, voice::pump, matches::near, matches::mirror_extra).chain(),
+                        share_doors,
+                        social_mates,
+                        share_npcs,
+                        areas::coop_areas,
+                        replication::replicate,
+                        follow_looks,
+                        follow_npcs,
+                    )
+                        .chain()
+                        .run_if(coop_runs),
+                    (
+                        leash.run_if(coop_runs),
+                        // Always: each reads its environment variable once and takes it out
+                        // of the environment, which a load's new run would inherit otherwise.
+                        rejoin::rejoin_host,
+                        syncing::syncing,
+                        games::sync_extra_games.run_if(coop_runs),
+                        // Always: the settings page's friendly fire and join approval rows
+                        // are what the next lobby opens with (`Coop::start_hosting`).
+                        games::sync_lobby_settings,
+                    )
+                        .chain(),
+                    (scene::share_scene, downed, revive::bodies, replication::hud).chain().run_if(coop_runs),
                 )
                     .chain()
                     .after(nvf_play::PlaySet::Physics),
             )
-            .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts))
+            .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts).run_if(coop_runs))
             .add_systems(Update, test_service::test_pickup.run_if(test_service::pickup_wanted))
+            // Always: this player's own menus pause the world in single player too
+            // (`nvf_play::coop_hold`).
             .add_systems(Update, hold_from_peers.before(nvf_play::PlaySet::Input))
-            .add_systems(Update, (track_place, hand_over_on_load, tell_failed_join.after(connect::poll).after(take_events)))
-            .add_systems(Update, traps::traps.after(replication::replicate))
-            .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)))
-            .add_systems(Update, (replication::blasts_out.before(replication::replicate), replication::blasts_in.after(replication::replicate)))
-            .add_systems(Update, (replication::shots_out.before(replication::replicate), replication::shots_in.after(replication::replicate)))
-            .add_systems(Update, (replication::impacts_out.before(replication::replicate), replication::impacts_in.after(replication::replicate)))
-            .add_systems(Update, (replication::corpses_out.before(replication::replicate), replication::corpses_in.after(replication::replicate)))
-            .add_systems(Update, far_combat::far_fights.after(areas::coop_areas).before(replication::replicate))
+            .add_systems(Update, (track_place, hand_over_on_load).run_if(coop_runs))
+            // Always: a join that failed is told on the screen it was asked from.
+            .add_systems(Update, tell_failed_join.after(connect::poll).after(take_events))
+            // Always: outside a lobby it discards this player's queued item uses, so a lobby
+            // opened later does not send the single player game's ones.
+            .add_systems(Update, send_uses.after(voice::pump).before(matches::near))
+            .add_systems(Update, traps::traps.after(replication::replicate).run_if(coop_runs))
+            .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)).run_if(coop_runs))
+            .add_systems(Update, (replication::blasts_out.before(replication::replicate), replication::blasts_in.after(replication::replicate)).run_if(coop_runs))
+            .add_systems(Update, (replication::shots_out.before(replication::replicate), replication::shots_in.after(replication::replicate)).run_if(coop_runs))
+            .add_systems(Update, (replication::impacts_out.before(replication::replicate), replication::impacts_in.after(replication::replicate)).run_if(coop_runs))
+            .add_systems(Update, (replication::corpses_out.before(replication::replicate), replication::corpses_in.after(replication::replicate)).run_if(coop_runs))
+            .add_systems(Update, far_combat::far_fights.after(areas::coop_areas).before(replication::replicate).run_if(coop_runs))
             // On the slide marker before the camera is placed, so the frame shows its view.
-            .add_systems(Update, scene::slide_spot.in_set(nvf_play::PlaySet::Physics).before(nvf_play::control::place_camera))
-            .add_systems(Update, scene::end_own_held_idle)
-            .add_systems(Update, (leave::guest_leaves.before(crate::handoff::leave), leave::tell_ended))
-            .add_systems(Last, (leave::host_ends, leave::guest_exit_hold))
+            .add_systems(Update, scene::slide_spot.in_set(nvf_play::PlaySet::Physics).before(nvf_play::control::place_camera).run_if(coop_runs))
+            .add_systems(Update, scene::end_own_held_idle.run_if(coop_runs))
+            // `tell_ended` always: the main menu's run after a lobby ended has no lobby.
+            .add_systems(Update, (leave::guest_leaves.before(crate::handoff::leave).run_if(coop_runs), leave::tell_ended))
+            // Skipped before a lobby, their readers may see the last frame's main menu or quit
+            // request on the frame one opens: the game is leaving then anyway.
+            .add_systems(Last, (leave::host_ends, leave::guest_exit_hold).run_if(coop_runs))
             .init_resource::<LitPuppets>()
-            .add_systems(Update, (stand_ins, second_listener, draw, one_body_each, scene::hide_players_in_scene, peer_lights, swimmers, peer_pipboys, peer_uses, peer_emotes).chain().after(nvf_play::PlaySet::Sync).before(crate::locomotion::walk_test))
-            .add_systems(Update, (progress::progress, story::share_story, codemod_sync::pump).chain().after(take_events));
+            .add_systems(
+                Update,
+                (stand_ins, second_listener, draw, one_body_each, scene::hide_players_in_scene, peer_lights, swimmers, peer_pipboys, peer_uses, peer_emotes)
+                    .chain()
+                    .after(nvf_play::PlaySet::Sync)
+                    .before(crate::locomotion::walk_test)
+                    .run_if(coop_runs),
+            )
+            // `progress` always: it empties `nvf_play::coop_progress`'s outbox and keeps its
+            // role current, in single player too. `codemod_sync::pump` always: it dispatches
+            // the code mods' local events in single player too.
+            .add_systems(Update, (progress::progress, story::share_story.run_if(coop_runs), codemod_sync::pump).chain().after(take_events));
     }
 }
 
@@ -1011,6 +1083,7 @@ impl Coop {
         match connect::host_link(port, &self.name, &self.host_options, &self.place, self.friendly_fire, again.as_ref()) {
             Ok((link, control)) => {
                 self.link = Some(link);
+                self.session_seen = true;
                 self.port = port;
                 self.listing_sent = None;
                 let online = test_service::service().is_some();
@@ -1078,6 +1151,7 @@ impl Coop {
         let session = Session::host_on(Box::new(nvf_coop::seam::Together::new(Box::new(transport))), Box::new(nvf_coop::seam::TogetherAdmission::new(Box::new(secret))));
         let link = Link::new(session).map_err(|e| format!("no network thread: {e}"))?;
         self.link = Some(link);
+        self.session_seen = true;
         self.local = Some((port, secret.value()));
         info!("co-op: hosting for this PC only (127.0.0.1:{port}, split screen): no router port, no firewall prompt");
         Ok((port, secret.value()))
@@ -1187,6 +1261,7 @@ impl Coop {
                     info!("co-op: joining the lobby on this PC at {addr} (split screen)");
                     self.progress.places.reset_guest();
                     self.link = Some(link);
+                    self.session_seen = true;
                     self.control = None;
                     self.joining = Joining::Finding;
                     self.finding_since = None;
@@ -1201,6 +1276,7 @@ impl Coop {
                 self.joined_code = Some(at.to_string());
                 self.progress.places.reset_guest();
                 self.link = Some(link);
+                self.session_seen = true;
                 self.control = Some(control);
                 self.joining = Joining::Finding;
                 self.finding_since = None;
@@ -5426,6 +5502,41 @@ mod tests {
         guest.start_joining(&crate::split::join_text(port, secret));
         assert!(guest.link.as_ref().unwrap().local_addr().unwrap().ip().is_loopback());
         assert!(guest.control.is_none() && coop.control.is_none());
+    }
+
+    /// The co-op systems run with a lobby, after one (what it left behind is cleaned up), and
+    /// for the perf readout's test aid; a single player game that never had one runs none.
+    #[test]
+    fn coop_systems_run_only_in_a_run_that_had_a_lobby() {
+        assert!(!runs_coop(false, false, false), "single player");
+        assert!(runs_coop(true, false, false), "a lobby open, joined or being joined");
+        assert!(runs_coop(true, true, false));
+        assert!(runs_coop(false, true, false), "after the lobby ended");
+        assert!(runs_coop(false, false, true), "the solo perf baseline");
+        // The run condition reads the same.
+        use bevy::ecs::system::RunSystemOnce;
+        let mut app = App::new();
+        app.insert_resource(Coop::new("Solo".into()));
+        assert_eq!(app.world_mut().run_system_once(coop_runs).unwrap(), replication::solo_perf());
+        let session = net::Session::host_on(Box::new(NoTransport), Box::new(nvf_coop::seam::SharedSecret::new(7).unwrap()));
+        app.world_mut().resource_mut::<Coop>().link = Some(Link::new(session).unwrap());
+        assert!(app.world_mut().run_system_once(coop_runs).unwrap(), "a link set by hand");
+    }
+
+    /// Opening a lobby turns the co-op systems on for the rest of the run, closing it
+    /// included; a join that fails before any link exists turns nothing on.
+    #[test]
+    fn a_lobby_turns_the_coop_systems_on_for_the_rest_of_the_run() {
+        let mut coop = Coop::new("Courier".into());
+        assert!(!coop.session_seen);
+        coop.host_local(None).expect("a loopback lobby");
+        assert!(coop.session_seen && coop.runs());
+        coop.stop_hosting();
+        assert!(coop.link.is_none() && coop.runs(), "closed: still on, to clean up after it");
+        let mut guest = Coop::new("Guest".into());
+        guest.start_joining("anything");
+        assert!(guest.link.is_none() && matches!(guest.joining, Joining::Failed(_)));
+        assert!(!guest.session_seen, "no link was ever made");
     }
 
     /// A guest whose host loads a save (#5908): told why it waits, not told the host was
