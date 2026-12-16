@@ -1904,7 +1904,8 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
 - On the page: Size of the sun's and the flashlight's shadow maps: 4096 draws sharper
   shadows than 2048. It takes more video memory and a little frame rate.
 - In full: The side of the shadow maps of the directional lights and the shadowed spot
-  lights, in texels: 2048 (the default) or 4096, changed while the game runs. They share
+  lights, in texels: 2048 (the default on desktop) or 4096, changed while the game runs;
+  on Android its choices are 1024 (the default) or 2048 (`[design, #7981]`). They share
   one texture: the sun's cascades, the first-person arms' shade light (on Quality) and the
   flashlight while it is on. On Sun shadows Quality the cascades are laid out for the size:
   with 4096 and Longer sun shadows they end at 1,500, 3,500 and 7,000 of the default 8,000
@@ -1913,8 +1914,9 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
   takes about 240 MiB more video memory on Quality by day in first person (five layers of 64 MiB against 16 MiB),
   144 MiB more on Performance, and 48 MiB more again with the flashlight on. No quality
   preset sets this row.
-- A list of its two choices, kept in the INI by name (2048 or 4096); an older slider number
-  in the INI still loads as the nearest choice.
+- A list of its two choices, kept in the INI by name (2048 or 4096 on desktop; 1024 or
+  2048 on Android); an older slider number in the INI still loads as the nearest choice,
+  and an existing Android INI holding `4096` falls back to the first choice (`1024`).
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `shadow-distance`: Shadow distance
@@ -2420,7 +2422,8 @@ graphics preset leaves the switch off. Enhanced turns it on.
 
 - On the page: Half or Quarter: world textures load smaller and use less video memory. Menus
   keep full size. Takes effect at the next start.
-- In full: [design, #3780] A list: Full (the default), Half, Quarter. Half and Quarter leave
+- In full: [design, #3780] A list: Full (the default on desktop; Android defaults to Half
+  `[design, #7981]`), Half, Quarter. Half and Quarter leave
   the largest one or two mip levels of each world texture out as it loads, never below 64
   texels on the longer side nor fewer than 3 levels; a block-compressed texture keeps a
   largest level whose sides are multiples of 4. Interface pictures (those in an `interface`
@@ -2659,7 +2662,8 @@ graphics preset leaves the switch off. Enhanced turns it on.
 - On the page: Smooths height steps while keeping bumps and ridges: 2 x 2 or 4 x 4 per
   landscape square, or 4 x 4 near and 2 x 2 further. Applies at the next start.
 - In full: [design, #2149, #2676] A list: Off, 2 x 2, 4 x 4 and 4 x 4 near; 4 x 4 by
-  default (smoothing on by the maintainer's decision of 2026-11-13; 4 × 4 and the recipe,
+  default on desktop and 2 x 2 by default on Android (`[design, #7981]`) (smoothing on by
+  the maintainer's decision of 2026-11-13; 4 × 4 and the recipe,
   detail, bound 8 units and thresholds 2:6, are the contributor's pick from in-game
   comparisons of 2026-11-15, for the maintainer to confirm). Detail evens out height steps while keeping
   bumps and ridges; 4 × 4 gives rounder silhouettes, 2 × 2 a quarter of the geometry for

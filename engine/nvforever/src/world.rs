@@ -1889,11 +1889,12 @@ pub(crate) enum AndroidDrainCap {
     StalledNoProgress,
 }
 
-/// Latched once Android's initial loading drain (`streamer.settled`, `LateMeshes`,
-/// `pipeline_prewarm`, and active model read-pool work) completes—or hits a bounded
-/// progress-aware fallback cap—and reset whenever `!streamer.settled` (#7981).
+/// Latched once Android's loading drain (`streamer.settled`, `LateMeshes`, `pipeline_prewarm`,
+/// and active model read-pool work) completes while a loading screen is up
+/// (`loading.starting() || loading.travelling()`)—or hits a bounded progress-aware fallback
+/// cap—and reset whenever no loading screen is up or `!streamer.settled` (#7981).
 /// Prevents premature `pipboy: warm-up` collision without ever risking an infinite
-/// loading-screen hang if additions keep trickling or a read stalls.
+/// loading-screen hang or holding `Loading::render_busy` during play/seamless swaps.
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq)]
 pub(crate) struct AndroidLoadDrain {
     pub(crate) drained: bool,
@@ -1904,10 +1905,13 @@ pub(crate) struct AndroidLoadDrain {
 }
 
 impl AndroidLoadDrain {
-    /// Advance the post-settle drain state by `dt` real seconds. Returns `Some(cap)` on
-    /// the frame a bounded fallback force-latches `drained = true`.
+    /// Advance the post-settle drain state by `dt` real seconds while a loading screen is up
+    /// (`screen_up`). Returns `Some(cap)` on the frame a bounded fallback force-latches
+    /// `drained = true`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(
         &mut self,
+        screen_up: bool,
         settled: bool,
         dt: f32,
         late_waiting: usize,
@@ -1915,7 +1919,7 @@ impl AndroidLoadDrain {
         prewarm_pending: bool,
         models_in_flight: usize,
     ) -> Option<AndroidDrainCap> {
-        if !settled {
+        if !screen_up || !settled {
             *self = Self::default();
             return None;
         }
@@ -1956,8 +1960,8 @@ impl AndroidLoadDrain {
     }
 }
 
-fn loading_render_busy(settled: bool, is_android: bool, drained: bool) -> bool {
-    !settled || (is_android && !drained)
+fn loading_render_busy(settled: bool, is_android: bool, screen_up: bool, drained: bool) -> bool {
+    !settled || (is_android && screen_up && !drained)
 }
 
 /// Mark the meshes of new entities changed again over the next frames while the upload
@@ -2155,6 +2159,36 @@ fn pipeline_progress(last: &mut Option<u32>, busy: u32, screen_up: bool) -> bool
 #[allow(clippy::too_many_arguments)]
 pub fn loading_gate(
     streamer: Res<Streamer>,
+    loading: ResMut<nvf_play::loading::Loading>,
+    gate: Res<crate::pipeline_gate::PipelineGate>,
+    wait: ResMut<nvf_play::seamless::RenderWait>,
+    time: Option<Res<Time<Real>>>,
+    late: Option<Res<LateMeshes>>,
+    prewarm: Option<Res<crate::pipeline_prewarm::PrewarmPending>>,
+    models: Option<Res<nvf_assets::ModelCache>>,
+    drain: Option<ResMut<AndroidLoadDrain>>,
+    fallback_drain: Local<AndroidLoadDrain>,
+    last_busy: Local<Option<u32>>,
+) {
+    loading_gate_with(
+        streamer,
+        loading,
+        gate,
+        wait,
+        time,
+        late,
+        prewarm,
+        models,
+        drain,
+        fallback_drain,
+        last_busy,
+        cfg!(target_os = "android"),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn loading_gate_with(
+    streamer: Res<Streamer>,
     mut loading: ResMut<nvf_play::loading::Loading>,
     gate: Res<crate::pipeline_gate::PipelineGate>,
     mut wait: ResMut<nvf_play::seamless::RenderWait>,
@@ -2165,11 +2199,13 @@ pub fn loading_gate(
     mut drain: Option<ResMut<AndroidLoadDrain>>,
     mut fallback_drain: Local<AndroidLoadDrain>,
     mut last_busy: Local<Option<u32>>,
+    is_android: bool,
 ) {
+    let screen_up = loading.starting() || loading.travelling();
     // macOS: the render thread spreads pipeline creates over a loading screen's frames
     // (vendored bevy_render `nvf_set_loading_screen`), so the screen keeps drawing.
     if cfg!(target_os = "macos") {
-        bevy::render::render_resource::nvf_set_loading_screen(loading.starting() || loading.travelling());
+        bevy::render::render_resource::nvf_set_loading_screen(screen_up);
     }
     let now = nvf_play::seamless::RenderWait { frames: gate.frames(), pipelines: gate.busy_for_travel(), cells: streamer.cells_to_draw() };
     if *wait != now {
@@ -2185,6 +2221,7 @@ pub fn loading_gate(
         None => &mut *fallback_drain,
     };
     let cap = drain_state.step(
+        screen_up,
         streamer.settled,
         dt,
         late_waiting,
@@ -2193,7 +2230,7 @@ pub fn loading_gate(
         models_in_flight,
     );
     if let Some(cap) = cap {
-        if cfg!(target_os = "android") {
+        if is_android {
             warn!(
                 "world: android load drain cap reached ({cap:?} after {:.2}s total, {:.2}s stalled; late_meshes={late_waiting}, prewarm_pending={prewarm_pending}, models_in_flight={models_in_flight}); continuing",
                 drain_state.elapsed_secs,
@@ -2201,7 +2238,7 @@ pub fn loading_gate(
             );
         }
     }
-    let busy = loading_render_busy(streamer.settled, cfg!(target_os = "android"), drain_state.drained);
+    let busy = loading_render_busy(streamer.settled, is_android, screen_up, drain_state.drained);
     if loading.render_busy != busy {
         loading.render_busy = busy;
     }
@@ -5004,23 +5041,74 @@ mod late_mesh_tests {
         assert_eq!(despawn_per_frame(false), DESPAWN_PER_FRAME);
         assert_eq!(despawn_per_frame(true), ANDROID_DESPAWN_PER_FRAME);
 
-        // Drain latch stays false until settled + LateMeshes + prewarm + read-pool all finish.
+        // Drain latch stays false until screen_up + settled + LateMeshes + prewarm + read-pool all finish.
         let mut drain = AndroidLoadDrain::default();
-        assert_eq!(drain.step(false, 0.5, 0, 0, false, 0), None);
+        assert_eq!(drain.step(false, true, 0.5, 0, 0, false, 0), None);
+        assert!(!drain.drained, "in-play without a loading screen does not run or latch the drain");
+        assert!(!loading_render_busy(true, true, false, drain.drained), "settled world in play is never held render_busy");
+        assert_eq!(drain.step(true, false, 0.5, 0, 0, false, 0), None);
         assert!(!drain.drained);
-        assert_eq!(drain.step(true, 0.5, 5, 0, false, 0), None);
+        assert_eq!(drain.step(true, true, 0.5, 5, 0, false, 0), None);
         assert!(!drain.drained);
-        assert_eq!(drain.step(true, 0.5, 0, 5, true, 0), None);
+        assert_eq!(drain.step(true, true, 0.5, 0, 5, true, 0), None);
         assert!(!drain.drained);
-        assert_eq!(drain.step(true, 0.5, 0, 5, false, 2), None);
+        assert_eq!(drain.step(true, true, 0.5, 0, 5, false, 2), None);
         assert!(!drain.drained);
-        assert_eq!(drain.step(true, 0.5, 0, 5, false, 0), None);
+        assert_eq!(drain.step(true, true, 0.5, 0, 5, false, 0), None);
         assert!(drain.drained);
-        // Once latched, stray post-settle late meshes cannot deadlock dismissal; unsettled resets it.
-        assert_eq!(drain.step(true, 0.5, 12, 5, true, 1), None);
+        // Once latched while screen_up, stray late meshes cannot deadlock dismissal; unsettled or screen drop resets it.
+        assert_eq!(drain.step(true, true, 0.5, 12, 5, true, 1), None);
         assert!(drain.drained);
-        assert_eq!(drain.step(false, 0.5, 0, 5, false, 0), None);
+        assert_eq!(drain.step(true, false, 0.5, 0, 5, false, 0), None);
         assert!(!drain.drained);
+        assert_eq!(drain.step(true, true, 0.5, 0, 5, false, 0), None);
+        assert!(drain.drained);
+        assert_eq!(drain.step(false, true, 0.5, 0, 5, false, 0), None);
+        assert!(!drain.drained, "dropping the loading screen resets AndroidLoadDrain");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_android_loading_gate(
+        streamer: Res<Streamer>,
+        loading: ResMut<nvf_play::loading::Loading>,
+        gate: Res<crate::pipeline_gate::PipelineGate>,
+        wait: ResMut<nvf_play::seamless::RenderWait>,
+        time: Option<Res<Time<Real>>>,
+        late: Option<Res<LateMeshes>>,
+        prewarm: Option<Res<crate::pipeline_prewarm::PrewarmPending>>,
+        models: Option<Res<nvf_assets::ModelCache>>,
+        drain: Option<ResMut<AndroidLoadDrain>>,
+        fallback_drain: Local<AndroidLoadDrain>,
+        last_busy: Local<Option<u32>>,
+    ) {
+        loading_gate_with(streamer, loading, gate, wait, time, late, prewarm, models, drain, fallback_drain, last_busy, true);
+    }
+
+    fn test_streamer(settled: bool) -> Streamer {
+        Streamer {
+            radius: 1,
+            loaded: HashMap::new(),
+            fades: HashMap::new(),
+            fade_secs: 0.0,
+            settled,
+            arrival: None,
+            per_frame: 1,
+            spawning: HashMap::new(),
+            dying: Vec::new(),
+            ahead: ReadAhead::default(),
+            hide: Vec::new(),
+            interior: None,
+            light_scale: 1.0,
+            managed: std::collections::HashSet::new(),
+            manage_actors: false,
+            stats: StreamStats::default(),
+            buffer: crate::cell_buffer::CellBuffer::default(),
+            centre: None,
+            waiting: Vec::new(),
+            model_overrides: HashMap::new(),
+            coop_areas: Vec::new(),
+            travels: 0,
+        }
     }
 
     #[test]
@@ -5030,23 +5118,24 @@ mod late_mesh_tests {
         for (late_w, prewarm, models) in [(4usize, false, 0usize), (0, true, 0), (0, false, 1), (3, true, 2)] {
             let mut drain = AndroidLoadDrain::default();
             // Frame 0 establishes the initial pending baseline (counts as initial sample, stalled=0).
-            assert_eq!(drain.step(true, 0.1, late_w, 0, prewarm, models), None);
-            assert!(loading_render_busy(true, true, drain.drained));
-            assert!(!loading_render_busy(true, false, drain.drained), "desktop never waits on AndroidLoadDrain");
+            assert_eq!(drain.step(true, true, 0.1, late_w, 0, prewarm, models), None);
+            assert!(loading_render_busy(true, true, true, drain.drained));
+            assert!(!loading_render_busy(true, false, true, drain.drained), "desktop never waits on AndroidLoadDrain");
+            assert!(!loading_render_busy(true, true, false, drain.drained), "in-play without loading screen never waits on AndroidLoadDrain");
 
             // Advance just shy of the stall cap: still waiting.
-            assert_eq!(drain.step(true, ANDROID_DRAIN_STALL_SECS - 0.2, late_w, 0, prewarm, models), None);
+            assert_eq!(drain.step(true, true, ANDROID_DRAIN_STALL_SECS - 0.2, late_w, 0, prewarm, models), None);
             assert!(!drain.drained);
-            assert!(loading_render_busy(true, true, drain.drained));
+            assert!(loading_render_busy(true, true, true, drain.drained));
 
             // Crossing the stall cap force-latches with StalledNoProgress and unblocks loading_gate.
             assert_eq!(
-                drain.step(true, 0.25, late_w, 0, prewarm, models),
+                drain.step(true, true, 0.25, late_w, 0, prewarm, models),
                 Some(AndroidDrainCap::StalledNoProgress),
                 "persistent ({late_w}, {prewarm}, {models}) must trip stall cap"
             );
             assert!(drain.drained);
-            assert!(!loading_render_busy(true, true, drain.drained));
+            assert!(!loading_render_busy(true, true, true, drain.drained));
         }
 
         // 2. Continuously trickling work (late_marked advancing every frame so stalled_secs resets)
@@ -5056,20 +5145,21 @@ mod late_mesh_tests {
         let mut cap = None;
         for step_idx in 0..20 {
             marked += 10;
-            cap = trickle.step(true, 0.5, 16, marked, true, 1);
+            cap = trickle.step(true, true, 0.5, 16, marked, true, 1);
             if cap.is_some() {
                 assert!(step_idx >= 15, "total cap should not fire before {ANDROID_DRAIN_MAX_SECS}s");
                 break;
             }
             assert!(!trickle.drained);
-            assert!(loading_render_busy(true, true, trickle.drained));
+            assert!(loading_render_busy(true, true, true, trickle.drained));
         }
         assert_eq!(cap, Some(AndroidDrainCap::TotalTimeout));
         assert!(trickle.drained);
-        assert!(!loading_render_busy(true, true, trickle.drained));
+        assert!(!loading_render_busy(true, true, true, trickle.drained));
 
-        // 3. Full ECS `loading_gate` integration check: persistent LateMeshes + PrewarmPending
-        //    advances `AndroidLoadDrain` via `Time<Real>` and force-latches instead of hanging.
+        // 3. Full ECS `loading_gate` integration check: while a loading screen is up
+        //    (`starting()`), persistent LateMeshes + PrewarmPending gates `render_busy`
+        //    and advances `AndroidLoadDrain` via `Time<Real>` until force-latched.
         let mut app = App::new();
         let mut time = Time::<Real>::default();
         time.advance_by(std::time::Duration::from_secs_f32(0.1));
@@ -5077,37 +5167,18 @@ mod late_mesh_tests {
             .init_resource::<LateMeshes>()
             .insert_resource(crate::pipeline_prewarm::PrewarmPending(true))
             .init_resource::<AndroidLoadDrain>()
-            .init_resource::<nvf_play::loading::Loading>()
+            .insert_resource(nvf_play::loading::Loading::starting_for_test(false))
             .init_resource::<crate::pipeline_gate::PipelineGate>()
             .init_resource::<nvf_play::seamless::RenderWait>()
-            .insert_resource(Streamer {
-                radius: 1,
-                loaded: HashMap::new(),
-                fades: HashMap::new(),
-                fade_secs: 0.0,
-                settled: true,
-                arrival: None,
-                per_frame: 1,
-                spawning: HashMap::new(),
-                dying: Vec::new(),
-                ahead: ReadAhead::default(),
-                hide: Vec::new(),
-                interior: None,
-                light_scale: 1.0,
-                managed: std::collections::HashSet::new(),
-                manage_actors: false,
-                stats: StreamStats::default(),
-                buffer: crate::cell_buffer::CellBuffer::default(),
-                centre: None,
-                waiting: Vec::new(),
-                model_overrides: HashMap::new(),
-                coop_areas: Vec::new(),
-                travels: 0,
-            })
-            .add_systems(Update, loading_gate);
+            .insert_resource(test_streamer(true))
+            .add_systems(Update, run_android_loading_gate);
 
         app.update();
         assert!(!app.world().resource::<AndroidLoadDrain>().drained);
+        assert!(
+            app.world().resource::<nvf_play::loading::Loading>().render_busy,
+            "Android loading screen must stay render_busy while drain is pending"
+        );
 
         app.world_mut()
             .resource_mut::<Time<Real>>()
@@ -5118,6 +5189,42 @@ mod late_mesh_tests {
             "loading_gate must force-latch AndroidLoadDrain after bounded stall window"
         );
         assert!(!app.world().resource::<nvf_play::loading::Loading>().render_busy);
+    }
+
+    #[test]
+    fn android_settled_world_in_play_is_not_held_render_busy_even_after_settled_toggles() {
+        let mut app = App::new();
+        let mut time = Time::<Real>::default();
+        time.advance_by(std::time::Duration::from_secs_f32(0.1));
+        let mut late = LateMeshes::default();
+        late.waiting.push(LateMeshEntry { entity: Entity::PLACEHOLDER, at: 1, next_step: 0 });
+        app.insert_resource(time)
+            .insert_resource(late)
+            .insert_resource(crate::pipeline_prewarm::PrewarmPending(true))
+            .init_resource::<AndroidLoadDrain>()
+            .init_resource::<nvf_play::loading::Loading>()
+            .init_resource::<crate::pipeline_gate::PipelineGate>()
+            .init_resource::<nvf_play::seamless::RenderWait>()
+            .insert_resource(test_streamer(true))
+            .add_systems(Update, run_android_loading_gate);
+
+        // Settled in play (no loading screen up): never held render_busy even with pending LateMeshes/prewarm.
+        app.update();
+        assert!(!app.world().resource::<nvf_play::loading::Loading>().render_busy);
+        assert!(!app.world().resource::<AndroidLoadDrain>().drained);
+
+        // Seamless swap or interior waiting actor briefly clears `settled`: busy only while `!settled`.
+        app.world_mut().resource_mut::<Streamer>().settled = false;
+        app.update();
+        assert!(app.world().resource::<nvf_play::loading::Loading>().render_busy);
+
+        // Once settled again in play, render_busy clears immediately without waiting for drain/caps.
+        app.world_mut().resource_mut::<Streamer>().settled = true;
+        app.update();
+        assert!(
+            !app.world().resource::<nvf_play::loading::Loading>().render_busy,
+            "settled world in play must clear render_busy immediately after seamless/interior transition"
+        );
     }
 
     #[test]
