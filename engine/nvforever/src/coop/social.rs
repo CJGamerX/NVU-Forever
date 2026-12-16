@@ -334,8 +334,15 @@ impl GameRule for Party {
                 Some(forms) if !forms.actor(actor) && actor >> 24 != 0xFF => Verdict::Drop(Reason::Rule("party: not a placed actor")),
                 _ => Verdict::Accept,
             },
-            Some(Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. }) => Verdict::Accept,
-            Some(Msg::Reply { .. }) => Verdict::Drop(Reason::HostOnly),
+            Some(Msg::Activate { reference, .. }) => {
+                if reference == 0 {
+                    Verdict::Drop(Reason::Bounds)
+                } else {
+                    Verdict::Accept
+                }
+            }
+            Some(Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. } | Msg::Button { .. }) => Verdict::Accept,
+            Some(Msg::Reply { .. } | Msg::MenuReply { .. }) => Verdict::Drop(Reason::HostOnly),
             None => Verdict::Drop(Reason::Rule("party: unreadable")),
         }
     }
@@ -1212,6 +1219,24 @@ mod tests {
         for (id, phase, want) in [(0, 0, Verdict::Accept), (n, nvf_coop::net::emote::ONCE, Verdict::Accept), (n + 1, 0, Verdict::Drop(Reason::Bounds)), (1, 9, Verdict::Drop(Reason::Bounds))] {
             assert_eq!(EmoteBounds.check(&ctx, &Subject::Msg(&state(id, phase))), want, "emote {id}, phase {phase}");
         }
+    }
+
+    #[test]
+    fn party_menu_messages_check_sender_table_bounds_and_host_only() {
+        use fnv_game::coop_party::Refusal;
+        use fnv_game::coop_party_menu::MenuReply;
+        use nvf_play::coop_party::Msg;
+        let acts = host_rules(Open::default());
+        let now = Instant::now();
+        let activate = Msg::Activate { seq: 1, reference: 0x000A_CDA3 }.encode();
+        let zero_ref = Msg::Activate { seq: 1, reference: 0 }.encode();
+        let button = Msg::Button { seq: 2, index: 2 }.encode();
+        let reply = Msg::MenuReply { seq: 1, reply: MenuReply::refused(Refusal::Busy) }.encode();
+        assert_eq!(check(&acts, 1, game::PARTY, 0, activate.clone(), now), Verdict::Accept);
+        assert_eq!(check(&acts, 1, game::PARTY, 1, activate, now), Verdict::Drop(Reason::Rule("party: not for the host")));
+        assert_eq!(check(&acts, 1, game::PARTY, 0, zero_ref, now), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check(&acts, 1, game::PARTY, 0, button, now), Verdict::Accept);
+        assert_eq!(check(&acts, 1, game::PARTY, 0, reply, now), Verdict::Drop(Reason::HostOnly));
     }
 
     #[test]

@@ -168,6 +168,66 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   goes to N guest(s)`), not a guest's send or either game showing a blast. The pieces are
   unit-tested (the guard's rate, `check_blast`, which blasts are shared).
 
+## A guest's hit on the host's world (`nvf_coop::net::HitView`, `nvf_play::combat::remote_hits`)
+
+- [design] A guest's game decides its player's hits and sends each to the host, which applies
+  it to the one world's actor. A hit carries what it was beyond its damage (required
+  feature 7765 revision 1): a flag byte (a sneak attack), the ammunition of a shot, the
+  explosion a blast's hit is, the weapon poison the hit gave, and where it struck with the way
+  it was going. Nothing is carried that the host can read from its own records.
+- What the host does with it, as its own hit would: the weapon's object effect (or, for a blow
+  with no weapon, the attacker's unarmed attack effect), the weapon's critical effect on a
+  critical hit, a blast's object effect, the ammunition's fatigue damage (a bean bag takes
+  fatigue), the effects' areas, the push on the body part struck (a kill's ragdoll falls
+  the way the shot went) and what the scripts' hit blocks read (`GetHit3DData`,
+  `GetHitExtendedFlag 7`). The same goes the other way: the host's NPCs' hits on a guest's
+  player carry their effects.
+- The host's checks (guard rules): the ammunition must be one the weapon loads; the blast
+  form must be an explosion and the poison form an item a player can carry; a point must lie within
+  `BLAST_REACH` (30000 units) of the guest's feet, and is only used within `HIT_POINT_REACH`
+  (768 units, [design]: a large creature's reach and about a second of a fast one's run) of the
+  target, as the guest's copy of a moving actor is a little behind. A hit that fails a check
+  is dropped; a point that is too far off is dropped and the hit still lands.
+- An effect is only given by a weapon that can give it: a blast's effect only for a weapon
+  that can set that explosion off (`blast_effect`), a poison only on a weapon that takes one
+  (melee and unarmed, not a gun).
+- Not carried [design]: the hit's projectile, the base weapon damage the scripts' getter
+  reads, and an unarmed effect that needs a power attack. Those hits still land with their
+  damage and their other effects.
+- Single player is unchanged: the new fields are set on every hit (`HitInfo.ammo`, `blast`) but read only by co-op.
+- Smoke: none yet (the test guest has no window); the pieces are unit-tested (the codec, the
+  guard's checks, the host's checks, the effects, the push).
+
+## Impacts (`nvf_coop::repl::Impact`, nvforever `coop/replication.rs`)
+
+- [design] Every player's game shows and sounds the impacts the others' shots made: the spark
+  or dust on a wall, the decal, the blood on an actor and the sound (item kind 0x18, required
+  feature 7765 revision 1). Damage is not part of it: it already reaches the host's world as hits.
+- The item: the IPCT form, the position, the surface normal (a unit vector, within a tenth;
+  one that is not does not parse), the reference of the actor struck (0: a surface) and two
+  flags (no spray, no decal). The way the shot went is taken as against the normal.
+- Authority, as for explosions: the host sends the impacts its own game showed of its
+  player's and its NPCs' shots; a guest sends only those its own player's shots made, to the
+  host, which shows them and passes them on to the other guests, never back to the sender.
+  The host leaves out two kinds, which the guests already show: where a flame, beam or
+  flying missile landed (`launch_worth`; #7764 sends that flight whole as `Shot`, item kind
+  0x16, and the guest's copy lands with its own impact), and a guest's stand-in's shots (that
+  guest showed its own impact and sends it). Each impact has one source, so nothing is shown
+  twice. A game that receives one shows it with no
+  shooter, so no detection event rises, and does not send it on.
+- Who sees it: the guests in the place of the sender and within `BLAST_SIGHT` (the replication
+  reach) of the impact. Not stored: an impact that arrives while the game is not in play is
+  dropped; a guest that comes later sees no replay.
+- The host's checks (guard rules): the form not 0 and an IPCT record, the position finite and
+  within `BLAST_REACH` of the guest's feet, at most a burst of 40 and 30 a second [design: an
+  automatic weapon's shots]. Each game keeps at most 64 impacts between two sends [design].
+- Not carried: the blood a shot leaves on the wall behind an actor (it shows no model and
+  plays no sound; each game's own shot makes its own), and impacts the game makes outside the
+  four places a shot, a blow or a splash is shown.
+- The stream: every impact goes on the reliable stream, so an automatic weapon sends many a
+  second [design: first version; the 64-impact bound and the guard's rate cap keep it
+  bounded]. A full stream refuses the item and that impact is not shown elsewhere.
+
 ## Settings
 
 Gameplay > Co-op: `name-tags`, `name-tag-near`, `name-tag-far`. All three are greyed while the

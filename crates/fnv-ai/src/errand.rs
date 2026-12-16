@@ -649,6 +649,11 @@ impl Ai {
                 return;
             }
             self.unseen_greets.remove(&actor);
+            // A co-op host's story NPC waits for every player to be near, as a Dialogue
+            // package's greet does (`crate::carry`, `Game::story_gate_npc`).
+            if object == FormId::PLAYER_REF && game.story_gate_npc(actor) {
+                return;
+            }
             match game.force_greet(actor, None) {
                 Ok(line) => {
                     let greeting = crate::carry::greets(game, actor);
@@ -831,7 +836,7 @@ impl Ai {
         let mut enemy = None;
         for c in candidates {
             let Some(at) = goal::place_of_ref(game, c) else { continue };
-            if at.space != feet.space || !a.trigger.holds(game, feet, at) {
+            if at.space != feet.space || !a.trigger.holds_actor(game, feet, c, at) {
                 continue;
             }
             let counts = match a.target {
@@ -841,7 +846,7 @@ impl Ai {
             };
             if counts && game.spring_ambush(actor, c, anchor, |game, cell, pos| {
                 let measured = Place { space: goal::space_of_cell(game.world.placed, cell), pos };
-                measured.space == feet.space && a.trigger.holds(game, feet, measured)
+                measured.space == feet.space && a.trigger.holds_actor(game, feet, c, measured)
             }) {
                 enemy = Some((c, hdist(at.pos, feet.pos)));
                 break;

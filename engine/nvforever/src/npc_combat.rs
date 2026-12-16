@@ -831,6 +831,10 @@ pub struct Fighters {
     poses: HashMap<u32, Pose>,
     /// Co-op puppets' poses (coop.rs): kept until changed, not cleared each frame.
     puppets: HashMap<u32, Pose>,
+    /// The aim of actors carrying out a weapon use (`use_weapon`, #8274), set anew each
+    /// frame by its shooter: `fight` leaves them alone and gives them no pose, and
+    /// without one `attack_anims` neither aims them nor plays their shots.
+    users: HashMap<u32, Pose>,
     /// The blows each fighter's block took, wrapping: the host sends it with the fighter's
     /// state (`net::NpcState::blocks`), and a guest's copy plays a block hit for each.
     block_hits: HashMap<u32, u8>,
@@ -874,6 +878,24 @@ pub struct PuppetPose {
     pub blocking: bool,
 }
 
+/// The aim of an actor carrying out a weapon use ([`Fighters::set_users`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UserPose {
+    /// From its eyes to what it aims at ([`aim_pitch`]).
+    pub pitch: f32,
+    /// The weapon drawn on it.
+    pub weapon: Option<FormId>,
+    pub sights: bool,
+    /// The flat distance to its target, and, for a melee use, where their bodies touch.
+    pub distance: f32,
+    pub contact: Option<f32>,
+}
+
+/// The pitch from `eyes` to `at`, radians, negative looks down.
+pub fn aim_pitch(eyes: V3, at: V3) -> f32 {
+    (at[2] - eyes[2]).atan2((at[0] - eyes[0]).hypot(at[1] - eyes[1]))
+}
+
 impl Fighters {
     /// A co-op puppet aims (and may attack) as a fighter does, or (None) stands down.
     pub fn set_puppet(&mut self, actor: u32, pose: Option<PuppetPose>) {
@@ -887,8 +909,15 @@ impl Fighters {
         }
     }
 
+    /// Who aims for a weapon use this frame (`use_weapon::shoot`), in place of last
+    /// frame's; a fighter's own pose comes first ([`Fighters::pose`]).
+    pub fn set_users(&mut self, aims: impl IntoIterator<Item = (u32, UserPose)>) {
+        self.users.clear();
+        self.users.extend(aims.into_iter().map(|(id, a)| (id, Pose { pitch: a.pitch, weapon: a.weapon, sights: a.sights, distance: a.distance, contact: a.contact, ..Pose::default() })));
+    }
+
     fn pose(&self, actor: u32) -> Option<&Pose> {
-        self.poses.get(&actor).or_else(|| self.puppets.get(&actor))
+        self.poses.get(&actor).or_else(|| self.users.get(&actor)).or_else(|| self.puppets.get(&actor))
     }
 
     /// The pitch from a fighting actor's eyes to its target's chest, while it fights.
@@ -939,7 +968,7 @@ impl Fighters {
     /// there already): a lunge's clip carries it no further (`attack_anims::carry`,
     /// docs/spec-notes/actors.md §8.13) [design].
     pub fn lunge_room(&self, actor: u32) -> Option<f32> {
-        self.poses.get(&actor).and_then(|p| Some((p.distance - p.contact.or(p.stop)?).max(0.0)))
+        self.poses.get(&actor).or_else(|| self.users.get(&actor)).and_then(|p| Some((p.distance - p.contact.or(p.stop)?).max(0.0)))
     }
 
     /// `actor` takes turns with its body guns or not (`body_weapons`, #2739).
@@ -3162,7 +3191,7 @@ pub(crate) fn fight(
                 && clock >= fighter.recoil_until
                 && fighter.seen_for >= REACTION_SECONDS
                 && hold.is_none_or(|h| h.anim.stage == Stage::Drawn);
-            let pitch = (tchest[2] - eyes[2]).atan2((tchest[0] - eyes[0]).hypot(tchest[1] - eyes[1]));
+            let pitch = aim_pitch(eyes, tchest);
             // Down the sights while it fires at a far target, from the hip near.
             let sight_fov = match &arm {
                 Arm::Gun(w) => c.forms.weapons.get(w).map_or(0.0, |ws| ws.sight_fov),

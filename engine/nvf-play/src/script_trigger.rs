@@ -415,6 +415,7 @@ pub fn crossed_projectile_zones(vols: &[(FormId, TriggerShape)], from: [f32; 3],
 /// looked up but nobody enters or leaves. `assets`: the archives a model not read yet
 /// is read from (none: such a model has no volumes).
 pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Option<&nvf_assets::GameData>, player: Option<Capsule>, joining: bool) {
+    rt.game.player.live_capsule = player.map(|c| [c.radius, c.height]);
     let guest = rt.triggers.held_for_guest(rt.game.coop_guest, joining);
     let data = rt.game.data;
     let mut candidates: Vec<FormId> = Vec::new();
@@ -996,6 +997,7 @@ mod tests {
             for _ in 0..3 {
                 assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0), "outside the 50-unit box");
             }
+            assert_eq!(rt.game.player.live_capsule, Some([20.0, 128.0]));
             assert!(!rt.triggers.inside.contains(&(TRIG_REF, FormId::PLAYER_REF)));
             assert_eq!(half_x(rt), 50.0, "the cached volume is the record's");
             assert_eq!(on_trigger(rt, &mut sim, "GetPrimitiveBound X"), 50.0, "the getter reads the record's bound");

@@ -182,6 +182,12 @@ lobby_rows! {
             names: ["Short", "Normal", "Long", "Far"],
             default: "Normal",
             requires: []
+        },
+        switch "shared-faction-standing" {
+            label: "Shared faction standing",
+            note: "On: every player has the host's reputations and faction standing, but a disguise fools a faction only for the player wearing it. Each player's own save keeps its own standing.",
+            default: false,
+            requires: []
         }
     }
     "Progression" {
@@ -462,6 +468,9 @@ pub fn load(world: &mut World) {
     if std::env::var("NVF_COOP_FRIENDLY_FIRE").is_ok_and(|v| v == "1") {
         settings.own.insert("friendly-fire".into(), "1".into());
     }
+    if std::env::var("NVF_COOP_SHARED_STANDING").is_ok_and(|v| v == "1") {
+        settings.own.insert("shared-faction-standing".into(), "1".into());
+    }
     if let Some(name) = std::env::var("NVF_COOP_DIFFICULTY_LOCK").ok().and_then(|v| ROWS.iter().find(|r| r.key == "difficulty-lock").and_then(|r| r.normalize(&v))) {
         settings.own.insert("difficulty-lock".into(), name);
     }
@@ -657,6 +666,8 @@ mod tests {
         assert!(s.on("kill-in-conversation"));
         assert!(!s.on("extra-coop-games"));
         assert!(s.on("coop-ask"));
+        // Owner's choice: each player keeps their own standing unless the host turns this on.
+        assert!(!s.on("shared-faction-standing"));
         assert!(!s.on("not-a-row"));
         assert!(!s.is_set("friendly-fire"));
     }
@@ -818,7 +829,7 @@ mod tests {
         let heads: Vec<&str> = SECTIONS.iter().map(|(h, _)| *h).collect();
         assert_eq!(heads, ["Gameplay", "Progression", "Social"]);
         let keys = |h: &str| SECTIONS.iter().find(|(s, _)| *s == h).map(|(_, k)| k.to_vec()).unwrap();
-        assert_eq!(keys("Gameplay"), ["friendly-fire", "kill-in-conversation", "difficulty-lock", "coop-ask", "coop-voice-range"]);
+        assert_eq!(keys("Gameplay"), ["friendly-fire", "kill-in-conversation", "difficulty-lock", "coop-ask", "coop-voice-range", "shared-faction-standing"]);
         assert_eq!(keys("Progression"), ["quest-sync"]);
         assert_eq!(keys("Social"), ["extra-coop-games", "party-mode"]);
         for r in ROWS {
