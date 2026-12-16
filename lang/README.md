@@ -29,7 +29,7 @@ name = "Deutsch"
 - Write your own words. Don't copy the original game's strings into a file
   (LEGAL.md).
 - The settings page's own words are its tabs and categories (`Gameplay`, `Saving`, …),
-  the Tweaks tab's groups and categories, `Search`, `Changed`, `Keyboard search`,
+  the Tweaks tab's groups and categories, `Search` (the search box's name), `Changed`,
   `Previous Category`, `Next Category` and what an empty list says (`No settings here.`, `No results.`, `No changed settings.`). The
   search finds a row by its words in the language shown and in English, and by its INI
   key, so a translation never hides a row from it. A word with no line reads in English, in
@@ -77,7 +77,18 @@ still be a text NVForever writes (found in the sources), and each translation mu
 its line's `{places}`. A line whose English is changed in the code fails the check until
 the file is updated too. And each text the code hands to `tr("…")` or `trf("…")` must
 have a line in every file shipped here (#3146), so a new text cannot be left English by
-forgetting them.
+forgetting them. The same holds for NVForever's own word given to `word("sName", "…")` or
+`verb("sName", "…")` (`engine/nvf-play/src/pipboy/labels.rs`). And every file has a line for
+each English text another file here has (#5956): a line added to one language is added
+to all of them.
+
+The HUD (`HP`, `AP`, `CND`, the sneak words), the prompt under the crosshair (`Open`,
+`Take`, `Steal`, `Locked (Easy)`, `[Empty]` …), the container and barter menus (their
+list titles, `Take All`, `Accept`, `Exit`) and the dialogue box's Goodbye hint show the
+install's own word first: a localized install's language plugin defines a game setting
+for most of them (`sStatsCNDAbbrev`, `sTargetTypeOpen`, `sSneakDetected`, `sTakeAll` …),
+and a Russian install's words are drawn. Where the load order defines none (an English
+install), they are NVForever's words through these files (#5956).
 
 What goes through these files today: the main menu and the pause menu (their entries,
 Back, Defaults, the quit and keep questions), the settings page (its tabs, rows, notes,

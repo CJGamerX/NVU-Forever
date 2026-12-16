@@ -180,6 +180,10 @@ pub struct CodemodDevToolsState {
     cached_portal_count: usize,
     cached_vehicle_count: usize,
     cached_raycast_count: usize,
+    cached_budget: crate::codemod_gltf::CodeModAssetBudget,
+    cached_asset_diag: nvf_play::codemod_p3_1_assets::AssetDiagnosticsSnapshot,
+    cached_cache_entries: usize,
+    cached_cache_evictions: u64,
     cached_motion: Option<MotionSummary>,
     /// The Record button was pressed: seconds of motion capture to ask for.
     capture_click: Option<f32>,
@@ -206,6 +210,10 @@ impl Default for CodemodDevToolsState {
             cached_portal_count: 0,
             cached_vehicle_count: 0,
             cached_raycast_count: 0,
+            cached_budget: Default::default(),
+            cached_asset_diag: Default::default(),
+            cached_cache_entries: 0,
+            cached_cache_evictions: 0,
             cached_motion: None,
             capture_click: None,
             repl_runtime: ReplRuntime::Luau,
@@ -384,6 +392,11 @@ fn scan_mod_dir_rec(
     }
 }
 
+/// [design] A successful reload can queue new asset requests in this Update.
+/// Consumers must see the eviction before resolving those requests.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CodemodHotReloadEvictSet;
+
 /// Plugin registering Pillar 7 (`3G`) Code Mod DevTools (`F8` overlay, hot-reload
 /// file watcher, sandboxed REPL, and 3D wireframe debug gizmos).
 pub struct CodemodDevToolsPlugin {
@@ -406,6 +419,7 @@ impl Plugin for CodemodDevToolsPlugin {
                 (
                     drive_devtools_toggle_system,
                     poll_hot_reload_and_actions_system,
+                    evict_reloaded_assets.in_set(CodemodHotReloadEvictSet),
                     refresh_devtools_snapshot_system,
                     draw_devtools_gizmos_system,
                 )
@@ -607,6 +621,28 @@ fn poll_hot_reload_and_actions_system(
     }
 }
 
+/// [design] Drain after the watcher and UI actions, including successful
+/// dependencies even if a later reload in the batch failed.
+pub(crate) fn evict_reloaded_assets(
+    bridge: Option<Res<Phase3gBridge>>,
+    mut cache: Option<ResMut<crate::codemod_gltf_pbr::CodemodAssetCache>>,
+    mut audio: Option<ResMut<nvf_play::codemod_p2a::CodemodAudioState>>,
+    pool: Option<Res<crate::codemod_gltf_prep::CodemodAssetPrepPool>>,
+) {
+    let Some(bridge) = bridge.filter(|b| b.is_dev_mode()) else { return };
+    for id in bridge.take_reloaded() {
+        if let Some(cache) = cache.as_deref_mut() {
+            cache.evict_mod(&id);
+        }
+        if let Some(audio) = audio.as_deref_mut() {
+            audio.evict_mod_audio(&id);
+        }
+        if let Some(pool) = pool.as_deref() {
+            pool.evict_mod(&id);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn refresh_devtools_snapshot_system(
     mut state: ResMut<CodemodDevToolsState>,
@@ -615,6 +651,8 @@ fn refresh_devtools_snapshot_system(
     phase3b: Option<Res<Phase3bBridge>>,
     phase2d: Option<Res<Phase2dBridge>>,
     phase3g: Option<Res<Phase3gBridge>>,
+    phase3_1_assets: Option<Res<nvf_play::codemod_p3_1_assets::Phase3_1AssetsBridge>>,
+    asset_cache: Option<Res<crate::codemod_gltf_pbr::CodemodAssetCache>>,
     mut motion: Option<ResMut<nvf_play::codemod_p4a::MotionFrame>>,
 ) {
     if let (Some(secs), Some(m)) = (state.capture_click.take(), motion.as_deref_mut()) {
@@ -641,6 +679,14 @@ fn refresh_devtools_snapshot_system(
     }
     if let Some(p3g) = phase3g.as_deref() {
         state.cached_raycast_count = p3g.active_raycasts_now().len();
+    }
+    if let Some(a31) = phase3_1_assets.as_deref() {
+        state.cached_asset_diag = a31.diagnostics_snapshot();
+    }
+    if let Some(cache) = asset_cache.as_deref() {
+        state.cached_budget = cache.limits;
+        state.cached_cache_entries = cache.entries.len();
+        state.cached_cache_evictions = cache.evictions;
     }
     state.cached_motion = motion
         .as_deref()
@@ -952,6 +998,36 @@ fn draw_registries_tab(ui: &mut egui::Ui, state: &CodemodDevToolsState) {
                     ag.agent_key, ag.kind, ag.state, ag.pos[0], ag.pos[1], ag.pos[2]
                 ));
             }
+        });
+
+        ui.add_space(6.0);
+        let d = &state.cached_asset_diag;
+        let active_budget = state.cached_budget;
+        egui::CollapsingHeader::new(format!(
+            "Asset Budget & Cache (Preset: {}, {} cached)",
+            active_budget.preset.name(),
+            state.cached_cache_entries
+        ))
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.monospace(format!(
+                "Prep jobs: {} active (Q:{} P:{} U:{}) | Ready retained: {}",
+                d.active_jobs, d.queued_jobs, d.preparing_jobs, d.uploading_jobs, d.ready_tickets
+            ));
+            ui.monospace(format!(
+                "CPU staging: {:.1} / {:.1} MiB | GPU resident: {:.1} / {:.1} MiB",
+                d.cpu_staging_bytes as f64 / (1024.0 * 1024.0),
+                d.cpu_staging_cap_bytes as f64 / (1024.0 * 1024.0),
+                d.gpu_resident_bytes as f64 / (1024.0 * 1024.0),
+                d.gpu_resident_cap_bytes as f64 / (1024.0 * 1024.0),
+            ));
+            ui.monospace(format!(
+                "Cache hits: {} | Evictions: {} | Budget denials: {} | Legacy glTF: {}",
+                d.cache_hits,
+                state.cached_cache_evictions,
+                d.budget_denials,
+                active_budget.legacy_gltf_import
+            ));
         });
     });
 }

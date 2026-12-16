@@ -217,7 +217,7 @@ impl Plugin for MenuPlugin {
         barter_touch::install(app);
         normal_touch::install(app);
         normal_services::install(app);
-        app.configure_sets(Update, WheelHoldSet.before(MenuSystems)).add_systems(Update, wheel_hold.in_set(WheelHoldSet));
+        app.configure_sets(Update, WheelHoldSet.after(PlaySet::Physics).before(MenuSystems)).add_systems(Update, wheel_hold.in_set(WheelHoldSet));
         app.init_resource::<ActiveMenu>()
             .init_resource::<QuantitySelectShortKeys>()
             .insert_resource(DevKeys::from_env())
@@ -1390,6 +1390,13 @@ fn publish_jip_menus(mut active: ResMut<ActiveMenu>, script: Option<ResMut<crate
     apply_jip_barter_overrides(&mut active, rt, &mut sim);
 }
 
+/// Whether this command drops items and the loaded rounds of the weapon in hand go with it:
+/// a drop (or the "How many?" prompt's Ok for one) with another player in the game (`coop`).
+fn drop_takes_rounds(cmd: Command, asked: Option<Command>, coop: bool) -> bool {
+    let drop = |c: Command| matches!(c, Command::Drop | Command::DropSingle | Command::DropStack);
+    coop && (drop(cmd) || (cmd == Command::AmountOk && asked.is_some_and(drop)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_input(
     mut input: MessageReader<MenuInput>,
@@ -1404,7 +1411,7 @@ fn apply_input(
     (mut taken, mut stolen): (MessageWriter<crate::crime::ItemsTaken>, MessageWriter<crate::pickpocket::Pickpocketed>),
     mut held: ResMut<PromptKeys>,
     after: Option<Res<crate::after_combat::AfterCombat>>,
-    combat: Option<Res<crate::combat::Combat>>,
+    (combat, coop): (Option<Res<crate::combat::Combat>>, Option<Res<crate::lobby::LobbyState>>),
     (mut mobile_barter, mut normal_barter): (barter_touch::Commits, normal_touch::Commits),
     mut physical_meter:Query<&mut PhysicalMeterPaint>,
     tutorial: Option<Res<crate::tutorial_menu::TutorialView>>,
@@ -1545,7 +1552,18 @@ fn apply_input(
                     game.itr_before_weapon_stack_drop(FormId::PLAYER_REF, item, count, pick);
                 }
             });
+            // With another player in the game, a drop of the weapon in hand records its loaded
+            // rounds on the dropped unit (they are in the combat cycle, not on the inventory's
+            // unit), so the pickup is the same weapon with the same load. The rounds are
+            // already among the carried ammo and the receiver's load is capped by its own
+            // ammo: they do not move. Alone (the switch on or not) it is as it was: the
+            // dropped weapon reloads from the carried rounds.
+            let dropping = drop_takes_rounds(cmd, quantity_before.map(|q| q.cmd), coop.as_deref().is_some_and(|c| c.players.len() > 1));
+            let stashed = combat.as_deref().filter(|_| dropping).and_then(|c| c.stash_loaded(&mut sim.world));
             let a = m.apply(&mut sim.world, cmd);
+            if let Some((w, prev)) = stashed {
+                crate::combat::unstash_magazine(&mut sim.world, w, prev);
+            }
             let refreshed_rows = a.changed
                 || m.folder != folder_before
                 || matches!(
@@ -1883,6 +1901,25 @@ fn draw(
 }
 
 #[cfg(test)]
+mod drop_rounds_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_co_op_drop_takes_the_loaded_rounds() {
+        for cmd in [Command::Drop, Command::DropSingle, Command::DropStack] {
+            assert!(drop_takes_rounds(cmd, None, true), "{cmd:?} in co-op");
+            assert!(!drop_takes_rounds(cmd, None, false), "{cmd:?} in single player is as it was");
+        }
+        // The "How many?" prompt's Ok for a drop (6 or more alike open it), in co-op only.
+        assert!(drop_takes_rounds(Command::AmountOk, Some(Command::Drop), true));
+        assert!(!drop_takes_rounds(Command::AmountOk, Some(Command::Drop), false), "single player");
+        assert!(!drop_takes_rounds(Command::AmountOk, Some(Command::One), true), "a take is no drop");
+        assert!(!drop_takes_rounds(Command::AmountOk, None, true));
+        assert!(!drop_takes_rounds(Command::Accept, None, true));
+    }
+}
+
+#[cfg(test)]
 mod wheel_hold_tests {
     use super::*;
     use bevy::input::touch::TouchPhase;
@@ -2007,10 +2044,10 @@ mod wheel_hold_tests {
             assert_eq!(run_barter_key(wasd, x), vec![Command::Accept], "wasd {wasd}");
             let shown = crate::pad::accept_keys(wasd)[0];
             assert_eq!(run_barter_key(wasd, shown), vec![Command::Accept], "wasd {wasd}");
-            assert_eq!(crate::pad::hint_as(crate::pad::accept_keys(wasd), barter, crate::pad::Labels::Xbox), "[X]");
+            assert_eq!(crate::pad::hint_as(crate::pad::accept_keys(wasd), barter, crate::pad::Labels::Xbox), "X)");
         }
         assert_eq!(crate::pad::accept_hint("A)", barter, false), "A)");
-        assert_eq!(crate::pad::accept_hint("A)", barter, true), "[Space]");
+        assert_eq!(crate::pad::accept_hint("A)", barter, true), "Space)");
 
         let run_qty_key = |wasd: bool, key: KeyCode| -> Vec<Command> {
             let mut app = App::new();
@@ -2020,6 +2057,7 @@ mod wheel_hold_tests {
                 side: Side::Player,
                 row: 0,
                 item: None,
+                units: None,
                 max: 5,
                 amount: 2,
                 label: None,

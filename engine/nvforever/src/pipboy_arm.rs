@@ -38,7 +38,9 @@
 //! - While the Pip-Boy is up only the page's button glows [observed: the owner's
 //!   screenshots: the button of the page shown is bright, the other two dimmer]; the
 //!   pointer lights none (a player's comparison with the original, #1516). Down, all
-//!   three glow, as before (owner, 2026-10-10).
+//!   three glow, as before (owner, 2026-10-10). The glance (the live Pip-Boy,
+//!   `nvf_play::pipboy::glance`) lights all three while it is up [design: the owner's
+//!   playtest, 2026-12-11: only one lit in the glance, they all should].
 //! - Under a Stealth Boy (`stealth_field.rs`) the screen's and the glare's own materials
 //!   are the field's see-through copies; the menus and the glare are built from the real
 //!   ones instead, and the field leaves both alone while the menus are on the screen, so
@@ -159,11 +161,16 @@ const START_WARM_CAP_SECS: f64 = 0.25;
 /// [design: this file] Allow cold preparation, but bound a failed shader/upload or lost rig.
 const FIRST_RAISE_CAP_SECS: f64 = 3.0;
 
+/// Extra frames held after the Pip-Boy screen camera turns off on Android so teardown
+/// spreads across submissions and never piles onto the first revealed world frame [#7981].
+const ANDROID_TEARDOWN_FRAMES: u8 = 2;
+
 #[derive(Default)]
 struct WarmState {
     root: Option<Entity>,
     start_done: bool,
     teardown: bool,
+    teardown_frames: u8,
     first_open_done: bool,
     raise_released: bool,
 }
@@ -172,6 +179,8 @@ struct WarmState {
 struct WarmUp<'w, 's> {
     pip: ResMut<'w, PipBoy>,
     loading: ResMut<'w, nvf_play::loading::Loading>,
+    streamer: Option<Res<'w, crate::world::Streamer>>,
+    drain: Option<Res<'w, crate::world::AndroidLoadDrain>>,
     gate: Res<'w, crate::pipeline_gate::PipelineGate>,
     render: Res<'w, crate::pipboy_ready::PipBoyReady>,
     body: Res<'w, PlayerBody>,
@@ -182,9 +191,26 @@ struct WarmUp<'w, 's> {
     state: Local<'s, WarmState>,
 }
 
+/// Gate covered Pip-Boy 3D warm-up on Android until initial cell streaming, `LateMeshes`,
+/// `pipeline_prewarm`, and active uploads finish draining (`world_drained`) [#7981].
+fn covered_warm_ready(
+    starting: bool,
+    world_held: bool,
+    start_done: bool,
+    has_root: bool,
+    is_android: bool,
+    world_drained: bool,
+) -> bool {
+    starting && !world_held && !start_done && has_root && (!is_android || world_drained)
+}
+
+fn teardown_ready(camera_off: bool, teardown_frames: u8, is_android: bool) -> bool {
+    camera_off && (!is_android || teardown_frames >= ANDROID_TEARDOWN_FRAMES)
+}
+
 /// [design: this file, player_body.rs] Only the renderer borrows the rig: no menu or POV change.
 fn warm_up(params: WarmUp) {
-    let WarmUp { mut pip, mut loading, gate, render, body, screen, cams, use_pipboy, sim, mut state } = params;
+    let WarmUp { mut pip, mut loading, streamer, drain, gate, render, body, screen, cams, use_pipboy, sim, mut state } = params;
     if pip.phase != Phase::Raising {
         state.raise_released = false;
     }
@@ -199,11 +225,16 @@ fn warm_up(params: WarmUp) {
     if state.teardown {
         let off = screen.as_ref().is_none_or(|s| cams.get(s.camera).map_or(true, |c| !c.is_active));
         if off {
-            state.teardown = false;
-            info!("pipboy: warm-up teardown complete (screen camera off)");
+            state.teardown_frames = state.teardown_frames.saturating_add(1);
+            if teardown_ready(true, state.teardown_frames, cfg!(target_os = "android")) {
+                state.teardown = false;
+                state.teardown_frames = 0;
+                info!("pipboy: warm-up teardown complete (screen camera off)");
+            }
         } else if pip.phase != Phase::Down && !loading.starting() {
             // [design: this file] A new real opening owns the camera after cancellation.
             state.teardown = false;
+            state.teardown_frames = 0;
         }
     }
     loading.pipboy_warming = state.teardown;
@@ -250,12 +281,22 @@ fn warm_up(params: WarmUp) {
             }
             if w.covered || cancelled {
                 state.teardown = true;
+                state.teardown_frames = 0;
             }
         }
         loading.pipboy_warming = pip.warming.is_some() || state.teardown;
         return;
     }
-    let covered = loading.starting() && !loading.world_held() && !state.start_done && root.is_some();
+    let world_drained = streamer.as_deref().is_none_or(|s| s.settled)
+        && drain.as_deref().is_none_or(|d| d.drained);
+    let covered = covered_warm_ready(
+        loading.starting(),
+        loading.world_held(),
+        state.start_done,
+        root.is_some(),
+        cfg!(target_os = "android"),
+        world_drained,
+    );
     // [design: #1803] Teardown removes the hidden rig from retained phases. Verify
     // the first real submission too, even when its pipelines were warmed at start.
     let cold = !state.raise_released && root.is_some() && pip.phase == Phase::Raising && pip.frame == Frame::Device && (!pip.warmed || !state.first_open_done);
@@ -362,10 +403,10 @@ fn copy_of(cache: &mut Option<Copied>, source: &Handle<NifMaterial>, image: Opti
     worn
 }
 
-/// Whether the glow of `page`'s button shows: the page's alone while the Pip-Boy shows on
-/// the arm, all three otherwise (module docs).
+/// Whether the glow of `page`'s button shows: the page's alone while the full Pip-Boy shows
+/// on the arm, all three otherwise, the glance's too (module docs).
 pub(crate) fn glow_lit(pip: &PipBoy, page: Page) -> bool {
-    !pip.on_arm() || page == pip.page
+    !pip.on_arm() || pip.live || page == pip.page
 }
 
 /// The glare's material while the menus are on the screen, from the shape's own: its
@@ -1901,6 +1942,25 @@ pub(crate) mod tests {
         frame(&mut app);
         assert_eq!(lit(&app, glows), [true, true, true], "down, all glow");
     }
+
+    #[test]
+    fn the_glance_lights_every_button() {
+        let (mut app, glows) = pointer_app();
+        app.world_mut().resource_mut::<PipBoy>().live = true;
+        frame(&mut app);
+        assert!(app.world().resource::<PipBoy>().on_arm(), "the glance is up on the arm");
+        assert_eq!(lit(&app, glows), [true, true, true], "the glance: all three glow");
+        for page in Page::ALL {
+            app.world_mut().resource_mut::<PipBoy>().page = page;
+            let pip = app.world().resource::<PipBoy>();
+            assert!(Page::ALL.into_iter().all(|p| glow_lit(pip, p)), "{page:?} shown: every button lit");
+        }
+        app.world_mut().resource_mut::<PipBoy>().page = Page::Items;
+        // The full Pip-Boy keeps its one.
+        app.world_mut().resource_mut::<PipBoy>().live = false;
+        frame(&mut app);
+        assert_eq!(lit(&app, glows), [false, true, false], "the full Pip-Boy: only the page shown");
+    }
     include!("pipboy_arm/pointer_pose_safety_tests.rs");
     include!("pipboy_arm/map_touch_projection_tests.rs");
 
@@ -2019,5 +2079,20 @@ pub(crate) mod tests {
         assert_eq!(*app.world().get::<Visibility>(items_mesh).unwrap(), Visibility::Inherited);
         assert!(app.world().get::<nvf_assets::NifHidden>(data_node).is_some());
         assert!(app.world().get::<nvf_assets::NifHidden>(hidden_sibling).is_some());
+    }
+
+    #[test]
+    fn android_staggers_covered_pipboy_warmup_and_paces_teardown() {
+        assert!(covered_warm_ready(true, false, false, true, false, false), "desktop warms immediately after picture hold");
+        assert!(!covered_warm_ready(true, false, false, true, true, false), "android waits for initial load drain");
+        assert!(covered_warm_ready(true, false, false, true, true, true), "android warms once cells, LateMeshes, and prewarm drain");
+        assert!(!covered_warm_ready(true, true, false, true, true, true));
+        assert!(!covered_warm_ready(true, false, true, true, true, true));
+        assert!(!covered_warm_ready(false, false, false, true, true, true));
+
+        assert!(teardown_ready(true, 1, false), "desktop completes teardown in 1 frame");
+        assert!(!teardown_ready(false, 2, true));
+        assert!(!teardown_ready(true, 1, true), "android spreads teardown across frames");
+        assert!(teardown_ready(true, ANDROID_TEARDOWN_FRAMES, true));
     }
 }

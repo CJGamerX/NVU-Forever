@@ -68,9 +68,12 @@ type LevelMap = std::collections::BTreeMap<fnv_sim::FormId, fnv_sim::zones::Leve
 /// zones whose level changed, can read another level.
 #[derive(Default)]
 struct LevelSync {
-    /// The player's level, whether zone levels are locked, the run-time settings' state and
-    /// which reference and form tables the world reads: any change asks every actor again.
-    key: Option<(u16, bool, u64, usize, usize)>,
+    /// The player's level, whether zone levels are locked and the reference and form tables.
+    key: Option<(u16, bool, usize, usize)>,
+    /// Only the multipliers read by `fnv_sim::zones::modified_by` can change an actor's
+    /// level through a game setting. Compare bits so even a stored NaN compares stably.
+    multipliers: [Option<u32>; fnv_sim::zones::LEVEL_MULT_SETTINGS.len()],
+    settings_generation: u64,
     /// The session's zone overrides the zones below were found with (a change: full pass).
     overrides: fnv_sim::world::ZoneSession,
     zones: std::collections::BTreeMap<fnv_sim::FormId, u16>,
@@ -113,10 +116,18 @@ impl LevelSync {
     /// What changed in the copy since the last call, `None` when nothing did. `player` and
     /// `lock` are those `SimState::leveled_at` reads the levels with.
     fn sync(&mut self, w: &fnv_sim::World<'_>, player: u16, lock: bool) -> Option<LevelUpdate> {
-        let key = (player, lock, w.settings_generation(), std::ptr::from_ref(w.placed) as usize, std::ptr::from_ref(w.forms) as usize);
+        let key = (player, lock, std::ptr::from_ref(w.placed) as usize, std::ptr::from_ref(w.forms) as usize);
+        // [design] Every successful setting write advances the generation. Use it to
+        // skip lookups on quiet frames, not to rebuild both actor tables on every write.
+        let multipliers = if self.key == Some(key) && self.settings_generation == w.settings_generation() {
+            self.multipliers
+        } else {
+            fnv_sim::zones::LEVEL_MULT_SETTINGS.map(|(name, _)| w.setting_f32(name).map(f32::to_bits))
+        };
+        self.settings_generation = w.settings_generation();
         let display = fnv_sim::zones::LevelAt::plain(fnv_actor::resolve::DISPLAY_LEVEL);
         let is_actor = |r: fnv_sim::FormId| w.placed.get(r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
-        if self.key == Some(key) && w.zone_overrides() == &self.overrides {
+        if self.key == Some(key) && self.multipliers == multipliers && w.zone_overrides() == &self.overrides {
             // [design] #2956 follow-up and #2866: every placed actor of the game again at
             // each cell load, and at each zone entered, was 9-10 ms of the frame
             // [observed 2026-11-19, `profile hitch`; #2866: 10.2-10.8 ms].
@@ -136,6 +147,7 @@ impl LevelSync {
             return Some(LevelUpdate::Some(changed));
         }
         self.key = Some(key);
+        self.multipliers = multipliers;
         self.overrides.clone_from(w.zone_overrides());
         self.zones.clone_from(w.zone_levels());
         self.fixed.clone_from(w.fixed_levels());

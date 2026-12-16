@@ -7,8 +7,9 @@
 //!
 //! The parts, built the way the ambient occlusion's are (ssao_lighting.rs): bevy_pbr's view
 //! component `NvfRtgiVolumeBindings` (vendored, engine/vendor/README.md), the NIF surfaces that
-//! read it (nvf_assets nif_material.rs `reads_rtgi_volume`), rtgi_volume.wesl, and the text hook
-//! that lights.rs patches into `pbr_functions` ([`hook`]).
+//! read it (nvf_assets nif_material.rs `reads_rtgi_volume`), rtgi_volume.wesl, and the hook in
+//! the vendored `pbr_functions.wesl` under `NVF_RTGI_VOLUME`, which the run's light loop def
+//! turns on (lights.rs; #6219).
 //!
 //! The way of a volume: the main world's [`RtgiRequest`], for one [`Place`]; what each extraction
 //! makes of it ([`plan`], a pure function), asked of the device first ([`admit`]) and carried out
@@ -29,11 +30,12 @@ mod admit;
 pub(crate) mod budget;
 pub(crate) mod entry;
 mod gpu;
-pub mod hook;
 mod made;
 mod plan;
 pub(crate) use gpu::{Held, RtgiGpu};
-pub(crate) use hook::{hook_patched, physical_hook_patched};
+pub(crate) use admit::{DriverRule, KNOWN_CRASH_AID, KNOWN_CRASH_KEY, KNOWN_CRASH_WHY};
+#[cfg(test)]
+pub(crate) use admit::{driver_rule as rule_of, AMD};
 
 /// rtgi_volume.wesl, imported by the patched `apply_pbr_lighting` and by nvf_assets
 /// nif_material.wesl as `nvforever::rtgi_volume`.
@@ -115,6 +117,52 @@ pub(crate) fn here(streamer: Option<&crate::world::Streamer>, script: Option<&nv
 pub(crate) fn shared_budget() -> nvf_rtgi_live::Budget {
     static BUDGET: std::sync::OnceLock<nvf_rtgi_live::Budget> = std::sync::OnceLock::new();
     BUDGET.get_or_init(nvf_rtgi_live::Budget::default).clone()
+}
+
+/// The known-crash rule (#8069, admit.rs [`admit::driver_rule`]) for the adapter `info` describes
+/// in this build: a Windows build, under Wine or not (wine.rs), the developer aid
+/// [`KNOWN_CRASH_AID`] and the player's key [`KNOWN_CRASH_KEY`] ([`known_crash_key`]). Asked by
+/// the entry's stage one (entry/device.rs), the exterior window's (rtgi_window/render.rs) and the
+/// RT effects' (rt_shadows/render.rs `prepare`), each after its ray-query check, and once at the
+/// start for the settings page (rt_settings.rs `hear_known_crash`), so that every ray-traced row
+/// is refused (or admitted by the key) alike.
+pub(crate) fn driver_rule(info: &wgpu::AdapterInfo) -> DriverRule {
+    let windows = cfg!(windows);
+    let wine = windows && crate::wine::version().is_some();
+    admit::driver_rule(info.vendor, info.device_type, windows, wine, crate::dev_aids::var(KNOWN_CRASH_AID).as_deref() == Some("1"), known_crash_key())
+}
+
+/// The player's [`KNOWN_CRASH_KEY`] for the run ([`known_crash_key_at_start`]).
+static KNOWN_CRASH_KEY_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Read the player's [`KNOWN_CRASH_KEY`] once, before the renderer starts (main.rs, beside the GPU
+/// row's `gpu_choice::at_start`): from the INI this run reads (`settings::settings_text_at_start`)
+/// only for a run that reads the INI (`read_ini`: a `--play` run, or a benchmark with stored
+/// settings), as the GPU row and occlusion culling; any other run leaves it off. Never written: a
+/// key of the file alone, no row [design: the pull request author's (spooknik's) decision, 15 Dec
+/// 2026]. The warning to log once the log is up (main.rs, at `Startup`) for a value that is no
+/// switch word ([`key_of`]); none at a later call.
+pub(crate) fn known_crash_key_at_start(read_ini: bool) -> Option<String> {
+    let (on, warning) = if read_ini { key_of(crate::settings::settings_text_at_start().as_deref()) } else { (false, None) };
+    KNOWN_CRASH_KEY_ON.set(on).ok().and(warning)
+}
+
+/// Whether the player's [`KNOWN_CRASH_KEY`] is on for this run; off before
+/// [`known_crash_key_at_start`] (tests, a run without play).
+pub(crate) fn known_crash_key() -> bool {
+    KNOWN_CRASH_KEY_ON.get().copied().unwrap_or(false)
+}
+
+/// Whether [`KNOWN_CRASH_KEY`] is on in `[Settings]` of `ini` (an INI's text; none: no file), and
+/// the warning for a value that is no switch word (`parse_switch`), worded as cpu_placement.rs's
+/// for its key: on with a switch word for on; off when absent, under another section, a word for
+/// off, or no switch word (then warned of).
+fn key_of(ini: Option<&str>) -> (bool, Option<String>) {
+    let Some(v) = ini.and_then(|t| fnv_install::ini_get(t, nvf_play::settings::SECTION, KNOWN_CRASH_KEY)) else { return (false, None) };
+    match nvf_play::settings::parse_switch(&v) {
+        Some(on) => (on, None),
+        None => (false, Some(format!("ray-traced lighting: [Settings] {KNOWN_CRASH_KEY}={v} not understood (1 or 0); off"))),
+    }
 }
 
 /// Whether the exterior window's driver (#3009 exterior S4) may work on this device: the entry's
@@ -530,7 +578,7 @@ struct RtgiVolumeUniform {
 /// volume's bounce, the Bounce light look's physical column (rt_settings.rs `LOOKS`: 0.1, and the
 /// gain 1, 2 or 4) or each one's developer aid where set (`NVF_PLAY_DEBUG_RTGI_PHYSICAL_FLOOR`
 /// 0..1, `NVF_PLAY_DEBUG_RTGI_PHYSICAL_GAIN` 0..8; rt_settings.rs `physical`). Only the physical
-/// light loop reads them (lights.rs, rtgi_volume/hook.rs `PHYSICAL_HOOK_EDITS`); under Physical
+/// light loop reads them (pbr_functions.wesl, `NVF_LIGHTS_PHYSICAL && NVF_RTGI_VOLUME`); under Physical
 /// lighting the run says them once (the entry's start asks first).
 fn physical_look() -> Vec4 {
     static LOOK: std::sync::OnceLock<Vec4> = std::sync::OnceLock::new();

@@ -28,6 +28,7 @@ fnv-collide.workspace = true
 fnv-script.workspace = true
 fnv-game.workspace = true
 fnv-codemod = { path = "../../crates/fnv-codemod" }
+nvf-coop = { path = "../nvf-coop" }
 semver = "1"
 fnv-ui.workspace = true
 fnv-save.workspace = true
@@ -111,6 +112,9 @@ test-support = ["fnv-codemod/test-support"]
 intro-video = ["dep:infinitier_bik_decoder"]
 
 [dev-dependencies]
+# [#8394] The audio-decide time limit's lift for the voice and audio-live tests
+# (`Host::lift_audio_time_limit`), whatever features the test run turns on.
+fnv-codemod = { path = "../../crates/fnv-codemod", features = ["test-support"] }
 wat = "=1.263.0"
 tracing-subscriber = "0.3"
 # Arbitrary bytes against the co-op blob decoders (coop_social::wire, world_marks; #4948).
