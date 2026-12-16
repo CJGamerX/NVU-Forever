@@ -8436,6 +8436,15 @@ impl<'a> Game<'a> {
     /// its end script: the host's world is the one heard. A Goodbye greeting or a hello
     /// at this player is left alone.
     pub fn set_remote_speech(&mut self, lines: Vec<Speech>, hosts: impl Fn(FormId) -> bool) {
+        // This guest's own Party mode talk: its game says the NPC's lines itself
+        // (`Game::party_reply`); the host's world says them too for the other players
+        // (`Game::party_echo_tick`), and that copy is not heard here a second time.
+        let own_talk = match (&self.party.guest, &self.dialogue, self.party.opening) {
+            (Some(_), Some(c), _) => Some(self.talker(c.actor).0),
+            (_, _, Some((actor, _))) => Some(self.talker(actor).0),
+            _ => None,
+        };
+        let lines: Vec<Speech> = lines.into_iter().filter(|l| !(own_talk == Some(l.speaker) && l.target == Some(FormId::PLAYER_REF))).collect();
         let speaking: std::collections::HashSet<FormId> = lines.iter().map(|l| l.speaker).collect();
         let own: Vec<FormId> = self
             .speech
@@ -8523,7 +8532,7 @@ impl<'a> Game<'a> {
     }
 
     /// [`Game::cut_line`] for the first line that `which` picks.
-    fn cut_line_where(&mut self, which: impl Fn(&Speech) -> bool) {
+    pub(crate) fn cut_line_where(&mut self, which: impl Fn(&Speech) -> bool) {
         if let Some(k) = self.speech.iter().position(which) {
             if self.speech[k].goodbye_at_player() {
                 self.end_line(k);
