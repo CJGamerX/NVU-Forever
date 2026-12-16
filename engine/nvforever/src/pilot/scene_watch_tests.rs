@@ -111,6 +111,7 @@ fn walk_scene(check: impl FnOnce(&mut Pilot, &mut Walk, &mut Hands<'_, '_>)) {
         activated: &mut activated,
         combat: None,
         object_hits: None,
+        hud: None,
         dt: 0.1,
     };
     let mut pilot = Pilot::new(vec![], None, false);
