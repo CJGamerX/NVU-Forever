@@ -1253,9 +1253,10 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                             }
                         }
                         // The host's verdict on whether it is hostile to the players,
-                        // for this game's compass.
+                        // this game's view of it (`Game::would_attack_player_in_view`).
                         if let (Value::Anim { hostile, .. }, Some(g)) = (&c.value, script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game)) {
                             let rf = FormId(c.reference);
+                            g.coop_verdicts.insert(rf);
                             if *hostile {
                                 g.coop_hostile.insert(rf);
                             } else {

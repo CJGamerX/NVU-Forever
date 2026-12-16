@@ -2319,6 +2319,10 @@ pub struct Game<'a> {
     /// host's world (fighting one or ready to attack one), which this game's compass marks
     /// hostile as its own would be; this game runs none of the scripts that turned them.
     pub coop_hostile: BTreeSet<FormId>,
+    /// A co-op replication guest's: the host's actors whose verdict ([`Game::coop_hostile`]
+    /// or not) the host has sent. For these the host's verdict is the guest's view
+    /// ([`Game::would_attack_player_in_view`], #8264).
+    pub coop_verdicts: BTreeSet<FormId>,
     /// A co-op guest's: deaths of each base this game counts (`PlayerState::dead_count`)
     /// that the host's world doesn't have, taken back by [`Game::coop_revive`] while in
     /// the host's world, so GetDeadCount reads as there. Never saved: the count itself is
@@ -3978,6 +3982,7 @@ impl<'a> Game<'a> {
             arm_opponent: std::sync::OnceLock::new(),
             party: Default::default(),
             coop_hostile: BTreeSet::new(),
+            coop_verdicts: BTreeSet::new(),
             coop_deaths_taken_back: BTreeMap::new(),
             world_logic_off: false,
             guest_own_quests: BTreeSet::new(),

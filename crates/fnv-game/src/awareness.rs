@@ -871,6 +871,23 @@ impl Game<'_> {
         !self.is_ghost(other) && self.hostile_to(actor, other)
     }
 
+    /// Whether `actor` would attack the player as this player's view shows it (the
+    /// compass's red tick, the hostile prompt, the crosshair and aim helpers, the perks'
+    /// marks): [`Game::would_attack`] on this game's own faction table; on a co-op guest, for
+    /// an actor the host has sent its verdict for ([`Game::coop_verdicts`]), the host's
+    /// verdict instead. The host's world is the only world: its scripts' `SetEnemy`
+    /// (Hidden Valley's entry made the Brotherhood neutral to the player) never runs on
+    /// the guest, whose own table would keep that faction an enemy (#8264), and its quest
+    /// stages make people hostile the guest's table does not know (VMS16's Powder Gangers).
+    /// An actor the host has said nothing of yet: this game's own rule, or the host's word
+    /// of hostility.
+    pub fn would_attack_player_in_view(&mut self, actor: FormId) -> bool {
+        if self.coop_guest && self.coop_verdicts.contains(&actor) {
+            return self.coop_hostile.contains(&actor);
+        }
+        self.coop_hostile.contains(&actor) || self.would_attack(actor, FormId::PLAYER_REF)
+    }
+
     /// Whether `r` is a ghost now: SetGhost 1, or its base is flagged Is Ghost (CREA ACBS
     /// bit 29, from the definition supplying its base data) and no SetGhost 0 cleared it
     /// (docs/spec-notes/actor-flags.md §3).

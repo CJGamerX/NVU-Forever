@@ -3286,7 +3286,7 @@ fn barred_for(melee: bool, mut script: Option<&mut ScriptState>, sim: &mut SimSt
     // The player's tweak: with Shift held, no one who would not fight the player [design: docs/design/tweaks.md].
     if SHIFT_HELD.load(std::sync::atomic::Ordering::Relaxed) {
         if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.tweaks.vats_shift_ignores_friends) {
-            if !crate::script::with_world(rt, sim, |rt| rt.game.would_attack(FormId(actor), FormId::PLAYER_REF)) {
+            if !crate::script::with_world(rt, sim, |rt| rt.game.would_attack_player_in_view(FormId(actor))) {
                 return Err(Bar::Companion);
             }
         }

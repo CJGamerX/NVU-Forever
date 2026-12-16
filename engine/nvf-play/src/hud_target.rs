@@ -353,7 +353,7 @@ fn aim(
                 let av = |g: &mut fnv_game::Game, v: u16| fnv_game::functions::actor_value_capped(g, r, v);
                 av(g, fnv_game::detection::INVISIBILITY) >= 1.0 || av(g, fnv_game::detection::CHAMELEON) >= 1.0
             };
-            !cloaked && !g.is_dead(r) && (fighting || g.would_attack(r, FormId::PLAYER_REF))
+            !cloaked && !g.is_dead(r) && (fighting || g.would_attack_player_in_view(r))
         });
         // In order ([`candidates`]).
         let away = |at: Option<[f32; 3]>| at.map_or(f32::INFINITY, |p| ((p[0] - eye[0]).powi(2) + (p[1] - eye[1]).powi(2) + (p[2] - eye[2]).powi(2)).sqrt());
@@ -384,7 +384,7 @@ fn aim(
             // bar's whole [design: docs/design/tweaks.md].
             let max = if g.tweaks.buffed_health_bars { max + fnv_game::functions::actor_value_temporary(g, r, fnv_game::actor_values::HEALTH).max(0.0) } else { max };
             let health = fnv_game::functions::actor_health(g, r).unwrap_or(max);
-            let hostile = fighting || g.would_attack(r, FormId::PLAYER_REF);
+            let hostile = fighting || g.would_attack_player_in_view(r);
             let case = Case {
                 hurt: health < max,
                 dead: false,
