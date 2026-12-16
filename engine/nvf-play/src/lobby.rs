@@ -1727,6 +1727,7 @@ fn row_text(v: &crate::lobby_settings::RowView) -> String {
     let value = match r.kind {
         crate::lobby_settings::Kind::Switch { .. } => on_off(v.text == "1").to_string(),
         crate::lobby_settings::Kind::Choice { .. } => tr_name(&v.text),
+        crate::lobby_settings::Kind::Number { .. } => v.text.clone(),
     };
     format!("{}: {}", tr(r.label), value)
 }
@@ -3127,7 +3128,7 @@ mod tests {
         run_take(&mut host, &state, &[tabs[2]]);
         let list = acts(&host, &state);
         assert!(list.contains(&Act::Emotes));
-        assert_eq!(list.into_iter().map(key).filter(|k| !k.is_empty()).collect::<Vec<_>>(), ["extra-coop-games", "party-mode"]);
+        assert_eq!(list.into_iter().map(key).filter(|k| !k.is_empty()).collect::<Vec<_>>(), ["extra-coop-games", "party-mode", "chat-limit"]);
         // A press asks for the row turned over; the store keeps it next frame.
         let games = ROWS.iter().position(|r| r.key == "extra-coop-games").unwrap();
         run_take(&mut host, &state, &[Act::Setting(games)]);
@@ -3284,16 +3285,18 @@ mod tests {
                 }
             }
         }
-        // Social (host): Emotes, the two games options and Back, two and two; Emotes' note
-        // under them while it is chosen, the slot kept empty while a tab is.
+        // Social (host): Emotes, the two games options, the chat length and Back, two and two
+        // (Back alone on the last row); Emotes' note under them while it is chosen, the slot
+        // kept empty while a tab is.
         host.lobby_tab = LobbyTab::Social;
         let list = acts(&host, &host_state);
         host.selected = list.iter().position(|a| *a == Act::Emotes).unwrap();
         let p = pieces(&host, &host_state);
         let grid: Vec<Slot> = slots_of(&p).into_iter().zip(&p).filter(|(_, x)| matches!(x, Piece::Button(..))).map(|(s, _)| s).collect();
-        assert_eq!(grid.len(), 4);
-        assert_eq!((grid[0].y, grid[1].y, grid[2].y, grid[3].y), (grid[0].y, grid[0].y, grid[2].y, grid[2].y), "two rows of two");
+        assert_eq!(grid.len(), 5);
+        assert_eq!((grid[0].y, grid[1].y, grid[2].y, grid[3].y), (grid[0].y, grid[0].y, grid[2].y, grid[2].y), "rows of two");
         assert!(grid[2].y > grid[0].y);
+        assert!(grid[4].y > grid[2].y, "Back on a row of its own");
         assert!(matches!(p.last(), Some(Piece::Note(t, _)) if t.starts_with("Emotes:")), "{p:?}");
         assert!(!p.iter().any(|x| matches!(x, Piece::Line(t, _) if t.starts_with("Emotes:"))), "no note above the grid");
         host.selected = 0;

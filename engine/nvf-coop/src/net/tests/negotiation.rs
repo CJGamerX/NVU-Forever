@@ -43,6 +43,69 @@ fn mixed_builds_share_state_and_only_send_negotiated_voice() {
 }
 
 #[test]
+fn mixed_builds_share_state_and_negotiate_optional_chat() {
+    for (host_chat, guest_chat, rev_mismatch) in [(true, true, false), (false, true, false), (true, false, false), (true, true, true)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if !host_chat {
+            host.offer.without_feature(features::CHAT);
+        }
+        if !guest_chat {
+            guest.offer.without_feature(features::CHAT);
+        }
+        if rev_mismatch {
+            guest.offer.bump_revision(features::CHAT);
+        }
+        host.set_state(state(1.0));
+        guest.set_state(state(2.0));
+        let mut clock = Instant::now();
+        let has_state = |events: &[Event]| events.iter().any(|e| matches!(e, Event::State { .. }));
+        run(&mut [&mut host, &mut guest], &mut clock, Duration::from_millis(10), |seen| has_state(&seen[0]) && has_state(&seen[1]));
+        let both = host_chat && guest_chat && !rev_mismatch;
+        assert_eq!(host.supports(addr(2), CHAT_FEATURE), both);
+        assert_eq!(host.supports_peer(1, CHAT_FEATURE), both);
+        assert_eq!(host.supports_peer(0, CHAT_FEATURE), host_chat);
+        assert_eq!(guest.supports(addr(1), CHAT_FEATURE), both);
+        assert_eq!(guest.supports_peer(0, CHAT_FEATURE), both);
+        assert!(!guest.supports_peer(1, CHAT_FEATURE));
+        // Core reliable actions continue normally even when chat is unnegotiated or mismatched.
+        let mut actions = crate::action::Actions::default();
+        actions.register(10, crate::guard::Rate { burst: 4.0, per_sec: 1.0 }, Box::new(crate::action::AnyBlob));
+        host.add_rule(crate::action::Actions::kind(), Box::new(actions));
+        let core_action = crate::action::Action { game: 10, from: crate::action::ANYONE, table: u32::MAX, blob: vec![1] }.encode().unwrap();
+        assert!(host.send_reliable(Some(1), core_action.clone()));
+        let seen = run(&mut [&mut host, &mut guest], &mut clock, Duration::from_millis(10), |seen| seen[1].iter().any(|e| matches!(e, Event::Reliable { .. })));
+        assert!(seen[1].iter().any(|e| matches!(e, Event::Reliable { id: 0, .. })));
+        assert!(guest.send_reliable(None, core_action));
+        let seen = run(&mut [&mut host, &mut guest], &mut clock, Duration::from_millis(10), |seen| seen[0].iter().any(|e| matches!(e, Event::Reliable { id: 1, .. })));
+        assert!(seen[0].iter().any(|e| matches!(e, Event::Reliable { id: 1, .. })));
+    }
+}
+
+#[test]
+fn mixed_lobby_supports_peer_distinguishes_patched_and_unpatched_guests() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let mut patched = guest(&hub, 2);
+    let mut unpatched = guest(&hub, 3);
+    unpatched.offer.without_feature(features::CHAT);
+    let now = Instant::now();
+    patched.tick(now);
+    unpatched.tick(now);
+    host.tick(now);
+    patched.tick(now);
+    unpatched.tick(now);
+    assert_eq!(patched.id(), Some(1));
+    assert_eq!(unpatched.id(), Some(2));
+    assert!(host.supports_peer(0, CHAT_FEATURE));
+    assert!(host.supports_peer(1, CHAT_FEATURE));
+    assert!(!host.supports_peer(2, CHAT_FEATURE));
+    assert!(patched.supports_peer(0, CHAT_FEATURE));
+    assert!(!unpatched.supports_peer(0, CHAT_FEATURE));
+}
+
+#[test]
 fn guest_place_requires_matching_builds() {
     for missing_on_host in [false, true] {
         let hub = Hub::new();

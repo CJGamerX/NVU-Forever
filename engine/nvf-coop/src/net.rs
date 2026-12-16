@@ -121,6 +121,9 @@ pub const FAMILY: u32 = 256;
 // 201: the voice lane, an unreliable kind 32 packet ([`crate::voice`]) beside the reliable
 // stream; an older host drops it as an unknown kind.
 
+/// Negotiated optional text chat lane (`engine/nvf-coop/features/coop-chat.wire`).
+pub const CHAT_FEATURE: u32 = features::CHAT;
+
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
 /// A peer that sends nothing for this long is lost (shown frozen, still in its slot).
@@ -1861,6 +1864,18 @@ impl Session {
         agreed.is_some_and(|a| a.has(feature))
     }
 
+    /// Whether optional `feature` is active with peer `id`:
+    /// - Host: `id == 0` checks the host's own offer; guest `id` checks that guest's agreement.
+    /// - Guest: `id == 0` checks the host's agreement; other peer ids return `false`.
+    pub fn supports_peer(&self, id: u8, feature: u32) -> bool {
+        match &self.role {
+            Role::Host if id == 0 => self.offer.has(feature),
+            Role::Host => self.peers.iter().find(|p| p.id == id).and_then(|p| p.agreed.as_ref()).is_some_and(|a| a.has(feature)),
+            Role::Guest { .. } if id == 0 => self.host_agreement.as_ref().is_some_and(|a| a.has(feature)),
+            Role::Guest { .. } => false,
+        }
+    }
+
     fn sock_send(&self, msg: &Msg, to: SocketAddr) {
         if !self.is_host() && self.host_agreement.is_none() {
             return;
@@ -2698,6 +2713,11 @@ impl Link {
 
     pub fn id(&self) -> Option<u8> {
         self.with(|s| s.id())
+    }
+
+    /// [`Session::supports_peer`].
+    pub fn supports_peer(&self, id: u8, feature: u32) -> bool {
+        self.with(|s| s.supports_peer(id, feature))
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
