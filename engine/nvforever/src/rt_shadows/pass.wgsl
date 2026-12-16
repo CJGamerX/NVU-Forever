@@ -198,6 +198,8 @@ fn neighbour(p: vec2<i32>, step: vec2<i32>, full: vec2<i32>) -> Neighbour {
     }
     let w = world_at(q, d);
     let vd = view_dist(w);
+    // 60000 units of view distance: past it the neighbour counts as no sample (fully lit); the main
+    // pass takes the darker of this and the shadow map, which still applies there [design, #8340].
     if !(vd > 0.0 && vd < 60000.0 && all(abs(w) < vec3<f32>(1e15))) {
         return Neighbour(vec3<f32>(0.0), false);
     }

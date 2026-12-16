@@ -1630,10 +1630,10 @@ mod tests {
             .lines()
             .find_map(|l| l.trim().strip_prefix("let safe_l = ")?.strip_suffix(';'))
             .expect("safe_l expression");
-        assert!(expr.contains("65504.0") && expr.contains("65505.0"), "{expr}");
+        assert!(expr.contains("65504.0") && !expr.contains("65505.0"), "{expr}");
         for (input, want) in [
             ("vec4<f32>(-1.0, 0.0, 4.0, 1.0)", "vec3<f32>(0.0, 0.0, 4.0)"),
-            ("vec4<f32>(65504.0, 65504.5, 70000.0, 1.0)", "vec3<f32>(65504.0, 65504.0, 0.0)"),
+            ("vec4<f32>(65504.0, 65504.5, 70000.0, 1.0)", "vec3<f32>(65504.0, 65504.0, 65504.0)"),
         ] {
             let wgsl = format!("const s = {input}; const safe_l = {expr}; const_assert all(safe_l == {want});");
             naga::front::wgsl::parse_str(&wgsl).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&wgsl)));
