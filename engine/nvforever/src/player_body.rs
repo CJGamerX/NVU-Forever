@@ -5330,8 +5330,18 @@ fn sync_third_layers(
     state: Res<PlayerBody>,
     mut commands: Commands,
     attached: Query<(Entity, Option<&RenderLayers>), With<PlayerThirdLayer>>,
+    layers: Query<Option<&RenderLayers>>,
 ) {
     let want = state.third_person_layer();
+    // After the camera hands back first person, a cached hidden body in show_rigs
+    // must still be shadow-only on the meshes themselves.
+    if let Some(third) = state.body.as_ref().map(|b| &b.third).filter(|r| r.seen.is_some_and(|s| !s.body)) {
+        for part in &third.drawn {
+            if layers.get(part.entity).is_ok_and(|current| current != Some(&want)) {
+                commands.entity(part.entity).insert(want.clone());
+            }
+        }
+    }
     for (e, current) in &attached {
         if current != Some(&want) {
             commands.entity(e).insert(want.clone());
@@ -7200,6 +7210,33 @@ mod tests {
         assert_eq!(*app.world().get::<Visibility>(root).unwrap(), Visibility::Hidden);
         assert_eq!(app.world().get::<Transform>(outer).unwrap().translation, Vec3::new(1.0, 2.0, 3.0));
         assert!(!app.world().resource::<nvf_play::pipboy::PipBoy>().pose_hidden);
+    }
+
+    #[test]
+    fn the_body_stays_shadow_only_when_a_revive_hands_back_first_person() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let third = world.spawn(Visibility::Inherited).id();
+        let first = world.spawn(Visibility::Hidden).id();
+        let sleeve = world.spawn((ChildOf(third), Seen::layer(true))).id();
+        let rig = |root| (root, crate::limbs::ActorRig {
+            reference: FormId::PLAYER_REF.0, base: FormId::PLAYER_BASE.0, body: FormId::PLAYER_BASE.0,
+            skeleton: String::new(), skel: Arc::new(PreparedSkeleton::default()), nodes: vec![root], base_scale: 1.0,
+        });
+        let mut pb = PlayerBody::synthetic_script_models(rig(third), Some(rig(first)));
+        pb.body.as_mut().unwrap().third.drawn.push(Drawn { entity: sleeve, head: false, arm: true });
+        world.insert_resource(pb);
+        for outside in [true, false] {
+            world.run_system_once(move |mut pb: ResMut<PlayerBody>, mut commands: Commands, mut vis: Query<&mut Visibility>| {
+                let seen = Seen { body: outside, head: true, arms: true, weapon: true };
+                show_rigs(pb.body.as_mut().unwrap(), &mut commands, &mut vis, seen, !outside, false);
+            }).unwrap();
+        }
+        // The cache now says hidden, but the sleeve is on the chase camera's layer again.
+        world.entity_mut(sleeve).insert(Seen::layer(true));
+        world.run_system_once(sync_third_layers).unwrap();
+        assert_eq!(world.get::<RenderLayers>(sleeve), Some(&RenderLayers::layer(SHADOW_LAYER)));
+        assert!(world.resource::<PlayerBody>().first_person_drawn());
     }
 
     #[test]
