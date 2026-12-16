@@ -16,7 +16,11 @@
 //!   [`crate::guard::FormCheck::carriable`] takes; and `weapon` the guest's weapon in hand by its last
 //!   accepted state, or the one it held before for [`WEAPON_SWITCH_GRACE`] after a
 //!   switch (a shot fired before it may land after it). A guest with no accepted state
-//!   has no hits.
+//!   has no hits. What it names beyond its damage must be what it says: `ammo` 0 or an
+//!   ammunition ([`crate::guard::FormCheck::ammo`]), `blast` 0 or an explosion, `poison`
+//!   0 or an item a player can carry, and where it struck within [`BLAST_REACH`] of the
+//!   guest's feet. Whether the weapon loads that ammunition is the game side's, which
+//!   has the records.
 //! - **Carry** ([`check_carry`]): the pose finite, and within [`CARRY_REACH`] of the
 //!   guest's feet by its last accepted state.
 //! - **Drop** (`Loose::Dropped`, [`check_loose`]): `count` 1 to [`DROP_COUNT_MAX`]; the
@@ -32,6 +36,9 @@
 //!   [`BLAST_REACH`] of the guest's feet by its last accepted state, and, when the host
 //!   knows its forms, an explosion record. The rate is the
 //!   guard's (a burst of 24, 12 a second).
+//! - **Impact** ([`check_impact`]): as a blast: `ipct` not 0 and, when the host knows its
+//!   forms, an impact record, the position finite and within [`BLAST_REACH`] of the
+//!   guest's feet. The rate is the guard's (a burst of 40, 30 a second).
 //! - **Perks** ([`PerksRule`]): a list that parses, at most [`repl::MAX_PERKS`] forms,
 //!   none 0. The game side keeps the forms that are perks of the load order. The rate is
 //!   the guard's (a burst of 4, one a second).
@@ -59,7 +66,7 @@ use std::time::Duration;
 
 use crate::guard::{Ctx, Kind, LastState, Reason, Rule, Subject, Verdict};
 use crate::net::{HitView, Msg};
-use crate::repl::{self, kind, Blast, Carry, Effect, Loose, Trap};
+use crate::repl::{self, kind, Blast, Carry, Effect, Impact, Loose, Trap};
 
 /// The most damage one hit may deal [design: well above any vanilla weapon's critical
 /// hit with every bonus on it].
@@ -94,6 +101,10 @@ pub mod why {
     pub const HIT_LIMB: &str = "hit limb out of bounds";
     pub const HIT_WEAPON_FORM: &str = "hit weapon not a weapon";
     pub const HIT_WEAPON_HELD: &str = "hit weapon not in hand";
+    pub const HIT_AMMO_FORM: &str = "hit ammo not an ammunition";
+    pub const HIT_BLAST_FORM: &str = "hit blast not an explosion";
+    pub const HIT_POISON_FORM: &str = "hit poison not an item";
+    pub const HIT_POINT: &str = "hit point out of reach";
     pub const CARRY_REACH: &str = "carry out of reach";
     pub const DROP_COUNT: &str = "drop count out of bounds";
     pub const DROP_REACH: &str = "drop out of reach";
@@ -101,6 +112,8 @@ pub mod why {
     pub const DROP_DATA: &str = "drop condition or mods out of bounds";
     pub const BLAST_REACH: &str = "blast out of reach";
     pub const BLAST_FORM: &str = "blast not an explosion";
+    pub const IMPACT_REACH: &str = "impact out of reach";
+    pub const IMPACT_FORM: &str = "impact not an impact record";
     pub const TRAP_REACH: &str = "mine out of reach";
     pub const EFFECTS_ONE: &str = "effects item not one ask";
     pub const DIGEST_REFS: &str = "digest too long";
@@ -117,6 +130,7 @@ pub fn add_world_rules(add: &mut impl FnMut(Kind, Box<dyn Rule>)) {
     add(Kind::Item(kind::CARRY), Box::new(CarryRule));
     add(Kind::Item(kind::LOOSE), Box::new(LooseRule));
     add(Kind::Item(kind::BLAST), Box::new(BlastRule));
+    add(Kind::Item(kind::IMPACT), Box::new(ImpactRule));
     add(Kind::Item(kind::PERKS), Box::new(PerksRule));
     add(Kind::Item(kind::TRAP), Box::new(TrapRule));
     add(Kind::Item(kind::EFFECTS), Box::new(EffectsRule));
@@ -159,9 +173,23 @@ pub fn check_hit(ctx: &Ctx, hit: &HitView) -> Verdict {
     if hit.weapon != 0 && ctx.forms.is_some_and(|f| !f.carriable(hit.weapon)) {
         return rule(why::HIT_WEAPON_FORM);
     }
+    if let Some(f) = ctx.forms {
+        if hit.ammo != 0 && !f.ammo(hit.ammo) {
+            return rule(why::HIT_AMMO_FORM);
+        }
+        if hit.blast != 0 && !f.explosion(hit.blast) {
+            return rule(why::HIT_BLAST_FORM);
+        }
+        if hit.poison != 0 && !f.item(hit.poison) {
+            return rule(why::HIT_POISON_FORM);
+        }
+    }
     let Some(last) = ctx.last else { return rule(why::NO_STATE) };
     if !holds(&last, hit.weapon, ctx.now) {
         return rule(why::HIT_WEAPON_HELD);
+    }
+    if hit.at.is_some_and(|at| distance(at.point, last.feet) > BLAST_REACH) {
+        return rule(why::HIT_POINT);
     }
     Verdict::Accept
 }
@@ -219,6 +247,23 @@ pub fn check_blast(ctx: &Ctx, b: &Blast) -> Verdict {
     let Some(last) = ctx.last else { return rule(why::NO_STATE) };
     if distance(b.pos, last.feet) > BLAST_REACH {
         return rule(why::BLAST_REACH);
+    }
+    Verdict::Accept
+}
+
+/// A guest's impact: the position finite and within [`BLAST_REACH`] of the guest's feet by its
+/// last accepted state, and the form not 0 and, when the host knows its forms, an impact
+/// record (module notes).
+pub fn check_impact(ctx: &Ctx, i: &Impact) -> Verdict {
+    if i.ipct == 0 || !finite(&i.pos) {
+        return Verdict::Drop(Reason::Bounds);
+    }
+    if ctx.forms.is_some_and(|f| !f.impact(i.ipct)) {
+        return rule(why::IMPACT_FORM);
+    }
+    let Some(last) = ctx.last else { return rule(why::NO_STATE) };
+    if distance(i.pos, last.feet) > BLAST_REACH {
+        return rule(why::IMPACT_REACH);
     }
     Verdict::Accept
 }
@@ -334,6 +379,18 @@ impl Rule for BlastRule {
     }
 }
 
+/// [`check_impact`] on [`kind::IMPACT`] items.
+pub struct ImpactRule;
+
+impl Rule for ImpactRule {
+    fn check(&self, ctx: &Ctx, subject: &Subject) -> Verdict {
+        match item(subject, repl::unpack_impact) {
+            Ok(i) => check_impact(ctx, &i),
+            Err(v) => v,
+        }
+    }
+}
+
 /// [`check_trap`] on [`kind::TRAP`] items.
 pub struct TrapRule;
 
@@ -397,7 +454,7 @@ mod tests {
     use super::*;
     use crate::repl::ItemData;
     use crate::guard::{FormCheck, Guard};
-    use crate::net::{LimbView, Place, PlayerState};
+    use crate::net::{HitAt, LimbView, Place, PlayerState};
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::time::Instant;
@@ -432,6 +489,12 @@ mod tests {
         fn explosion(&self, form: u32) -> bool {
             form != BAD
         }
+        fn impact(&self, form: u32) -> bool {
+            form != BAD
+        }
+        fn ammo(&self, form: u32) -> bool {
+            form != BAD
+        }
     }
 
     fn last(weapon: u32, at: Instant) -> LastState {
@@ -443,7 +506,20 @@ mod tests {
     }
 
     fn hit() -> HitView {
-        HitView { target: 0x00AB_C104, dealt: 25.0, weapon: GUN, location: 1, critical: false, power: false, limb: Some(LimbView { condition: 25, health_percent: 50.0, damage: 10.0, points: true }) }
+        HitView {
+            target: 0x00AB_C104,
+            dealt: 25.0,
+            weapon: GUN,
+            location: 1,
+            critical: false,
+            power: false,
+            limb: Some(LimbView { condition: 25, health_percent: 50.0, damage: 10.0, points: true }),
+            flags: 0,
+            ammo: 0,
+            blast: 0,
+            poison: 0,
+            at: None,
+        }
     }
 
     fn refused(why: &'static str) -> Verdict {
@@ -500,6 +576,15 @@ mod tests {
         let now = Instant::now();
         let c = ctx(Kind::Hit, Some(last(GUN, now)), now, Some(&Forms));
         assert_eq!(check_hit(&c, &HitView { weapon: BAD, ..hit() }), refused(why::HIT_WEAPON_FORM));
+        // What it names beyond its damage is what it says it is, by the host's records.
+        assert_eq!(check_hit(&c, &HitView { ammo: 0x0001_5169, blast: 0x0001_540D, poison: 0x0001_5170, ..hit() }), Verdict::Accept);
+        assert_eq!(check_hit(&c, &HitView { ammo: BAD, ..hit() }), refused(why::HIT_AMMO_FORM));
+        assert_eq!(check_hit(&c, &HitView { blast: BAD, ..hit() }), refused(why::HIT_BLAST_FORM));
+        assert_eq!(check_hit(&c, &HitView { poison: BAD, ..hit() }), refused(why::HIT_POISON_FORM));
+        // Where it struck is somewhere a shot of the guest's could reach.
+        let at = |point| Some(HitAt { point, dir: [0.0, 1.0, 0.0] });
+        assert_eq!(check_hit(&c, &HitView { at: at([500.0, 2_000.0, 150.0]), ..hit() }), Verdict::Accept);
+        assert_eq!(check_hit(&c, &HitView { at: at([BLAST_REACH * 2.0, 0.0, 0.0]), ..hit() }), refused(why::HIT_POINT));
         // A weapon, but not the one in hand; fists while holding a gun.
         assert_eq!(check_hit(&c, &HitView { weapon: KNIFE, ..hit() }), refused(why::HIT_WEAPON_HELD));
         assert_eq!(check_hit(&c, &HitView { weapon: 0, ..hit() }), refused(why::HIT_WEAPON_HELD));
@@ -646,12 +731,26 @@ mod tests {
         assert_eq!(check_effects(&[Effect::Games { extra: true }]), Verdict::Drop(Reason::HostOnly), "a guest cannot switch the party's extra games on");
         assert_eq!(check_effects(&[Effect::Rules { friendly_fire: true }]), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_effects(&[Effect::Lobby { rows: vec![("friendly-fire".into(), "1".into())] }]), Verdict::Drop(Reason::HostOnly), "a guest cannot set the party's lobby settings");
+        assert_eq!(check_effects(&[Effect::Standing { shared: true, reps: vec![(0x0011_E662, [0.0, 0.0])] }]), Verdict::Drop(Reason::HostOnly), "a guest cannot set the party's faction standing");
         assert_eq!(check_effects(&[Effect::Summon { interior: 1, world: 0, pos: [0.0; 3], yaw: 0.0 }]), Verdict::Drop(Reason::HostOnly));
         // What a host's script shows or plays for one player alone is the host's to send.
         assert_eq!(check_effects(&[Effect::Shown { message: 0x0017_4AC6 }]), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_effects(&[Effect::Heard { sound: 0x0016_1FC6, system: false }]), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_effects(&[]), refused(why::EFFECTS_ONE));
         assert_eq!(check_effects(&[Effect::Sync { serial: 1, done: false }, Effect::Sync { serial: 2, done: false }]), refused(why::EFFECTS_ONE));
+    }
+
+    #[test]
+    fn an_impact_is_checked_as_a_blast_is() {
+        let now = Instant::now();
+        let c = ctx(Kind::Item(kind::IMPACT), Some(last(0, now)), now, Some(&Forms));
+        let at = |pos| Impact { ipct: 0x0001_540D, pos, normal: [0.0, 0.0, 1.0], actor: 0, flags: 0 };
+        assert_eq!(check_impact(&c, &at([500.0, 0.0, 100.0])), Verdict::Accept);
+        assert_eq!(check_impact(&c, &at([50_000.0, 0.0, 100.0])), refused(why::IMPACT_REACH));
+        assert_eq!(check_impact(&c, &Impact { ipct: BAD, ..at([0.0; 3]) }), refused(why::IMPACT_FORM));
+        assert_eq!(check_impact(&c, &Impact { ipct: 0, ..at([0.0; 3]) }), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check_impact(&c, &at([f32::INFINITY, 0.0, 0.0])), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check_impact(&ctx(Kind::Item(kind::IMPACT), None, now, None), &at([0.0; 3])), refused(why::NO_STATE));
     }
 
     #[test]
