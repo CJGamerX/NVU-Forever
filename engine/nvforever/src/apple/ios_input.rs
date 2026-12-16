@@ -1,6 +1,6 @@
 //! [documented] Physical iPad input uses Apple's GameController framework (ios_input.m).
 //! Feed the normal Bevy input messages so the game's existing bindings still apply.
-//! Built only for iOS (main.rs, build.rs).
+//! Built only for UIKit (`apple/mod.rs`, build.rs).
 
 use bevy::input::keyboard::{Key, KeyboardInput, NativeKey};
 use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWheel};
@@ -13,7 +13,7 @@ use std::sync::Mutex;
 static EVENTS: Mutex<Vec<(u32, u32, f32, f32)>> = Mutex::new(Vec::new());
 
 unsafe extern "C" {
-    fn nvf_ios_input_poll(callback: extern "C" fn(u32, u32, f32, f32), capture: bool);
+    fn nvf_ios_input_poll(callback: extern "C" fn(u32, u32, f32, f32), capture: bool, hide_pointer: bool);
     fn nvf_ios_input_send_held();
 }
 
@@ -62,9 +62,11 @@ fn poll(world: &mut World, mut held: Local<Held>) {
         held.drawable = Some(drawable);
     }
     let capture = focused && world.get_resource::<nvf_play::player::IosMouseCapture>().is_some_and(|c| c.0);
+    // The game hides the system pointer as on the desktop (the player's `grab_cursor`).
+    let hide_pointer = world.get::<bevy::window::CursorOptions>(entity).is_some_and(|c| !c.visible);
     // SAFETY: main thread; the callback has static lifetime and only queues events.
     unsafe {
-        nvf_ios_input_poll(receive, capture);
+        nvf_ios_input_poll(receive, capture, hide_pointer);
         // Back in focus: controls released when it went and still held now count again.
         if focused && !held.focused {
             nvf_ios_input_send_held();

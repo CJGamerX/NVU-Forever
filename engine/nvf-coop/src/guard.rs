@@ -70,6 +70,8 @@ pub enum Kind {
     Full,
     Who,
     Kicked,
+    /// The host's game starts again for a load (`Msg::Restarting`): from the host only.
+    Restarting,
     State,
     Ping,
     Bye,
@@ -142,12 +144,15 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Rel => r(300.0, 1.5 * REL_PACKETS as f32 * TICKS),
         Kind::Hello => r(10.0, 5.0),
         Kind::Look => r(10.0, 5.0),
-        Kind::Bye | Kind::Welcome | Kind::Full | Kind::Who | Kind::Kicked | Kind::Names => r(10.0, 10.0),
+        Kind::Bye | Kind::Welcome | Kind::Full | Kind::Who | Kind::Kicked | Kind::Restarting | Kind::Names => r(10.0, 10.0),
         Kind::Item(repl_kind::CARRY) => r(60.0, 30.0),
         Kind::Item(repl_kind::LOOSE) => r(20.0, 10.0),
         Kind::Item(repl_kind::DIGEST) => r(16.0, 4.0),
         Kind::Item(repl_kind::EFFECTS) => r(1.0, 0.2),
         Kind::Item(repl_kind::BLAST) => r(24.0, 12.0),
+        // An automatic weapon's shots, a few a second each with its spark, decal and blood
+        // [design: a burst of 40, 30 a second, as a hit's].
+        Kind::Item(repl_kind::IMPACT) => r(40.0, 30.0),
         // A perk list is small and changes seldom: a burst of 4, one a second [design].
         Kind::Item(repl_kind::PERKS) => r(4.0, 1.0),
         Kind::Item(repl_kind::TRAP) => r(16.0, 8.0),
@@ -216,6 +221,11 @@ pub trait FormCheck: Send + Sync {
         let _ = form;
         true
     }
+    /// An impact record (IPCT). By default every form passes.
+    fn impact(&self, form: u32) -> bool {
+        let _ = form;
+        true
+    }
     /// Whether `data` (a dropped item's condition, mods, saved magazine and owner) is
     /// possible for `form`: mods only in slots the weapon has, none on anything else, an
     /// owner that is a form the host knows. By default every one passes.
@@ -230,6 +240,11 @@ pub trait FormCheck: Send + Sync {
     }
     /// An explosion record (EXPL). By default every form passes.
     fn explosion(&self, form: u32) -> bool {
+        let _ = form;
+        true
+    }
+    /// An ammunition record (AMMO). By default every form passes.
+    fn ammo(&self, form: u32) -> bool {
         let _ = form;
         true
     }
@@ -481,7 +496,7 @@ impl Guard {
             return Err(Reason::Rate);
         }
         match msg {
-            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => Err(Reason::HostOnly),
+            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Restarting | Msg::Names { .. } => Err(Reason::HostOnly),
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => Err(Reason::HostOnly),
             Msg::Revive { perks, .. } => {
                 *perks &= revive_perk::KNOWN;

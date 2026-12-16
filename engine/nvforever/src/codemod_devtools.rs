@@ -392,6 +392,11 @@ fn scan_mod_dir_rec(
     }
 }
 
+/// [design] A successful reload can queue new asset requests in this Update.
+/// Consumers must see the eviction before resolving those requests.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CodemodHotReloadEvictSet;
+
 /// Plugin registering Pillar 7 (`3G`) Code Mod DevTools (`F8` overlay, hot-reload
 /// file watcher, sandboxed REPL, and 3D wireframe debug gizmos).
 pub struct CodemodDevToolsPlugin {
@@ -414,6 +419,7 @@ impl Plugin for CodemodDevToolsPlugin {
                 (
                     drive_devtools_toggle_system,
                     poll_hot_reload_and_actions_system,
+                    evict_reloaded_assets.in_set(CodemodHotReloadEvictSet),
                     refresh_devtools_snapshot_system,
                     draw_devtools_gizmos_system,
                 )
@@ -611,6 +617,28 @@ fn poll_hot_reload_and_actions_system(
                     p3g.clear_logs();
                 }
             }
+        }
+    }
+}
+
+/// [design] Drain after the watcher and UI actions, including successful
+/// dependencies even if a later reload in the batch failed.
+pub(crate) fn evict_reloaded_assets(
+    bridge: Option<Res<Phase3gBridge>>,
+    mut cache: Option<ResMut<crate::codemod_gltf_pbr::CodemodAssetCache>>,
+    mut audio: Option<ResMut<nvf_play::codemod_p2a::CodemodAudioState>>,
+    pool: Option<Res<crate::codemod_gltf_prep::CodemodAssetPrepPool>>,
+) {
+    let Some(bridge) = bridge.filter(|b| b.is_dev_mode()) else { return };
+    for id in bridge.take_reloaded() {
+        if let Some(cache) = cache.as_deref_mut() {
+            cache.evict_mod(&id);
+        }
+        if let Some(audio) = audio.as_deref_mut() {
+            audio.evict_mod_audio(&id);
+        }
+        if let Some(pool) = pool.as_deref() {
+            pool.evict_mod(&id);
         }
     }
 }

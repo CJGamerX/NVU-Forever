@@ -45,7 +45,7 @@ use bevy::prelude::*;
 use bevy::render::camera::{MipBias, TemporalJitter};
 
 /// The backend kind (`--upscaler off|fsr|dlss|sgsr2|bilinear|metalfx`). MetalFX (Apple's `MTLFXTemporalScaler`,
-/// `metalfx.rs`) runs on macOS only; every platform knows the kind (a Mac's INI loads anywhere) and
+/// `apple/metalfx.rs`) runs on macOS and iPadOS; every platform knows the kind (a Mac's INI loads anywhere) and
 /// lists it with the reason it cannot run. It shares FSR's preparation and pass (`fsr.rs`), with
 /// Apple's scaler in place of FSR's reconstruction. Bilinear (#2414, `scale.rs`) is no temporal
 /// upscaler: the scene drawn smaller and stretched, with no jitter, motion vectors or history,
@@ -455,10 +455,10 @@ pub fn resolve(requested: UpscalerChoice, previous: Option<UpscalerChoice>, sess
     }
 }
 
-/// Whether MetalFX can be built here at all: macOS (its scaler is made on the Metal device,
-/// `metalfx.rs`; on another backend it says so and FSR's port draws).
+/// Whether MetalFX can be built here at all: macOS and iPadOS (its scaler is made on the Metal device,
+/// `apple/metalfx.rs`; on another backend it says so and FSR's port draws).
 pub fn metalfx_platform() -> bool {
-    cfg!(target_os = "macos")
+    cfg!(apple_metal)
 }
 
 /// The session's facts and what the requested choice comes to (docs/design/dlss-upscaling.md,
@@ -853,12 +853,12 @@ mod tests {
         let asked = UpscalerChoice::MetalFx(Balanced);
         let fsr_ok = Session { streamline_loaded: false, dlss: DlssState::Unavailable(Unavailable::NotWindows), fsr: None, sgsr2: None, metalfx: None };
         let got = resolve(asked, None, fsr_ok);
-        if cfg!(target_os = "macos") {
+        if cfg!(apple_metal) {
             assert_eq!(got, Resolution { effective: asked, restart_pending: false, reason: None });
         } else {
             assert_eq!(got, Resolution { effective: UpscalerChoice::Off, restart_pending: false, reason: Some(Unavailable::MetalFxUnsupported) });
         }
-        if cfg!(target_os = "macos") {
+        if cfg!(apple_metal) {
             // FSR's port blocked (Metal below MSL 3.2): MetalFX, which needs no SPD, still draws.
             let no_port = Session { fsr: Some(Unavailable::FsrUnsupported), ..fsr_ok };
             assert_eq!(resolve(asked, None, no_port).effective, asked);

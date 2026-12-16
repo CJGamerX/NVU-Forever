@@ -1,4 +1,4 @@
-//! Apple MetalFX in place of FSR 3.1's own reconstruction (macOS): the Upscaler setting's
+//! Apple MetalFX in place of FSR 3.1's own reconstruction (macOS and iPadOS): the Upscaler setting's
 //! MetalFX (`UpscalerChoice::MetalFx`, Temporal), or `NVF_METALFX=temporal|spatial|off`, a test
 //! aid that overrides the setting while it is set.
 //!
@@ -24,8 +24,6 @@
 //! targets. The colour is copied into a render-sized texture first; the motion (Bevy's prepass
 //! texture has no `COPY_SRC`) is given as it is, its content size set by
 //! `inputContentWidth/Height` [observed: accepted by Metal API validation].
-
-#![cfg(target_os = "macos")]
 
 use std::sync::Mutex;
 

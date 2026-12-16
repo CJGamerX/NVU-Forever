@@ -64,6 +64,33 @@ fn incompatible_rules_and_cores_never_allocate_a_slot() {
 }
 
 #[test]
+fn destroyed_doors_are_required_before_the_host_sends_destroyed_references() {
+    use crate::repl::{pack_changes, Change, Value};
+    for old_host in [false, true] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        let older = if old_host { &mut host.offer } else { &mut guest.offer };
+        older.without_destroyed_doors();
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.take_events(), [Event::Incompatible(Mismatch::Required(6382))]);
+        assert_eq!(guest.id(), None);
+        assert!(host.peers.is_empty());
+
+        let before = host.sent.borrow().get(&addr(2)).copied();
+        let changes = [Change { reference: 0x0013_3881, value: Value::Destroyed(true) }];
+        for item in pack_changes(&changes, 1100) {
+            assert!(host.send_reliable(None, item));
+        }
+        host.tick(now + Duration::from_millis(100));
+        assert_eq!(host.sent.borrow().get(&addr(2)).copied(), before);
+    }
+}
+
+#[test]
 fn late_join_cannot_downgrade_an_active_lobby() {
     let hub = Hub::new();
     let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
@@ -125,6 +152,60 @@ fn a_selection_outside_the_offer_never_opens_gameplay() {
     assert_eq!(guest.host_addr(), None);
     assert_eq!(guest.id(), None);
     assert!(guest.take_events().is_empty());
+}
+
+#[test]
+fn party_guest_menu_negotiates_required_and_rejects_unpatched_or_legacy_peers() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let mut guest_ok = guest(&hub, 2);
+    let mut clock = Instant::now();
+    guest_ok.tick(clock);
+    host.tick(clock);
+    guest_ok.tick(clock);
+    assert_eq!(guest_ok.id(), Some(1));
+    assert!(host.supports(addr(2), features::PARTY_GUEST_MENU));
+    assert!(guest_ok.supports(addr(1), features::PARTY_GUEST_MENU));
+
+    // Positive negotiated flow: Party action payloads (item 0x40) transfer in both directions.
+    let activate_item = vec![crate::repl::comp::ITEM, 41, 0, 0, 0, 0, 6, 1, 0, 0, 0, 0xA3, 0xCD, 0x0A, 0x00];
+    let menu_reply_item = vec![crate::repl::comp::ITEM, 41, 1, 0, 0, 0, 17, 1, 0, 0, 0, 0, 0x87, 0xF6, 0x0A, 0x00, 3, 0, 0];
+    assert!(guest_ok.send_reliable(None, activate_item.clone()));
+    assert!(host.send_reliable(Some(1), menu_reply_item.clone()));
+    run(&mut [&mut host, &mut guest_ok], &mut clock, Duration::from_millis(10), |seen| {
+        let host_got = seen[0].iter().any(|e| matches!(e, Event::Reliable { id: 1, item } if item == &activate_item));
+        let guest_got = seen[1].iter().any(|e| matches!(e, Event::Reliable { id: 0, item } if item == &menu_reply_item));
+        host_got && guest_got
+    });
+
+    // Both mismatch directions (host missing 8122, guest missing 8122) and revision mismatch
+    // refuse cleanly with Incompatible(Required(8122)) without allocating a slot.
+    for (host_missing, rev_mismatch) in [(false, false), (true, false), (false, true)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest_bad = guest(&hub, 2);
+        if host_missing {
+            host.offer.without_feature(features::PARTY_GUEST_MENU);
+        } else if rev_mismatch {
+            guest_bad.offer.bump_revision(features::PARTY_GUEST_MENU);
+        } else {
+            guest_bad.offer.without_feature(features::PARTY_GUEST_MENU);
+        }
+        let now = Instant::now();
+        guest_bad.tick(now);
+        host.tick(now);
+        guest_bad.tick(now);
+        assert_eq!(guest_bad.take_events(), [Event::Incompatible(Mismatch::Required(features::PARTY_GUEST_MENU))]);
+        assert_eq!(guest_bad.id(), None);
+        assert!(host.peers.is_empty());
+    }
+
+    // Legacy NVCO packets are ignored without allocating a slot.
+    let mut legacy_hello = b"NVCO".to_vec();
+    legacy_hello.extend_from_slice(&[252, 1]);
+    legacy_hello.extend_from_slice(&99u64.to_le_bytes());
+    host.handle(&legacy_hello, addr(3), clock);
+    assert_eq!(host.peers.len(), 1);
 }
 
 #[test]
@@ -291,4 +372,31 @@ fn late_join_and_renegotiation_suppress_stale_item_uses() {
     assert!(late.send_item_use(use_kind::DRINK));
     host.tick(clock);
     assert_eq!(item_uses(&host.take_events()), vec![crate::item_use::ItemUse { player: 1, seq: 0, kind: use_kind::DRINK }]);
+}
+
+/// A host's restart for a load goes only to a guest that agreed to it (#5908): one without
+/// the feature hears nothing, and finds the host lost as before.
+#[test]
+fn a_restart_is_told_only_to_a_guest_with_the_feature() {
+    for guest_has in [true, false] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if !guest_has {
+            guest.offer.without(features::RESTART);
+        }
+        host.set_state(state(1.0));
+        guest.set_state(state(2.0));
+        let mut clock = Instant::now();
+        let has_state = |events: &[Event]| events.iter().any(|e| matches!(e, Event::State { .. }));
+        run(&mut [&mut host, &mut guest], &mut clock, Duration::from_millis(10), |seen| has_state(&seen[0]) && has_state(&seen[1]));
+        assert_eq!(host.supports(addr(2), features::RESTART), guest_has);
+        let before = host.sent.borrow().clone();
+        host.restarting();
+        if !guest_has {
+            assert_eq!(*host.sent.borrow(), before, "nothing sent to a guest without the feature");
+        }
+        guest.tick(clock);
+        assert_eq!(guest.take_events().contains(&Event::HostRestarting), guest_has);
+    }
 }

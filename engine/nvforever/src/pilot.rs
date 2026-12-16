@@ -1655,7 +1655,20 @@ struct Hands<'a, 'w> {
     combat: Option<&'a nvf_play::combat::Combat>,
     /// The player's shots on objects that ran their hit scripts, by object.
     object_hits: Option<&'a std::collections::BTreeMap<u32, u32>>,
+    next_state: Option<&'a mut NextState<PlayState>>,
     dt: f32,
+}
+
+/// Closes all script/game menus and, when the engine is in `PlayState::Menu`,
+/// transitions `NextState<PlayState>` back to `PlayState::Playing` so `OnExit(PlayState::Menu)`
+/// cleans up active UI menus (such as `LockPickMenu`) and `drive` is not stranded in `Menu`.
+fn close_menu_state(h: &mut Hands) {
+    h.game(|g| g.close_all_menus());
+    if h.in_menu {
+        if let Some(next) = h.next_state.as_deref_mut() {
+            next.set(PlayState::Playing);
+        }
+    }
 }
 
 impl Hands<'_, '_> {
@@ -2969,6 +2982,9 @@ fn pick_lock(p: &mut Pilot, h: &mut Hands, door: u32, stand_in: bool) -> bool {
                 info!("pilot: step {}: picks door {door:08X}'s lock ({what}): the lockpicking game stood in", p.i);
             }
             p.headless("lockpick (the minigame stood in)");
+            if h.game(|g| g.menu == Some(nvf_play::lockpick::MENU_LOCKPICK)) == Some(true) {
+                close_menu_state(h);
+            }
             true
         }
         None => false,
@@ -3509,7 +3525,7 @@ mod switch_detour_tests {
             doors: &nvf_play::doors::Doors::default(), in_menu: false,
             wait_menu: &nvf_play::wait::WaitMenu::default(), wait_open: &mut wait_open, wait_input: &mut wait_input,
             terminal: &nvf_play::terminal::TerminalScreen::default(), terminal_input: &mut terminal_input,
-            travel: &mut travel, activated: &mut activated, combat: None, object_hits: None, dt: 0.0,
+            travel: &mut travel, activated: &mut activated, combat: None, object_hits: None, next_state: None, dt: 0.0,
         };
         test(&mut h);
     }
@@ -4513,7 +4529,7 @@ mod say_info_completion_tests {
                 doors: &nvf_play::doors::Doors::default(), in_menu: false,
                 wait_menu: &nvf_play::wait::WaitMenu::default(), wait_open: &mut wait_open, wait_input: &mut wait_input,
                 terminal: &nvf_play::terminal::TerminalScreen::default(), terminal_input: &mut terminal_input,
-                travel: &mut travel, activated: &mut activated, combat: None, object_hits: None, dt: 0.25,
+                travel: &mut travel, activated: &mut activated, combat: None, object_hits: None, next_state: None, dt: 0.25,
             };
             let mut pilot = Pilot::new(Vec::new(), None, true);
             pilot.actions.push(Action::SayInfo { info: "0x00000001".into(), speaker: Some(speaker.to_string()), force: false });
@@ -6398,7 +6414,7 @@ fn step(p: &mut Pilot, h: &mut Hands) -> Option<Option<String>> {
                 p.part = 1;
                 return None;
             }
-            h.game(|g| g.close_all_menus());
+            close_menu_state(h);
             Some(None)
         }
         // The Done's answer is taken once the menu is down.
@@ -7185,7 +7201,7 @@ mod fight_dialogue_tests {
                 doors: &nvf_play::doors::Doors::default(), in_menu: false,
                 wait_menu: &WaitMenu::default(), wait_open: &mut messages.wait_open, wait_input: &mut messages.wait_input,
                 terminal: &TerminalScreen::default(), terminal_input: &mut messages.terminal_input,
-                travel: &mut messages.travel, activated: &mut messages.activated, combat: None, object_hits: None, dt: 0.125,
+                travel: &mut messages.travel, activated: &mut messages.activated, combat: None, object_hits: None, next_state: None, dt: 0.125,
             };
             let target = FormId(0x100);
             let w = walk_to(h.here(), Some(target), FIGHT_RANGE, 0.0, h.feet());
@@ -8060,7 +8076,7 @@ type Places<'w> = (Res<'w, Location>, Res<'w, Target>, Option<Res<'w, crate::nav
 #[allow(clippy::too_many_arguments)]
 fn drive(
     real: Res<Time<Real>>,
-    state: Res<State<PlayState>>,
+    (state, mut next_state): (Res<State<PlayState>>, ResMut<NextState<PlayState>>),
     (loading, paused): (Res<Loading>, Res<nvf_play::pause::Paused>),
     mut pilot: ResMut<Pilot>,
     (mut script, mut sim, mut phys): (ResMut<ScriptState>, ResMut<SimState>, ResMut<PhysState>),
@@ -8109,6 +8125,7 @@ fn drive(
         activated: &mut activated,
         combat: combat.as_deref(),
         object_hits: stats.as_deref().map(|c| &c.player_object_hits),
+        next_state: Some(&mut next_state),
         dt,
     };
     // A dead player plays no more of the chain: a player would load a save here. Played
@@ -8216,7 +8233,7 @@ fn drive(
                 }
                 p.menu_since = None;
             } else if up > MENU_SECS {
-                h.game(|g| g.close_all_menus());
+                close_menu_state(&mut h);
                 p.finding("menu_closed", format!("menu {m} was up for {MENU_SECS:.0} s with no step waiting for it: closed"));
                 p.menu_since = None;
             }
@@ -9196,3 +9213,117 @@ mod in_place_door_progress_tests {
 #[cfg(test)]
 #[path = "pilot/loot_tests.rs"]
 mod loot_tests;
+
+#[cfg(test)]
+mod lockpick_menu_state_tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+    use nvf_play::{
+        terminal::{TerminalInput, TerminalScreen},
+        wait::{OpenWait, WaitInput, WaitMenu},
+        world_sounds::Activated,
+    };
+
+    #[derive(bevy::ecs::system::SystemParam)]
+    struct TestMessages<'w> {
+        wait_open: MessageWriter<'w, OpenWait>,
+        wait_input: MessageWriter<'w, WaitInput>,
+        terminal_input: MessageWriter<'w, TerminalInput>,
+        travel: MessageWriter<'w, TravelRequest>,
+        activated: MessageWriter<'w, Activated>,
+        next_state: ResMut<'w, NextState<PlayState>>,
+    }
+
+    fn door_fixture() -> (ScriptState, FormId) {
+        use fnv_esm::raw::{Subrecord, write_subrecords};
+        let sub = |sig: [u8; 4], data: Vec<u8>| Subrecord { sig, data, extended: false };
+        let rec = |sig: &[u8; 4], id: u32, subs: &[Subrecord]| {
+            let body = write_subrecords(subs);
+            [sig.as_slice(), &(body.len() as u32).to_le_bytes(), &[0; 4], &id.to_le_bytes(), &[0; 8], &body].concat()
+        };
+        let grp = |label: [u8; 4], kind: u32, body: &[u8]| {
+            [b"GRUP".as_slice(), &((24 + body.len()) as u32).to_le_bytes(), &label, &kind.to_le_bytes(), &[0; 8], body].concat()
+        };
+        let door_base: u32 = 0x802;
+        let door_ref: u32 = 0x803;
+        let cell_id: u32 = 0x801;
+        let transform: Vec<u8> = [0.0f32; 6].into_iter().flat_map(f32::to_le_bytes).collect();
+        let refr = rec(b"REFR", door_ref, &[sub(*b"NAME", door_base.to_le_bytes().to_vec()), sub(*b"DATA", transform)]);
+        let cell = [rec(b"CELL", cell_id, &[]), grp(cell_id.to_le_bytes(), 6, &grp(cell_id.to_le_bytes(), 9, &refr))].concat();
+        let hedr = [1.34f32.to_le_bytes(), [0; 4], 0x800u32.to_le_bytes()].concat();
+        let bytes = [
+            rec(b"TES4", 0, &[sub(*b"HEDR", hedr)]),
+            grp(*b"DOOR", 0, &rec(b"DOOR", door_base, &[])),
+            grp(*b"CELL", 0, &grp(0u32.to_le_bytes(), 2, &cell)),
+        ].concat();
+        let plugin = fnv_esm::Plugin::parse(&bytes, "PilotLockpickTest.esm".into()).unwrap();
+        (nvf_play::script::fixtures::over_plugins(&[plugin]), FormId(door_ref))
+    }
+
+    fn run_with_menu_hands(test: impl FnOnce(&mut Pilot, &mut Hands, FormId) + Send + Sync + 'static) {
+        let mut app = App::new();
+        app.insert_resource(NextState::<PlayState>::default())
+            .add_message::<OpenWait>()
+            .add_message::<WaitInput>()
+            .add_message::<TerminalInput>()
+            .add_message::<TravelRequest>()
+            .add_message::<Activated>();
+        let mut test = Some(test);
+        app.world_mut().run_system_once(move |mut messages: TestMessages| {
+            let (mut script, door) = door_fixture();
+            {
+                let game = &mut script.rt.as_mut().unwrap().game;
+                game.open_menu(nvf_play::lockpick::MENU_LOCKPICK);
+            }
+            let (forms, refs) = {
+                let game = &script.rt.as_ref().unwrap().game;
+                (game.world.forms, game.world.placed)
+            };
+            let mut sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+            let world = crate::outfits::tests::empty_world_data();
+            let mut phys = PhysState::default();
+            let mut player = Player {
+                heading: 0.0, pitch: 0.0, eye_height: 64.0,
+                feet: [0.0; 3], body_eye: None, body_view: None, placed: None,
+            };
+            let location = Location { world: 1, interior: None };
+            let mut control = PlayerControl::default();
+            let mut h = Hands {
+                script: &mut script, sim: &mut sim, phys: &mut phys, player: &mut player,
+                intent: &mut MoveIntent::default(), control: &mut control, locks: &ControlLocks::default(),
+                location: &location, target: &Target::default(), nav: None, world: &world,
+                doors: &nvf_play::doors::Doors::default(), in_menu: true,
+                wait_menu: &WaitMenu::default(), wait_open: &mut messages.wait_open, wait_input: &mut messages.wait_input,
+                terminal: &TerminalScreen::default(), terminal_input: &mut messages.terminal_input,
+                travel: &mut messages.travel, activated: &mut messages.activated, combat: None, object_hits: None,
+                next_state: Some(&mut messages.next_state), dt: 0.125,
+            };
+            let mut pilot = Pilot::new(Vec::new(), None, false);
+            h.game(|g| {
+                g.world.attach_cell(FormId(0x801)).unwrap();
+                g.world.lock(door, Some(50)).unwrap();
+            });
+            if let Some(f) = test.take() {
+                f(&mut pilot, &mut h, door);
+            }
+        }).unwrap();
+        assert!(matches!(*app.world().resource::<NextState<PlayState>>(), NextState::Pending(PlayState::Playing)));
+    }
+
+    #[test]
+    fn pick_lock_closes_open_lockpick_menu_and_restores_playing_state() {
+        run_with_menu_hands(|pilot, h, door| {
+            assert!(pick_lock(pilot, h, door.0, true));
+            assert_eq!(h.game(|g| g.world.peek(door).and_then(|s| s.lock.map(|l| l.locked))), Some(Some(false)));
+            assert_eq!(h.game(|g| g.menu), Some(None));
+        });
+    }
+
+    #[test]
+    fn close_menu_state_restores_playing_when_menu_closed_fires() {
+        run_with_menu_hands(|_, h, _| {
+            close_menu_state(h);
+            assert_eq!(h.game(|g| g.menu), Some(None));
+        });
+    }
+}

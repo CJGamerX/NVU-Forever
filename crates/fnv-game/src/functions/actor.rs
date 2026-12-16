@@ -1413,11 +1413,17 @@ pub fn factions_relation(g: &Game, mine: &[FormId], o: FormId) -> i64 {
 /// A flagged faction's own reaction does not count: a crime among the player's friends
 /// stays a crime.
 pub fn player_enemy_of_factions(g: &Game, mine: &[FormId], theirs: &[FormId]) -> bool {
+    player_enemy_of_factions_by(g, mine, theirs, &|x, y| reaction(g, x, y))
+}
+
+/// [`player_enemy_of_factions`] with the faction reactions read by `react` (another
+/// player's own disguises, `crate::coop_standing::reaction_wearing`).
+pub fn player_enemy_of_factions_by(g: &Game, mine: &[FormId], theirs: &[FormId], react: &dyn Fn(FormId, FormId) -> i64) -> bool {
     let enemy_of = &g.player.enemy_of;
     if enemy_of.is_empty() || !mine.iter().any(|f| enemy_of.contains(f)) {
         return false;
     }
-    let towards = |x: FormId, want: i64| theirs.iter().any(|&y| reaction(g, x, y) == want);
+    let towards = |x: FormId, want: i64| theirs.iter().any(|&y| react(x, y) == want);
     if mine.iter().any(|&x| !enemy_of.contains(&x) && towards(x, 2)) {
         return false;
     }
@@ -1435,7 +1441,13 @@ pub fn player_enemy_of_factions(g: &Game, mine: &[FormId], theirs: &[FormId]) ->
 /// [`factions_relation`] with `o`'s factions given (`theirs`): reads no kept factions, so
 /// it takes no lock (a detection round's pairs on several threads, #1799).
 pub fn factions_between(g: &Game, mine: &[FormId], o: FormId, theirs: &[FormId]) -> i64 {
-    if o == FormId::PLAYER_REF && player_enemy_of_factions(g, mine, theirs) {
+    factions_between_by(g, mine, o, theirs, &|x, y| reaction(g, x, y))
+}
+
+/// [`factions_between`] with the faction reactions read by `react` (another player's own
+/// disguises, `crate::coop_standing::reaction_wearing`).
+pub fn factions_between_by(g: &Game, mine: &[FormId], o: FormId, theirs: &[FormId], react: &dyn Fn(FormId, FormId) -> i64) -> i64 {
+    if o == FormId::PLAYER_REF && player_enemy_of_factions_by(g, mine, theirs, react) {
         return 1;
     }
     // Ally (2) outranks Friend (3) when an actor has both reactions toward the target
@@ -1444,7 +1456,7 @@ pub fn factions_between(g: &Game, mine: &[FormId], o: FormId, theirs: &[FormId])
     let mut best = 0;
     for &x in mine {
         for &y in theirs {
-            match reaction(g, x, y) {
+            match react(x, y) {
                 2 => return 2,
                 3 => best = 3,
                 1 if best == 0 => best = 1,
