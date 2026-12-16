@@ -2404,6 +2404,15 @@ Cargo.lock and its source files matched the installed registry before copying; u
 licences remain beside the source. Drop this patch when winit exposes equivalent native
 controller admission or provides a complete controller-event backend.
 
+Second change (#8257), marked `NVForever key map control characters` in
+`src/platform_impl/android/keycodes.rs` `to_logical`: when Android's key character map
+gives a control character (Enter gives `'\n'` [observed: issue #8257, Retroid Pocket 6,
+Android 13, `adb shell input keyevent 66`]; Tab likely `'\t'` [hypothesis]), the logical key comes from the
+keycode table instead (`NamedKey::Enter`, `NamedKey::Tab`), as it already did for keys
+with no character (`DpadCenter`). Upstream gave `Key::Character("\n")`, which the
+console and other text fields drop as a control character, so Enter did not submit.
+Printable characters are unchanged.
+
 ## rapier3d 0.36.1 (Apache-2.0, Dimforge)
 
 Vendored at the repository root (`vendor/rapier3d/`) and wired via `[patch.crates-io]`
