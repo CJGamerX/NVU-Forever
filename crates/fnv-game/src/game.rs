@@ -8281,7 +8281,9 @@ impl<'a> Game<'a> {
     /// The speaker starts saying the line `info` outside a conversation with the player:
     /// a line it was saying stops, the line is remembered for Say Once, and its begin
     /// result script runs, followed by a Run Immediately end result (dialogue.md section
-    /// 3.6 [design]; [`Game::say`]; [`LineKind`]). A line of a conversation
+    /// 3.6 [design]; [`Game::say`]; [`LineKind`]), save for a Goodbye line of a
+    /// conversation between actors, whose end waits for the line ([`end_waits_for_line`],
+    /// [hypothesis], #3407). A line of a conversation
     /// between actors lasts as long as its first response.
     pub(crate) fn say_line(&mut self, speaker: FormId, target: Option<FormId>, topic: FormId, info: FormId, kind: LineKind) {
         self.say_line_through(speaker, target, topic, info, kind, None)
@@ -8320,8 +8322,10 @@ impl<'a> Game<'a> {
         }
         self.cover_info(info);
         let (say_to, greeting, hello) = (kind == LineKind::SayTo, kind == LineKind::Greeting, kind == LineKind::Hello);
-        // [design] Mark this line before callbacks can finish it or replace it.
-        let immediate = def.has(crate::data::info_flag::RUN_IMMEDIATELY);
+        // [design] Mark this line before callbacks can finish it or replace it. A Goodbye
+        // line of a conversation between actors keeps its end for when it is over
+        // ([`end_waits_for_line`], dialogue.md section 3.6 [hypothesis], #3407).
+        let immediate = def.has(crate::data::info_flag::RUN_IMMEDIATELY) && !end_waits_for_line(def, conversation.is_some());
         self.speech.push(Speech { speaker, target, topic, info, remaining: seconds, say_to, greeting, farewell: false, conversation, earlier_topics: Vec::new(), hello, look: LineLook::Both, response: 0, force_subtitles: false, two_d: false, end_ran: immediate, remote: false, leads_on: false, through });
         if let Some(&first) = def.response_order().first() {
             self.start_spoken_response(speaker, target, Some(topic), info, first);
@@ -8459,6 +8463,16 @@ impl<'a> Game<'a> {
             let s = self.speech.remove(k);
             let speaker = s.speaker;
             self.emit(EventKind::LineEnded { speaker, info: s.info, cut: true });
+            // A Run Immediately line whose end waited for it ([`end_waits_for_line`]) runs
+            // that end now: cut short, it still runs once, as it would have at its start
+            // [hypothesis, dialogue.md section 3.6, #3407].
+            let dv = self.dialogue_view();
+            if let Some(def) = dv.info(&s.info).filter(|d| !s.end_ran && !s.remote && d.has(crate::data::info_flag::RUN_IMMEDIATELY) && end_waits_for_line(d, s.conversation.is_some())) {
+                if let Some(u) = def.end {
+                    let conversation_line = s.conversation.and(s.target).map(|target| [speaker, target, s.topic]);
+                    self.run_speech_result(u, speaker, def.quest, conversation_line);
+                }
+            }
             if let (Some(lines), Some(target)) = (s.conversation, s.target) {
                 self.emit(EventKind::ActorConversationEnded { speaker, target, reason: crate::dialogue::ended::CUT, lines });
             }
@@ -12162,4 +12176,16 @@ End
             ]
         );
     }
+}
+
+/// Whether a Run Immediately line's end result waits until the line is over instead of
+/// running as the line starts: a Goodbye line said in a conversation between actors
+/// (`conversation`) [hypothesis, docs/spec-notes/dialogue.md section 3.6, #3407: Fallout
+/// 3's Mister Burke answers Lucas Simms and only then turns on him (owner's report of the
+/// original, #2235), yet his Goodbye, Run Immediately line's end result is what starts the
+/// fight, which Simms' script turns into the shot within seconds, inside the 9.18 s line
+/// (#3407, #4126); observer check 3407-run-immediately-goodbye-between-actors]. Cut short, such a line runs its end then
+/// (`Game::cut_line`). Every other Run Immediately line keeps its end at its start.
+pub(crate) fn end_waits_for_line(def: &crate::data::InfoDef, conversation: bool) -> bool {
+    conversation && def.goodbye
 }
