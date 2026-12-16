@@ -990,10 +990,14 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `anti-aliasing`: Anti-aliasing
 
-- On the page: How edges are smoothed: multisampling 2x, 4x or 8x (dearer at each step) or
-  FXAA, SMAA or TAA afterwards. Shown with Upscaler Off or Bilinear (FXAA and SMAA).
+- On the page: How edges are smoothed: multisampling 2x, 4x or 8x (dearer per step; 2x and
+  8x only where the device supports them) or FXAA, SMAA or TAA afterwards. Shown with
+  Upscaler Off or Bilinear (FXAA/SMAA).
 - In full: How edges are smoothed: multisampling Off, 2x, 4x or 8x (--msaa; the cut-out
-  edges of plants too), or the picture smoothed afterwards: FXAA (cheapest, softest), SMAA
+  edges of plants too; 2x and 8x only where the device's adapter lists that sample count
+  for the view's colour and depth formats — WebGPU guarantees only 1 and 4 — and a saved
+  or --msaa count the device lacks is lowered to the nearest it supports, logged once),
+  or the picture smoothed afterwards: FXAA (cheapest, softest), SMAA
   (sharper, a little dearer) or TAA (over the frames; plants too, soft while moving;
   --graphics-only fxaa, smaa or taa). Multisampling is the dearest, more at each step: at
   1920x1080 on an RTX 4070, 2x added about 0.8 ms a frame, 4x about 1.3 ms and 8x about 2.3
@@ -1174,17 +1178,16 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `settings-view`: Settings view
 
-- On the page: Simple lists the settings most players change, Advanced every one; the rail's
-  View line or F2 switches between them. Off: one list of every row, as before.
-- In full: Simple and Advanced (the default) opens the page in its Simple view, Advanced first
-  in its Advanced view; with either the page's rows stand in columns (two in Simple, up to
-  three in Advanced, as many as the view's width allows), the pause column folds away while
-  the page is open (Back goes to it), and the page is drawn a little smaller to fit them.
-  Off keeps the single list beside the pause column. The Simple view's rows are
-  `nvf_settings_layout::SIMPLE`; a tab with none (Tweaks, Debug, Code Mods) leaves the rail
-  in Simple, and the search and the Changed list always reach every row (choosing a row
-  Simple does not list goes to the Advanced view) [design proposal: #7674]. The launcher
-  shows every row whatever this says (owner 2026-12-12).
+- On the page: Simple: one list beside the pause menu. Advanced: the rows in columns, the tabs
+  in a row across the top. The View button or F2 switches.
+- In full: which view the settings page opens in; both list every row and every tab. Simple
+  (the default) is the single list beside the pause column, as the page was before #7674.
+  Advanced lays the rows in columns (as many as the view's width allows, up to three) beside
+  the pause column, which keeps its place, puts the rail (Search, Changed, the tabs) in
+  a row of framed buttons across the top, and draws the page a little smaller to fit them, its rows spaced a little apart; a name too long for its
+  row goes on two smaller lines rather than being cut (owner 2026-12-14). The page keeps the view it was left in for the rest of the run
+  (owner 2026-12-13). The View button stands apart at the top right, in the same place in
+  both views (owner 2026-12-14). The launcher shows every row as one list whatever this says.
 - Registered in `engine/nvf-play/src/pause.rs`
 
 ### `sneak-gauges`: Light and noise gauges while sneaking

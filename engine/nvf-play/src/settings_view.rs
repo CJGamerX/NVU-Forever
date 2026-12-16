@@ -330,8 +330,8 @@ pub enum RailItem {
     Search,
     Changed,
     Tab(&'static str),
-    /// The Simple and Advanced views' switch (#7674): first on the rail while the Settings
-    /// View row has it; true while the Simple view is shown (its words name the other).
+    /// The Simple and Advanced views' switch (#7674): first on the rail; true while the
+    /// Simple view is shown (its words name the other).
     View(bool),
     Defaults,
     Back,
@@ -378,38 +378,12 @@ pub fn rail(layout: &ResolvedLayout) -> Vec<RailItem> {
     out
 }
 
-/// The rail as the page shows it (#7674): with the views' switch (`switch`), the View line
-/// first, over Search; in the Simple view (`vis.simple`) only the tabs that list a row, so the
-/// Tweaks, Debug and Code Mods tabs are left off it.
-pub fn rail_shown(layout: &ResolvedLayout, list: &[Setting], vis: &Visibility, switch: bool) -> Vec<RailItem> {
+/// The rail as the page shows it (#7674): the View line first, over Search, naming the view
+/// it switches to (`simple`: the Simple view is shown).
+pub fn rail_shown(layout: &ResolvedLayout, simple: bool) -> Vec<RailItem> {
     let mut out = rail(layout);
-    if vis.simple {
-        let folding = Folding::default();
-        let found = Found::default();
-        out.retain(|r| match r {
-            // A setting or a control: the Tweaks tab's Category row and the Code Mods
-            // tab's packages do not keep a tab on the rail.
-            RailItem::Tab(t) => project(layout, list, SettingsScope::Tab(t), vis, &found, &folding).iter().any(|e| matches!(e, ViewEntry::Row(RowId::Setting(_) | RowId::Control(_)))),
-            _ => true,
-        });
-    }
-    if switch {
-        // First, over Search: the tabs, Defaults and Back keep their places.
-        out.insert(0, RailItem::View(vis.simple));
-    }
+    out.insert(0, RailItem::View(simple));
     out
-}
-
-/// Whether row `id` is listed in the Simple view (`nvf_settings_layout::SIMPLE`, #7674): a
-/// setting by its key, a Controls row by its table name; a heading and the Tweaks tab's
-/// Category row by their rows.
-pub fn in_simple(list: &[Setting], id: RowId) -> bool {
-    match id {
-        RowId::Setting(i) => list.get(i).is_some_and(|s| crate::settings_layout::simple(s.key)),
-        RowId::Control(c) => crate::settings_layout::simple(&format!("{}{}", crate::settings_layout::CONTROL_PREFIX, c.table_name())),
-        RowId::Heading(p) => p.tab != TWEAKS_TAB && p.tab != CODE_MODS_TAB,
-        RowId::Package(_) | RowId::Group => false,
-    }
 }
 
 /// What the game's state shows of the rows (module notes).
@@ -422,9 +396,6 @@ pub struct Visibility {
     /// The rows their module hides now, each with the row that stands for it
     /// (`crate::settings::Settings::hidden`).
     pub hidden: Vec<(usize, usize)>,
-    /// The Simple view (#7674): a tab lists only the rows of `nvf_settings_layout::SIMPLE`.
-    /// The search and the Changed list are not narrowed by it.
-    pub simple: bool,
 }
 
 pub(crate) fn package_rows(launch: Option<&crate::codemods::Launch>) -> usize {
@@ -439,13 +410,13 @@ impl Visibility {
     pub fn of_world(world: &World) -> Visibility {
         let device = world.get_resource::<Bindings>().map_or(InputDevice::default(), |b| b.device);
         let hidden = world.get_resource::<crate::settings::Settings>().map(|s| s.hidden(world)).unwrap_or_default();
-        Visibility { hidden, package_rows: package_rows(world.get_resource()), simple: crate::pause::simple_view_now(world), ..Visibility::of(device, world.get_resource::<crate::ui_colour::CustomColours>()) }
+        Visibility { hidden, package_rows: package_rows(world.get_resource()), ..Visibility::of(device, world.get_resource::<crate::ui_colour::CustomColours>()) }
     }
 
     /// With `device` in use and the colours' Custom choices `flags`, no row hidden by its
     /// module.
     pub fn of(device: InputDevice, flags: Option<&crate::ui_colour::CustomColours>) -> Visibility {
-        Visibility { device, package_rows: 0, colours: [crate::ui_colour::custom_shown(flags, 0), crate::ui_colour::custom_shown(flags, 1)], hidden: Vec::new(), simple: false }
+        Visibility { device, package_rows: 0, colours: [crate::ui_colour::custom_shown(flags, 0), crate::ui_colour::custom_shown(flags, 1)], hidden: Vec::new() }
     }
 
     /// The same with the rows their module hides now (`hidden`, [`HiddenRows`]).
@@ -466,15 +437,6 @@ impl Visibility {
 
     /// Whether table line `item` is shown with the registry `list`.
     fn shows_item(&self, list: &[Setting], item: LayoutItem) -> bool {
-        if self.simple {
-            let key = match item {
-                LayoutItem::Setting(i) => list.get(i).map(|s| s.key.to_string()),
-                LayoutItem::Control(name) => Some(format!("{}{name}", crate::settings_layout::CONTROL_PREFIX)),
-            };
-            if !key.is_some_and(|k| crate::settings_layout::simple(&k)) {
-                return false;
-            }
-        }
         match item {
             LayoutItem::Setting(i) => list.get(i).is_some_and(|s| self.shows(i, s)),
             LayoutItem::Control(name) => ControlRow::of_table(name, self.device).is_some(),
@@ -1151,33 +1113,14 @@ mod tests {
         assert_eq!(place_counts(&l, &list, &found.changed, &vis), [(game, 1), (colours, 1), (heading(&list, &l, "god-mode"), 1)]);
     }
 
-    /// #7674: the Simple view lists a tab's `SIMPLE` rows only and leaves off the rail a
-    /// tab with none; the search and the Changed list still reach every row.
+    /// #7674: the View line comes first on the rail, naming the other view; every tab stays.
     #[test]
-    fn the_simple_view_lists_its_rows_and_the_search_every_row() {
+    fn the_view_line_heads_the_rail() {
         let list = registry(&ROWS);
         let l = resolve_layout(&list);
-        let k = |n| key(&list, n);
-        let simple = Visibility { simple: true, ..Visibility::default() };
-        let rows = |vis: &Visibility, tab| names(&list, &project(&l, &list, SettingsScope::Tab(tab), vis, &NONE, &open())).into_iter().filter(|n| !n.is_empty() && !n.starts_with('[')).collect::<Vec<_>>();
-        let all = rows(&Visibility::default(), "Gameplay");
-        let few = rows(&simple, "Gameplay");
-        assert!(all.contains(&"menu-pause".to_string()) && all.contains(&"autosave-wait".to_string()), "{all:?}");
-        assert!(few.contains(&"difficulty".to_string()) && few.contains(&"autosave-travel".to_string()), "{few:?}");
-        assert!(!few.contains(&"menu-pause".to_string()) && !few.contains(&"autosave-wait".to_string()), "{few:?}");
-        // A tab with no Simple row leaves the rail; the View line comes first.
-        let rail = rail_shown(&l, &list, &simple, true);
-        assert!(!rail.contains(&RailItem::Tab("Debug")) && rail.contains(&RailItem::Tab("Gameplay")), "{rail:?}");
-        assert_eq!(rail.first(), Some(&RailItem::View(true)));
-        assert!(rail_shown(&l, &list, &Visibility::default(), true).contains(&RailItem::Tab("Debug")), "Advanced keeps every tab");
-        assert!(!rail_shown(&l, &list, &Visibility::default(), false).iter().any(|r| matches!(r, RailItem::View(_))), "no switch: no View line");
-        // The search and the Changed list are not narrowed.
-        let found = Found { search: vec![k("autosave-wait")], changed: vec![k("menu-pause"), k("god-mode")] };
-        assert!(names(&list, &project(&l, &list, SettingsScope::Search, &simple, &found, &open())).contains(&"autosave-wait".to_string()));
-        let changed = names(&list, &project(&l, &list, SettingsScope::Changed, &simple, &found, &open()));
-        assert!(changed.contains(&"menu-pause".to_string()) && changed.contains(&"god-mode".to_string()), "{changed:?}");
-        assert!(in_simple(&list, k("difficulty")) && !in_simple(&list, k("menu-pause")) && !in_simple(&list, k("god-mode")));
-        assert!(in_simple(&list, RowId::Control(ControlRow::Device)) && !in_simple(&list, RowId::Group));
+        assert_eq!(rail_shown(&l, true)[0], RailItem::View(true));
+        assert_eq!(rail_shown(&l, false)[0], RailItem::View(false));
+        assert_eq!(rail_shown(&l, true)[1..], rail(&l)[..]);
     }
 
     const NONE: Found = Found { search: Vec::new(), changed: Vec::new() };
