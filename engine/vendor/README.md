@@ -1576,7 +1576,7 @@ envelope (`build_active_ortho_envelope`) when they support it.
 ## bevy_render 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
 [documented: `Cargo.toml`, `src/settings.rs`, `src/view/window/mod.rs`]
-macOS defaults to Metal; `WGPU_BACKEND` still overrides it. Only Apple targets enable
+macOS and iPadOS default to Metal; `WGPU_BACKEND` still overrides it. Only Apple targets enable
 wgpu's `vulkan-portability` so the shared `raw_vulkan_init` code compiles there. On Apple, the
 frame pacing diagnostic asks the existing window surface for its present modes rather
 than constructing another surface from an AppKit view on the render thread.
@@ -2251,6 +2251,16 @@ Windows swapchain acquire-fence timeout and diagnostics (marked `NVForever (2026
 - `vulkan::get_unexpected_err`: logs the raw `vk::Result` (`log::error!`) before returning
   `DeviceError::Unexpected` so any remaining unexpected driver error code is preserved in run
   logs.
+
+[documented: `src/metal/device.rs`, Apple SDK `MTLLibrary.h`] On macOS and iPadOS,
+Naga-generated shader code goes straight to the native Metal compiler, with Apple's
+performance optimization level (`Default`, not `Size`) on macOS 13 and iPadOS 16 or
+newer. Shader math and position invariance are unchanged. Pipeline variants reuse
+the Metal library only when the entire generated MSL matches. Each shader module
+retains at most 16 variants and coordinates concurrent requests for the same
+source without serializing different variants. Pipeline state is still built
+separately, and native MSL/metallib passthrough is unchanged. Trace target:
+`wgpu_hal::metal::shader_cache`.
 
 Budget-eligible heap filtering for Vulkan `CpuToGpu` staging ([design,
 #5866 / #5940]): `src/vulkan/device.rs` (`budgeted_resource_memory_type_bits`,
