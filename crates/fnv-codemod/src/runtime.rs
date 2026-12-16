@@ -99,7 +99,13 @@ const GAMEPLAY_HOSTCALL_FUEL: usize = 2 * 1024 * 1024;
 /// uploaded feature matrices (docs/design/code-mods-0.4-animation.md §5.2).
 pub const MOTION_HOSTCALL_FUEL: usize = 4 * 1024 * 1024;
 pub const EPOCH_PERIOD: Duration = Duration::from_micros(500);
-const VISUAL_EPOCHS: u64 = 2;
+/// A visual tick's target (about 1 ms): the frame's visual budget starts a mod's
+/// tick only with this much left.
+const VISUAL_TARGET_EPOCHS: u64 = 2;
+/// Where a visual tick is stopped (about 8 ms of wall time). Wall time includes time
+/// the OS runs other work, so a tick past the target on a busy machine is not stopped:
+/// only a runaway one (#8093).
+const VISUAL_EPOCHS: u64 = 16;
 /// Cooperative epoch budget (`4 * 500 us`, guaranteed `>= 1.5 ms`, max `2 ms`) in `AudioDecideSet`
 /// so a 50-sound batch completes even at phase boundary while infinite loops trap promptly.
 const AUDIO_EPOCHS: u64 = 4;
@@ -3144,7 +3150,7 @@ impl Host {
             let Some(tier) = visual.as_mut() else {
                 continue;
             };
-            if budget.saturating_sub(elapsed()) < EPOCH_PERIOD * VISUAL_EPOCHS as u32 {
+            if budget.saturating_sub(elapsed()) < EPOCH_PERIOD * VISUAL_TARGET_EPOCHS as u32 {
                 break;
             }
             tier.set_time(self.time);
