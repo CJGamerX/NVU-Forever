@@ -366,6 +366,7 @@ fn talks(
 }
 
 fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &mut Held) {
+    g.party.on = party;
     g.party.spots = tables.spots.iter().map(|(&id, &(space, feet))| (id, (FormId(space), feet))).collect();
     // A guest that left takes its talk with it.
     g.party.talks.retain(|id, _| tables.names.contains_key(id));

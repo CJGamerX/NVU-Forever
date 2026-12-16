@@ -3066,6 +3066,19 @@ impl Ai {
             return;
         }
         self.unseen_greets.remove(&actor);
+        // A co-op host: an NPC's greet of the player (a force greet or a Say To line)
+        // waits until every other player is near (`Game::story_gate_npc`): a story NPC's
+        // always, as the host's own try to talk does, and any NPC's with Party mode on.
+        // Jed's greeting at Zion is a Say To package (HonestHearts.esm PACK
+        // NVDLC02JedForceGreet) and was said with the guest away; with Party mode on,
+        // Vulpes's Nipton greet (FalloutNV.esm PACK vNiptonVulpesDialogueForce, 0x0016B119)
+        // and Ramos's in Hidden Valley (PACK HVRamosEntryDialogPackage) started with the
+        // host alone [observed: in game, NVForever co-op, 2026-12-11]. The
+        // actor stays where it is and asks again every update. A game alone or a guest's
+        // is never held.
+        if needs_sight && game.story_gate_npc(actor) {
+            return;
+        }
         let a = self.agents.get_mut(&actor).expect("listed");
         a.walker.follower = None;
         a.activity = Activity::There;

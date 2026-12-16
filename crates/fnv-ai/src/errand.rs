@@ -649,6 +649,11 @@ impl Ai {
                 return;
             }
             self.unseen_greets.remove(&actor);
+            // A co-op host's story NPC waits for every player to be near, as a Dialogue
+            // package's greet does (`crate::carry`, `Game::story_gate_npc`).
+            if object == FormId::PLAYER_REF && game.story_gate_npc(actor) {
+                return;
+            }
             match game.force_greet(actor, None) {
                 Ok(line) => {
                     let greeting = crate::carry::greets(game, actor);
