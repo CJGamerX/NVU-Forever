@@ -2808,8 +2808,8 @@ fn report(mut exit: MessageReader<AppExit>, body: Res<PlayerBody>) {
         let p = m.third.peaks();
         if p.frames > 0 {
             info!(
-                "third-person motion summary: {} frames, most lean {:.1} degrees, most diagonal {:.1} degrees, most turn sway {:.1} degrees, most lag {:.1} units, most camera offset {:.1} units, most head pitch {:.1} degrees, {} bobs",
-                p.frames, p.lean_deg, p.diagonal_deg, p.turn_sway_deg, p.lag_units, p.camera_units, p.head_pitch_deg, p.bobs
+                "third-person motion summary: {} frames, most lean {:.1} degrees, most diagonal {:.1} degrees, most turn sway {:.1} degrees, most lag {:.1} units, most camera offset {:.1} units, most head pitch {:.1} degrees, {} bobs, most head turn {:.1} degrees",
+                p.frames, p.lean_deg, p.diagonal_deg, p.turn_sway_deg, p.lag_units, p.camera_units, p.head_pitch_deg, p.bobs, p.head_yaw_deg
             );
         }
         if p.accel_frames > 0 {
@@ -4830,7 +4830,9 @@ fn keep_sights_facing(a: &mut Animator, spine: usize) -> f32 {
 ///   [`ThirdMotionPose::root_rotation`]), so they take back exactly as much of it.
 /// - The pitches (`Bip01 Spine2`'s lead, `Bip01 Neck1`'s following the view) tip about the
 ///   body frame's right, the view's, after the neck's yaw: the head nods where the camera
-///   looks without rolling.
+///   looks without rolling. The neck's nods about its right as turned toward the view
+///   ([`ThirdMotionPose::neck_look_yaw`]), so a head turned aside after the Detached
+///   camera still nods without rolling (#7805).
 ///
 /// Down the sights (`square` 1, eased between) the spine takes back the whole of the root's
 /// turn instead and the chest and the neck are left to the clips: the upper body is the
@@ -4844,7 +4846,10 @@ fn turn_upper_body(a: &mut Animator, m: &ThirdMotionPose, square: f32) {
     let turns = [
         ("Bip01 Spine", Quat::from_rotation_z(m.spine_yaw).slerp(root.inverse(), square)),
         ("Bip01 Spine2", in_rig(Quat::from_rotation_x(m.spine2_pitch * keep))),
-        ("Bip01 Neck1", in_rig(Quat::from_rotation_x(m.neck_pitch * keep)) * Quat::from_rotation_z(m.neck_yaw * keep)),
+        ("Bip01 Neck1", {
+            let aside = Quat::from_rotation_z(m.neck_look_yaw * keep);
+            in_rig(aside * Quat::from_rotation_x(m.neck_pitch * keep) * aside.inverse()) * Quat::from_rotation_z(m.neck_yaw * keep)
+        }),
     ];
     for (name, turn) in turns {
         let Some(&b) = a.skel.by_name.get(name) else { continue };
@@ -4905,6 +4910,19 @@ mod upper_body_tests {
         let head = turn(&a, HEAD);
         turn_upper_body(&mut a, &pose, 0.0);
         assert!(same(pose.root_rotation * turn(&a, HEAD), Quat::from_rotation_x(0.4) * lean * head));
+    }
+
+    #[test]
+    fn a_head_turned_toward_the_view_nods_about_its_own_right() {
+        // #7805: the hips swayed 0.2 rad left, the view 0.7 rad right of the body's heading
+        // and 0.4 rad up. In the body frame the head turns 0.7 rad right, then nods up about
+        // its own right: no roll.
+        let (sway, aside, up) = (0.2, -0.7, 0.4);
+        let pose = ThirdMotionPose { root_rotation: Quat::from_rotation_z(sway), neck_yaw: aside - sway, neck_look_yaw: aside, neck_pitch: up, ..ThirdMotionPose::NONE };
+        let mut a = animator();
+        let head = turn(&a, HEAD);
+        turn_upper_body(&mut a, &pose, 0.0);
+        assert!(same(pose.root_rotation * turn(&a, HEAD), Quat::from_rotation_z(aside) * Quat::from_rotation_x(up) * head));
     }
 
     #[test]
@@ -6350,6 +6368,9 @@ fn drive_body(
             airborne: m.falling,
             heading: player.heading,
             pitch: player.pitch,
+            // Where the camera looks off the body's heading (the Detached camera, Toggle POV
+            // circling): the head turns toward it (#7805).
+            look_yaw: control.view_heading(player.heading) - player.heading,
             aiming: control.aiming,
             weapon_out: m.hands.phase == WeaponPhase::Drawn,
             moving: (d.auto_walk > 0.0 || intent.forward != 0.0 || intent.right != 0.0) && m.speed > THIRD_MOVING,
@@ -6374,8 +6395,8 @@ fn drive_body(
             let r = m.third.readout();
             if motion_gain > 0.0 {
                 debug!(
-                    "third-person motion: lean {:.1} {:.1} deg, diagonal {:.1} deg, sway {:.1} deg, lag {:.1} units, camera {:.1} units, head {:.1} deg",
-                    r.lean_forward_deg, r.lean_side_deg, r.diagonal_deg, r.turn_sway_deg, r.lag_units, r.camera_units, r.head_deg
+                    "third-person motion: lean {:.1} {:.1} deg, diagonal {:.1} deg, sway {:.1} deg, lag {:.1} units, camera {:.1} units, head {:.1} deg, head turn {:.1} deg",
+                    r.lean_forward_deg, r.lean_side_deg, r.diagonal_deg, r.turn_sway_deg, r.lag_units, r.camera_units, r.head_deg, r.head_yaw_deg
                 );
             }
             if lean_gain > 0.0 {
