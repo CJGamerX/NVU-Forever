@@ -13,6 +13,14 @@
 //!   set is the host's and reaches every player through the quest sync as any stage does.
 //!   The guest's game says the lines (voice, subtitles) and shows the choices
 //!   ([`Game::party_reply`]); it runs no result script of them itself.
+//! - **Every other player hears the NPC too** ([`Game::party_echo_tick`]): the host's world says
+//!   the reply's lines after it, one after another, as lines only heard (`Game::say_line_heard`:
+//!   no script runs again), so the host hears the NPC where it stands, as vanilla NPC speech is
+//!   heard, and its other guests hear them as any line of the host's world. The guest of the
+//!   talk says them itself and does not hear that copy (`Game::set_remote_speech`) [observed:
+//!   in game, NVForever co-op, 2026-12-11: the host heard nothing of an NPC a
+//!   guest talked to]. A new answer cuts the line being said for the one before; a guest that
+//!   leaves lets it end and drops the rest.
 //! - **The guest stands for the player while its conversation runs on the host.** For the
 //!   length of one request the host's game seats the guest's items in the player's place
 //!   ([`Game::party_swap`]): a line's condition on the player's items (`GetItemCount`) is
@@ -180,6 +188,10 @@ pub enum Request {
     Open { actor: FormId, topic: Option<FormId> },
     Pick { index: usize, info: FormId },
     Leave,
+    /// Use a story object the host runs (`crate::coop_party_menu`).
+    Activate { reference: FormId },
+    /// The button picked on the box the host sent (`crate::coop_party_menu`).
+    Button { index: usize },
 }
 
 /// The host's record of one guest's conversation.
@@ -262,6 +274,10 @@ pub const PERKS_MAX: usize = 64;
 pub struct PartyState {
     /// A guest: party mode is on (the host's setting). Set by the engine (`nvf_play::coop_party`).
     pub remote: bool,
+    /// The host: party mode is on (its own lobby row). Set by the engine
+    /// (`nvf_play::coop_party`); an NPC's own greet of the host then waits for every player
+    /// ([`Game::story_gate_npc`]).
+    pub on: bool,
     /// The host: a guest's items stand for the player's while this is set.
     pub acting: Option<u8>,
     /// The host: what each guest said of its character (skills, S.P.E.C.I.A.L., karma, perks).
@@ -290,6 +306,9 @@ pub struct PartyState {
     pub out: Vec<Request>,
     /// A guest: the host refused the opening (the engine says so on screen).
     pub refused: Option<Refusal>,
+    /// A guest's use of a story object the host runs, and its message box
+    /// (`crate::coop_party_menu`).
+    pub menu: crate::coop_party_menu::MenuState,
     /// A guest: what else the engine says on screen about a request ([`Notice`]).
     pub notice: Option<Notice>,
     /// A guest: real seconds, set by the engine each frame; the waits ([`WAIT`],
@@ -303,6 +322,23 @@ pub struct PartyState {
     /// The lines the host leaves out of a guest's choices ([`Game::party_host_only`]), found
     /// once.
     host_only: std::sync::OnceLock<BTreeSet<FormId>>,
+    /// The host: each guest's talk as the host's world says it for the others to hear
+    /// ([`Game::party_echo_tick`]).
+    pub echo: BTreeMap<u8, Echo>,
+}
+
+/// The lines of a guest's talk the host's world says for the other players to hear
+/// ([`Game::party_echo_tick`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Echo {
+    /// The NPC that speaks (`Game::talker`).
+    pub speaker: FormId,
+    /// The guest's actor in the host's world, whom the lines are said to.
+    pub target: Option<FormId>,
+    /// The lines (topic, info) still to say, in order.
+    pub queue: VecDeque<(FormId, FormId)>,
+    /// The line being said now.
+    pub saying: Option<FormId>,
 }
 
 impl GuestTalk {
@@ -441,7 +477,7 @@ impl Game<'_> {
     /// items and screen hook are put back after, the events that would show or play the
     /// talk on the host's screen are dropped, and what happened to the guest's items is
     /// returned as a change.
-    fn party_swap<R>(&mut self, guest: u8, items: &BTreeMap<FormId, i32>, conv: Option<Conversation>, f: impl FnOnce(&mut Self) -> R) -> (R, Option<Conversation>, Vec<(FormId, i32)>) {
+    pub(crate) fn party_swap<R>(&mut self, guest: u8, items: &BTreeMap<FormId, i32>, conv: Option<Conversation>, f: impl FnOnce(&mut Self) -> R) -> (R, Option<Conversation>, Vec<(FormId, i32)>) {
         let host_talk = std::mem::replace(&mut self.dialogue, conv);
         let hook = self.ui_dialogue_hook.take();
         // The host's Pip-Boy is the host's screen, not the guest's: it is set aside for the
@@ -597,7 +633,10 @@ impl Game<'_> {
                 }
             }
         }
-        for &(r, [infamy, fame]) in told.reps.iter().take(REPS_MAX) {
+        // Shared faction standing: the guest's talk reads the host's fame and infamy
+        // (`crate::coop_standing`), so its own are left out.
+        let reps = if self.coop_standing.on { &[][..] } else { &told.reps[..] };
+        for &(r, [infamy, fame]) in reps.iter().take(REPS_MAX) {
             if self.data.reputations.contains_key(&r) && infamy.is_finite() && fame.is_finite() {
                 t.reps.insert(r, [f64::from(infamy).clamp(0.0, REP_LIMIT), f64::from(fame).clamp(0.0, REP_LIMIT)]);
             }
@@ -632,7 +671,7 @@ impl Game<'_> {
     /// Whether `place` is within `reach` of guest `guest`: no place known for the guest is
     /// [`Refusal::NoPlace`], not "out of reach". An out-of-reach refusal is logged with both
     /// places and where the guest's came from.
-    fn party_reach(&self, guest: u8, at: Option<FormId>, place: FormId, reach: f32) -> Result<(), Refusal> {
+    pub(crate) fn party_reach(&self, guest: u8, at: Option<FormId>, place: FormId, reach: f32) -> Result<(), Refusal> {
         let Some(from) = self.party_spot(guest, at) else {
             tracing::info!("party mode: no place is known for guest {guest} (no pose heard, actor {at:?} not placed)");
             return Err(Refusal::NoPlace);
@@ -672,6 +711,7 @@ impl Game<'_> {
             return Reply::refused(Refusal::Busy);
         }
         self.party.talks.remove(&guest);
+        self.party_echo_stop(guest);
         let mut lines = Vec::new();
         let (started, conv, items_after) = self.party_swap(guest, items, None, |g| {
             // A script's scene is not held by the story gate, nor is a guest's talk: the
@@ -705,6 +745,7 @@ impl Game<'_> {
         match started {
             r if conv.is_some() || (r.is_ok() && !lines.is_empty()) => {
                 let then = self.party_then(guest, conv, speaker);
+                self.party_echo(guest, speaker, at, &lines);
                 Reply { lines, then, items: items_after }
             }
             _ => Reply::refused(Refusal::NothingToSay),
@@ -740,6 +781,7 @@ impl Game<'_> {
             return r;
         }
         let before = talk.conv.lines;
+        self.party_echo_stop(guest);
         let mut lines = Vec::new();
         let (picked, conv, items_after) = self.party_swap(guest, items, Some(talk.conv), |g| {
             // Still sayable for what the guest carries now (a key item may have gone).
@@ -758,6 +800,7 @@ impl Game<'_> {
         match picked {
             Ok(()) => {
                 let then = self.party_then(guest, conv, talk.speaker);
+                self.party_echo(guest, talk.speaker, at, &lines);
                 Reply { lines, then, items: items_after }
             }
             Err(why) => Reply::refused(why),
@@ -804,7 +847,50 @@ impl Game<'_> {
     /// Guest `guest`'s conversation is over (it left, or walked away): forgotten. No result
     /// script runs, as for a player who leaves a conversation.
     pub fn party_leave(&mut self, guest: u8) -> bool {
+        // The line being said ends as it would; the rest is not said.
+        if let Some(e) = self.party.echo.get_mut(&guest) {
+            e.queue.clear();
+        }
         self.party.talks.remove(&guest).is_some()
+    }
+
+    /// The host's world says guest `guest`'s reply `lines` after it, `speaker` to the guest's
+    /// actor `target` (module notes); what was left of the one before is gone.
+    fn party_echo(&mut self, guest: u8, speaker: FormId, target: Option<FormId>, lines: &[(FormId, FormId)]) {
+        self.party_echo_stop(guest);
+        if !lines.is_empty() {
+            self.party.echo.insert(guest, Echo { speaker, target, queue: lines.iter().copied().collect(), saying: None });
+        }
+    }
+
+    /// Guest `guest`'s talk is said no more in the host's world: the line being said is cut
+    /// (no script runs: it ran with the talk) and the rest dropped.
+    fn party_echo_stop(&mut self, guest: u8) {
+        let Some(e) = self.party.echo.remove(&guest) else { return };
+        if let Some(info) = e.saying {
+            self.cut_line_where(|s| !s.remote && s.speaker == e.speaker && s.info == info);
+        }
+    }
+
+    /// The host, each frame: each guest's talk says its next line once the one before is
+    /// over (module notes). A speaker saying a line of its own waits for it.
+    pub fn party_echo_tick(&mut self) {
+        let guests: Vec<u8> = self.party.echo.keys().copied().collect();
+        for guest in guests {
+            let Some(e) = self.party.echo.get(&guest) else { continue };
+            let speaker = e.speaker;
+            if self.speech.iter().any(|s| s.speaker == speaker) {
+                continue;
+            }
+            let Some(e) = self.party.echo.get_mut(&guest) else { continue };
+            let Some((topic, info)) = e.queue.pop_front() else {
+                self.party.echo.remove(&guest);
+                continue;
+            };
+            e.saying = Some(info);
+            let target = e.target;
+            self.say_line_heard(speaker, target, topic, info);
+        }
     }
 
     // ---- the guest -----------------------------------------------------------------
@@ -1068,7 +1154,7 @@ impl Game<'_> {
     /// The host's change to this player's items (a key item delivered, a reward): taken and
     /// given on this game's player as they are. They are the character's own, not the host's
     /// story's, so they are not undone when the guest leaves.
-    fn party_apply_items(&mut self, items: &[(FormId, i32)]) {
+    pub(crate) fn party_apply_items(&mut self, items: &[(FormId, i32)]) {
         for &(item, n) in items {
             let r = if n < 0 { self.world.remove_item(FormId::PLAYER_REF, item, -n).map(|_| ()) } else { self.world.add_item(FormId::PLAYER_REF, item, n).map(|_| ()) };
             if let Err(e) = r {

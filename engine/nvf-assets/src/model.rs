@@ -1886,8 +1886,7 @@ impl ModelCtx<'_> {
                 None
             }
         };
-        self.cache.put(key, m.clone(), share.drawn);
-        m
+        self.cache_prepared(key, m, share.drawn)
     }
 
     /// Whether every model of `wanted` (path, alternate textures) is prepared (or known
@@ -2121,6 +2120,17 @@ impl ModelCtx<'_> {
                 None
             }
         };
+        self.cache_prepared(key, m, drawn)
+    }
+
+    fn cache_prepared(&mut self, key: String, m: Option<Arc<PreparedModel>>, drawn: DrawnGeometry) -> Option<Arc<PreparedModel>> {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let Some(model) = m.as_ref().filter(|_| crate::texture::terrain_bc1_prototype()) {
+            // Only the final shape materials count, after swaps and authored replacements.
+            let normals = model.shapes.iter().filter_map(|s| self.materials.get(&s.material))
+                .filter_map(|m| m.base.normal_map_texture.as_ref()).map(Handle::id);
+            self.textures.record_mesh_normals(normals);
+        }
         self.cache.put(key, m.clone(), drawn);
         m
     }
