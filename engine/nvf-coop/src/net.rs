@@ -391,6 +391,12 @@ pub mod revive_perk {
 /// `weapon` the WEAP FormID (0: none, unarmed), `location` the body part hit (-1: none;
 /// [`HitView::OBJECT`]: a placed object that is not an actor), and `limb` what the hit
 /// did to the part's condition.
+///
+/// The rest says what the hit was, for the game that applies it to give it the effects
+/// its own records name (never the sender's word for what they do): `flags`
+/// ([`hit_flag`]), the AMMO the shot was loaded with (`ammo`), the EXPL whose blast it is
+/// (`blast`), the poison on the weapon that the hit used up (`poison`; an ALCH), each 0
+/// for none, and where it struck (`at`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HitView {
     pub target: u32,
@@ -404,6 +410,30 @@ pub struct HitView {
     /// `critical` in bit 0 (`0x01`); unassigned bits `0xFC` are rejected on decode.
     pub power: bool,
     pub limb: Option<LimbView>,
+    pub flags: u8,
+    pub ammo: u32,
+    pub blast: u32,
+    pub poison: u32,
+    pub at: Option<HitAt>,
+}
+
+/// Where a hit struck (game space) and the way it was travelling there (a unit vector,
+/// within a tenth: one that is not does not parse).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HitAt {
+    pub point: [f32; 3],
+    pub dir: [f32; 3],
+}
+
+/// [`HitView::flags`] bits.
+pub mod hit_flag {
+    /// A sneak attack (its damage is in the hit's own).
+    pub const SNEAK: u8 = 1;
+    /// On the wire only: [`super::HitView::at`] follows.
+    pub(super) const AT: u8 = 0x80;
+    /// Every bit a game may set in [`super::HitView::flags`]; a hit with another does not
+    /// parse.
+    pub const KNOWN: u8 = SNEAK;
 }
 
 /// Wire bits of the [`HitView`] hit-kind byte: bit 0 = `critical`, bit 1 = `power`;
@@ -3076,6 +3106,15 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                 hit_bits |= HIT_BIT_POWER;
             }
             b.push(hit_bits);
+            b.push(hit.flags & hit_flag::KNOWN | if hit.at.is_some() { hit_flag::AT } else { 0 });
+            for v in [hit.ammo, hit.blast, hit.poison] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            if let Some(at) = hit.at {
+                for v in at.point.into_iter().chain(at.dir) {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+            }
             match hit.limb {
                 Some(l) => {
                     b.push(1);
@@ -3339,12 +3378,22 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
                 return None;
             }
             let (critical, power) = (hit_bits & HIT_BIT_CRITICAL != 0, hit_bits & HIT_BIT_POWER != 0);
+            let flags = r.u8().filter(|f| f & !(hit_flag::KNOWN | hit_flag::AT) == 0)?;
+            let (ammo, blast, poison) = (r.u32()?, r.u32()?, r.u32()?);
+            let at = if flags & hit_flag::AT != 0 {
+                let at = HitAt { point: [r.finite()?, r.finite()?, r.finite()?], dir: [r.finite()?, r.finite()?, r.finite()?] };
+                let len = at.dir.iter().map(|v| v * v).sum::<f32>().sqrt();
+                Some((0.9..=1.1).contains(&len).then_some(at)?)
+            } else {
+                None
+            };
+            let flags = flags & hit_flag::KNOWN;
             let limb = match r.u8()? {
                 0 => None,
                 1 => Some(LimbView { condition: r.u16()?, health_percent: r.finite64()?, damage: r.finite64()?, points: r.u8()? != 0 }),
                 _ => return None,
             };
-            Msg::Hit { id, by, hit: HitView { target, dealt, weapon, location, critical, power, limb } }
+            Msg::Hit { id, by, hit: HitView { target, dealt, weapon, location, critical, power, limb, flags, ammo, blast, poison, at } }
         }
         12 => Msg::Unlock { reference: r.u32()?, terminal: r.u8()? != 0 },
         13 => Msg::Clock(ClockView { year: r.finite()?, month: r.finite()?, day: r.finite()?, hour: r.finite()?, days_passed: r.finite()? }),
@@ -3662,6 +3711,11 @@ mod tests {
             assert_eq!((got.critical, got.power), (critical, power));
             assert_eq!(decode(&encoded), Some(msg));
         }
+        // Combined nonzero power + nonzero impact/hit fields round-trip cleanly.
+        let combined = Msg::Hit { id: 2, by: 0x00AB_C106, hit: HitView { critical: true, power: true, blast: 0x0001_540D, ..hit(3) } };
+        let combined_bytes = encode(&combined);
+        assert_eq!(combined_bytes[HIT_BITS_AT], HIT_BIT_CRITICAL | HIT_BIT_POWER);
+        assert_eq!(decode(&combined_bytes), Some(combined));
         // Reject every unassigned bit in the hit-kind byte (bits 2..=7) and combinations with them.
         let base = encode(&Msg::Hit { id: 1, by: 0, hit: hit(3) });
         for bad in [0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x05, 0x06, 0x07, 0xFF] {
@@ -3672,7 +3726,20 @@ mod tests {
     }
 
     fn hit(target: u32) -> HitView {
-        HitView { target, dealt: 12.5, weapon: 0x0E37, location: 1, critical: true, power: false, limb: Some(LimbView { condition: 25, health_percent: 37.5, damage: 6.25, points: true }) }
+        HitView {
+            target,
+            dealt: 12.5,
+            weapon: 0x0E37,
+            location: 1,
+            critical: true,
+            power: false,
+            limb: Some(LimbView { condition: 25, health_percent: 37.5, damage: 6.25, points: true }),
+            flags: hit_flag::SNEAK,
+            ammo: 0x0001_5169,
+            blast: 0,
+            poison: 0x0001_5170,
+            at: Some(HitAt { point: [-1200.5, 300.0, 64.25], dir: [0.0, 0.6, -0.8] }),
+        }
     }
 
     fn line() -> LineView {
@@ -3693,7 +3760,8 @@ mod tests {
             Msg::Npcs { seq: 7, npcs: Vec::new() },
             Msg::Npcs { seq: u32::MAX, npcs: (0..NPCS_PER_PACKET as u32).map(npc).collect() },
             Msg::Hit { id: 65_000, by: 0, hit: hit(0x00AB_C104) },
-            Msg::Hit { id: 1, by: 0x00AB_C105, hit: HitView { target: 7, dealt: 0.0, weapon: 0, location: HitView::OBJECT, critical: false, power: false, limb: None } },
+            Msg::Hit { id: 1, by: 0x00AB_C105, hit: HitView { target: 7, dealt: 0.0, weapon: 0, location: HitView::OBJECT, critical: false, power: false, limb: None, flags: 0, ammo: 0, blast: 0x0001_540D, poison: 0, at: None } },
+            Msg::Hit { id: 2, by: 0x00AB_C106, hit: HitView { power: true, blast: 0x0001_540D, ..hit(0x00AB_C104) } },
             Msg::Unlock { reference: 0x0001_2345, terminal: true },
             Msg::Clock(ClockView { year: 2281.0, month: 9.0, day: 19.0, hour: 13.25, days_passed: 6.05 }),
             Msg::Scene(SceneView::default()),
@@ -3727,6 +3795,9 @@ mod tests {
             assert!(decode(&npcs(NpcState { heading: bad, ..npc(1) })).is_none());
             assert!(decode(&npcs(NpcState { pitch: bad, ..npc(1) })).is_none());
             assert!(decode(&encode(&Msg::Hit { id: 1, by: 0, hit: HitView { dealt: bad, ..hit(1) } })).is_none());
+            let at = hit(1).at.unwrap();
+            assert!(decode(&encode(&Msg::Hit { id: 1, by: 0, hit: HitView { at: Some(HitAt { point: [0.0, bad, 0.0], ..at }), ..hit(1) } })).is_none());
+            assert!(decode(&encode(&Msg::Hit { id: 1, by: 0, hit: HitView { at: Some(HitAt { dir: [bad, 0.0, 0.0], ..at }), ..hit(1) } })).is_none());
             let limb = |health_percent: f64, damage: f64| HitView { limb: Some(LimbView { condition: 1, health_percent, damage, points: false }), ..hit(1) };
             assert!(decode(&encode(&Msg::Hit { id: 1, by: 0, hit: limb(f64::from(bad), 1.0) })).is_none());
             assert!(decode(&encode(&Msg::Hit { id: 1, by: 0, hit: limb(1.0, f64::from(bad)) })).is_none());
@@ -3820,6 +3891,18 @@ mod tests {
         let mut b = encode(&Msg::Hit { id: 1, by: 0, hit: HitView { limb: None, ..hit(1) } });
         *b.last_mut().unwrap() = 2;
         assert!(decode(&b).is_none());
+        // A hit's direction that is not a unit vector, and a flag no game sets.
+        let at = hit(1).at.unwrap();
+        for dir in [[0.0; 3], [3.0, 0.0, 0.0]] {
+            assert!(decode(&encode(&Msg::Hit { id: 1, by: 0, hit: HitView { at: Some(HitAt { dir, ..at }), ..hit(1) } })).is_none(), "{dir:?}");
+        }
+        let plain = HitView { limb: None, at: None, flags: 0, ..hit(1) };
+        let mut b = encode(&Msg::Hit { id: 1, by: 0, hit: plain });
+        assert_eq!(decode(&b), Some(Msg::Hit { id: 1, by: 0, hit: plain }));
+        // (The flags follow the header's 6 bytes, the id, the dealer and the 17 bytes of
+        // the target, the damage, the weapon, the location and the critical.)
+        b[6 + 2 + 4 + 17] |= 0x40;
+        assert!(decode(&b).is_none(), "an unknown flag");
         // The parts of the old protocol this one left out (another piece's) do not parse.
         for kind in [11, 15, 16, 18, 25, 26, 27] {
             let mut other = encode(&Msg::Ping);
