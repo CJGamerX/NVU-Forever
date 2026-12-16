@@ -1542,6 +1542,26 @@ fn with_schemas_beside(mut args: Vec<String>, dir: &std::path::Path) -> Vec<Stri
     args
 }
 
+/// The commit the `nvforever` executable was built from, as its stamp says (#7894); unset
+/// when another entry point (Android) starts the engine.
+static BUILT_FROM: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+
+/// Tell the engine which commit its executable was built from (the `nvforever` bin's stamp,
+/// build.rs `commit_file`), before [`run`]: the first log line says it.
+pub fn built_from(commit: Option<&'static str>) {
+    let _ = BUILT_FROM.set(commit);
+}
+
+/// The first log line: `nvforever: built from commit <sha>`, which the smoke runner and a
+/// reader of the log match with the checkout (#7894).
+fn built_from_line(commit: Option<Option<&str>>) -> String {
+    match commit {
+        Some(Some(c)) => format!("nvforever: built from commit {c}"),
+        Some(None) => "nvforever: built from an unknown commit".into(),
+        None => "nvforever: build commit not recorded by this entry point".into(),
+    }
+}
+
 /// The command line this run acts on (`with_default_mode`, `with_schemas_beside`); a run
 /// taking over a load starts from it (handoff.rs).
 static COMMAND_LINE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -1660,6 +1680,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     #[cfg(windows)]
     launch_console::init(parsed.as_ref().is_ok_and(|args| args.console));
     let mut args = parsed.unwrap_or_else(|error| error.exit());
+    // The first line of the log (help, version and parse errors have exited above).
+    eprintln!("{}", built_from_line(BUILT_FROM.get().copied()));
     let pilot_batch = match args.pilot_batch.as_deref().map(|path| pilot::batch::Manifest::read(path, args.pilot_known.as_deref())).transpose() {
         Ok(manifest) => manifest,
         Err(why) => {
@@ -4459,6 +4481,13 @@ mod tests {
     }
 
     /// #5092: the text overlay starts with the build's tag while the version row is on.
+    #[test]
+    fn the_first_log_line_names_the_commit() {
+        assert_eq!(super::built_from_line(Some(Some("3aa1dff5"))), "nvforever: built from commit 3aa1dff5");
+        assert_eq!(super::built_from_line(Some(None)), "nvforever: built from an unknown commit");
+        assert!(super::built_from_line(None).starts_with("nvforever: "));
+    }
+
     #[test]
     fn the_text_overlay_names_the_build_while_the_version_row_is_on() {
         assert_eq!(super::overlay_build_line(true), format!("{}\n", nvf_build::tag()));
