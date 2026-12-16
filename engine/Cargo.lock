@@ -5934,6 +5934,7 @@ dependencies = [
  "bevy_asset",
  "bevy_shader",
  "naga",
+ "wesl",
 ]
 
 [[package]]
