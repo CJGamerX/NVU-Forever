@@ -613,7 +613,7 @@ mod hard {
         assert!(pass.contains("if raw_dist > 0.0 && raw_dist < 60000.0 && all(abs(world) < vec3<f32>(1e15)) {"));
         assert!(pass.contains("let ok = n2 > 1e-12 && n2 < 1e30;"));
         let half = include_str!("half_contact.wgsl");
-        assert!(half.contains("if !(abs(n.y) < 0.90) { return 0.0; }"));
+        assert!(half.contains("if !(dot(n, n) >= 1e-8 && dot(n, n) < 1e30 && abs(n.y) < 0.90) { return 0.0; }"));
         assert!(half.contains("if !(dir2 > 1e-12 && dir2 < 1e30 && reach > 0.15 && reach < 1e6 && all(abs(origin) < vec3<f32>(1e15)))"));
     }
 

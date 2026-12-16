@@ -35,7 +35,7 @@ fn contact_block(origin: vec3<f32>, direction: vec3<f32>, reach: f32) -> f32 {
 }
 
 fn half_contact(p: vec3<f32>, n: vec3<f32>, tune: u32) -> f32 {
-    if !(abs(n.y) < 0.90) { return 0.0; }
+    if !(dot(n, n) >= 1e-8 && dot(n, n) < 1e30 && abs(n.y) < 0.90) { return 0.0; }
     let up = normalize(vec3<f32>(0.0, 1.0, 0.0) - n * n.y);
     let side = cross(up, n);
     let origin = p + 0.4 * n;

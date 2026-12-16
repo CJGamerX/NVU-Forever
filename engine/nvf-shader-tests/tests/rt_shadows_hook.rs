@@ -221,13 +221,14 @@ fn faithful_keeps_its_composed_text() {
     // and main's own shader sources had moved on: the base's four values taken there with this test;
     // pinned again for #7061, whose `is_spot` flag on the shadow samplers changes the composed text, and
     // for #5647, whose display-patched pbr_lighting (the flashlight's near ramp) the harness now composes and whose display sum carries its own copy of the ramp,
-    // and for #8229, whose monotonic grazing denominator and smooth-normal UV Jacobian update vendored `parallax_mapping.wesl` and `pbr_fragment.wesl`), with the four sets of definitions
+    // and for #8229, whose monotonic grazing denominator and smooth-normal UV Jacobian update vendored `parallax_mapping.wesl` and `pbr_fragment.wesl`,
+    // and for #8340, whose finite upper bound on `face2` in `rtgi_volume.wesl` `nvf_rtgi_side` guards against overflowed derivative cross products), with the four sets of definitions
     // below. Sorting removes cache traversal order. Every mismatch is said at once, with the
     // value the base gives, so a moved base is pinned again in one run.
     let mut wrong = Vec::new();
     for (ao, shadows, baseline) in [
-        (false, false, 0xadda_a8d4_68b9_653bu64), (true, false, 0xcd63_40c3_e5a8_9923),
-        (false, true, 0x7834_b75c_0994_6e83), (true, true, 0xf5f8_8c2d_6a35_582b),
+        (false, false, 0x75b2_7953_f026_a6f1u64), (true, false, 0xb9d6_8fc7_135c_654d),
+        (false, true, 0xa3a5_285c_ccae_c4b5), (true, true, 0x5878_3d3b_6f18_65e9),
     ] {
         let mut defs = vec!["NVF_RTGI_VOLUME"];
         if ao { defs.push("NVF_AMBIENT_OCCLUSION"); }
