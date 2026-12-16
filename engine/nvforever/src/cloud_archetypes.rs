@@ -1885,6 +1885,73 @@ impl LightningStrikeState {
     }
 }
 
+/// The sun's height (Bevy y of the unit direction toward it) at which the archetype clouds'
+/// light turns from the sun's side to the moon's (`update_cloud_archetype_uniform`) [design].
+pub(crate) const CLOUD_TURN_Y: f32 = -0.085;
+/// The sun's height range over which the clouds' sunlight fades out toward the turn
+/// ([`cloud_turn_fade`], above [`CLOUD_TURN_Y`]) [design].
+pub(crate) const CLOUD_TURN_SUN_RANGE: f32 = 0.03;
+/// The range over which their moonlight comes in after it (below [`CLOUD_TURN_Y`], to a sun
+/// height of -0.145): 20:16.5 to 20:28.1 in the Mojave (at dawn it leaves over 05:31.9 to
+/// 05:43.5), the steepest change about 6% of the moonlight per half game minute [design,
+/// #8403]. It was [`CLOUD_TURN_SUN_RANGE`] (to -0.115, 20:22.3; 13% per half minute at 20:19,
+/// one of the terms steepest at the dusk step #8403 measured); the developer aid sky.rs
+/// `SKY_STEPS_AID` at `old` puts that back.
+pub(crate) const CLOUD_TURN_MOON_RANGE: f32 = 0.06;
+
+/// How much of the archetype clouds' direct light shows with the sun at height `sun_y`: 0 at
+/// the turn from the sun's side to the moon's ([`CLOUD_TURN_Y`]), so the light's direction
+/// flips while there is none; rising to 1 over [`CLOUD_TURN_SUN_RANGE`] above it (the sun's
+/// light, as before #8403) and over [`CLOUD_TURN_MOON_RANGE`] below it (the moon's) [design, #8403].
+pub(crate) fn cloud_turn_fade(sun_y: f32) -> f32 {
+    let off = sun_y - CLOUD_TURN_Y;
+    match crate::sky::SkySteps::get() {
+        crate::sky::SkySteps::Old => smoothstep(0.0, 0.03, (sun_y + 0.085).abs()),
+        crate::sky::SkySteps::Smooth if off >= 0.0 => smoothstep(0.0, CLOUD_TURN_SUN_RANGE, off),
+        crate::sky::SkySteps::Smooth => smoothstep(0.0, CLOUD_TURN_MOON_RANGE, -off),
+    }
+}
+
+/// The direction the archetype clouds take their direct light from, with the sun at `sun_dir`
+/// (unit, Bevy axes): toward the sun (no lower than a height of -0.06) down to the turn
+/// ([`CLOUD_TURN_Y`]), toward the moon (the sun's opposite, no lower than 0.05) below it, so it
+/// flips by 180 degrees at the turn [design].
+///
+/// Known limit (#8403): the direct light is 0 at the turn, but the march shades the clouds' sky
+/// light by terms that follow this direction, chiefly the optical depth toward the light
+/// (`tau_eff`, from the local taps along it and the shadow field marched along it) that dims
+/// the horizon ring of sky light (`ring_cells`); its bearing turns by 180 degrees at once, so in
+/// clear weather with volumetric clouds the sky light steps in one sample there. A time-lapse
+/// measured 4.5 of display luma before #8403 and 5.7 with its changes, larger because the
+/// evening's glow lasts longer [observed, a developer build of this change (16 December 2026)].
+/// A swing of the direction round the horizon while the light was 0 was tried and set aside: it
+/// turned the direction 46 degrees a step at the game's half-minute cadence, made the clouds' sun end three game minutes earlier in cloudy weather, and replaced
+/// the step by a hump over three samples (4.4 there), while overcast and broken skies measured
+/// the same with and without it. A later fix belongs in the shader, in what the sky light takes
+/// from the direction.
+pub(crate) fn cloud_light_dir(sun_dir: Vec3) -> Vec3 {
+    if sun_dir.y >= CLOUD_TURN_Y {
+        Vec3::new(sun_dir.x, sun_dir.y.max(-0.06), sun_dir.z).normalize()
+    } else {
+        // Point directly at the moon disc (-sun_dir), clamping only right at/below the horizon.
+        Vec3::new(-sun_dir.x, (-sun_dir.y).max(0.05), -sun_dir.z).normalize()
+    }
+}
+
+/// The factor on the march's `sunset_graze` (the uniform's `wind.w`, times the lab's `sunset`):
+/// [`cloud_turn_fade`], so the graze, which eases the depth toward the light and with it the
+/// clouds' sky light, is 0 at the turn from both sides instead of jumping from 0.38 to 0.54
+/// there; 1 away from the turn, and with the developer aid sky.rs `SKY_STEPS_AID` at `old`
+/// [design, #8403]. The march also takes the graze into `night_soft` (the softening of the
+/// direct light's back-scatter) and `sunup_amb` (the sky light's gain), so those move with the
+/// fade near the turn too (cloud_archetype_march.wesl).
+pub(crate) fn cloud_graze_fade(sun_y: f32) -> f32 {
+    match crate::sky::SkySteps::get() {
+        crate::sky::SkySteps::Old => 1.0,
+        crate::sky::SkySteps::Smooth => cloud_turn_fade(sun_y),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn update_cloud_archetype_uniform(
     sky: Option<Res<crate::sky::SkyState>>,
@@ -1943,12 +2010,7 @@ fn update_cloud_archetype_uniform(
     // ground horizon (geometric horizon dip + atmospheric refraction), giving luminous peach-gold
     // dusk cloud rims instead of dark charcoal silhouettes.
     let twilight_vis = smoothstep(-0.095, 0.14, sun_dir.y);
-    let light_dir = if sun_dir.y >= -0.085 {
-        Vec3::new(sun_dir.x, sun_dir.y.max(-0.06), sun_dir.z).normalize()
-    } else {
-        // Point directly at the moon disc (-sun_dir), clamping only right at/below the horizon.
-        Vec3::new(-sun_dir.x, (-sun_dir.y).max(0.05), -sun_dir.z).normalize()
-    };
+    let light_dir = cloud_light_dir(sun_dir);
 
     let daylight = sky.physical_cloud_light();
     let sky_scale = sky.sky_scale();
@@ -1961,12 +2023,12 @@ fn update_cloud_archetype_uniform(
     };
     // The light turns from the sun's side to the moon's at sun y -0.085: it fades to nothing
     // there and back, so the turn is never seen as a jump [design].
-    let turn_fade = smoothstep(0.0, 0.03, (sun_dir.y + 0.085).abs());
+    let turn_fade = cloud_turn_fade(sun_dir.y);
     // Cloud-altitude solar transmittance: matches ground-level transmittance by day (`sun_y >= 0.14`)
     // and smoothly lifts to cloud height (+2.8 km above Mojave terrain) near/below the horizon so
     // clouds catch physical Rayleigh+Mie+Chappuis crimson sunset light down to ~-4 deg without a
     // cliff at `sun_dir.y == 0` (strictly from engine atmosphere + weather data, zero fixed tints).
-    let cloud_sun_rgb = if sun_dir.y >= -0.085 {
+    let cloud_sun_rgb = if sun_dir.y >= CLOUD_TURN_Y {
         let phys_weight = smoothstep(0.10, 0.85, clearness);
         let w_sun = Vec3::from_array(sky.color(fnv_world::sky::ColorType::Sunlight));
         let w_luma = w_sun.dot(Vec3::new(0.2126, 0.7152, 0.0722));
@@ -2108,7 +2170,7 @@ fn update_cloud_archetype_uniform(
         ground_bounce: ground_bounce.extend(density_mult * cloud_lab().dens),
         flash: flash_rgb.extend(cloud_lab().overcast),
         flash_pos,
-        wind: archetype_wind(c.drift, cloud_secs).extend(cloud_lab().detmip).extend(cloud_lab().sunset),
+        wind: archetype_wind(c.drift, cloud_secs).extend(cloud_lab().detmip).extend(cloud_lab().sunset * cloud_graze_fade(sun_dir.y)),
         shape: Vec4::new(
             1.0,
             (shape.t + cloud_lab().thr).clamp(0.02, 0.98),

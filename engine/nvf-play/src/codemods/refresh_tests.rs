@@ -184,6 +184,20 @@ fn refresh_has_the_engine_drop_the_assets_of_every_mod_it_touched() {
 }
 
 #[test]
+fn refresh_tells_the_radio_and_music_host_where_a_new_mod_is() {
+    let mut run = start(true, &[("alpha", true)]);
+    let bridge = crate::codemod_p4b::Phase4bBridge::new();
+    run.launch.set_phase4b_bridge(bridge.clone());
+    let folder = mod_folder(&run.home, "delta");
+    fs::create_dir_all(folder.join("audio")).unwrap();
+    fs::write(folder.join("audio/hello.wav"), b"RIFF").unwrap();
+    switch(&run.home, &[("alpha", true), ("delta", true)]);
+    assert!(bridge.read_package_asset("delta", "audio/hello.wav").is_err());
+    assert_eq!(run.refreshed().loaded, ["alpha", "delta"]);
+    assert_eq!(bridge.read_package_asset("delta", "audio/hello.wav").unwrap(), b"RIFF");
+}
+
+#[test]
 fn refresh_does_not_name_a_package_removed_from_data() {
     let data_folder = |home: &EngineHome| home.root.join("NVForever/CodeMods/delta");
     let mut run = start_over(true, &[("bravo", true)], |home| {

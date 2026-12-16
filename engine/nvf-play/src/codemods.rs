@@ -142,6 +142,23 @@ pub fn dispatch_event_v031(
     });
 }
 
+/// Dispatch an API 0.4 extension event (`events-v04`) to loaded API 0.4 mods.
+pub fn dispatch_event_v04(
+    rt: &mut crate::script::Runtime,
+    sim: &mut crate::sim::SimState,
+    event: fnv_codemod::phase4b::EventV04,
+) {
+    let Some(host) = rt.codemods.as_deref().and_then(|s| s.host.as_ref()).cloned() else {
+        return;
+    };
+    let Ok(mut guard) = host.try_lock() else {
+        return;
+    };
+    crate::script::with_world(rt, sim, |rt| {
+        guard.dispatch_event_v04(event, Some(&mut rt.game));
+    });
+}
+
 mod preferences;
 mod ui_xml;
 pub(crate) use preferences::display as config_value_text;
@@ -189,6 +206,7 @@ pub struct Launch {
     phase3h: Option<crate::codemod_p3h::Phase3hBridge>,
     audio_live: Option<crate::codemod_audio_live::AudioLiveBridge>,
     phase4a: Option<crate::codemod_p4a::Phase4aBridge>,
+    phase4b: Option<crate::codemod_p4b::Phase4bBridge>,
     /// Set by developer mode's first refresh: a mod switched on keeps running whatever
     /// permissions it asks for now, without a new approval (#8186).
     keep_approvals: bool,
@@ -366,6 +384,7 @@ impl Launch {
             phase3h: None,
             audio_live: None,
             phase4a: None,
+            phase4b: None,
             keep_approvals: false,
             refresh_key: None,
             bad_refresh_key: None,
@@ -519,6 +538,9 @@ impl Launch {
         if let Some(bridge) = self.phase4a.clone() {
             self.set_phase4a_bridge(bridge);
         }
+        if let Some(bridge) = self.phase4b.clone() {
+            self.set_phase4b_bridge(bridge);
+        }
         Ok(())
     }
 
@@ -662,6 +684,17 @@ impl Launch {
 
     pub fn phase4a_bridge(&self) -> Option<&crate::codemod_p4a::Phase4aBridge> {
         self.phase4a.as_ref()
+    }
+
+    pub fn set_phase4b_bridge(&mut self, bridge: crate::codemod_p4b::Phase4bBridge) {
+        for (id, package) in &self.discovery.packages {
+            bridge.register_package_root(id.clone(), package.folder().to_path_buf());
+        }
+        self.phase4b = Some(bridge);
+    }
+
+    pub fn phase4b_bridge(&self) -> Option<&crate::codemod_p4b::Phase4bBridge> {
+        self.phase4b.as_ref()
     }
 
     pub(crate) fn phase2d_bridge(&self) -> Option<&crate::codemod_p2d::Phase2dBridge> {
@@ -1042,6 +1075,10 @@ impl Session {
                         if let Some(bridge) = &launch.phase4a {
                             host.set_motion_workers(bridge.motion_workers());
                             host.set_phase4a_host(Arc::new(bridge.clone()))
+                                .expect("fresh code-mod host has no guests");
+                        }
+                        if let Some(bridge) = &launch.phase4b {
+                            host.set_phase4b_host(Arc::new(bridge.clone()))
                                 .expect("fresh code-mod host has no guests");
                         }
                         host.begin_frame(game_time(game, &game.world));
