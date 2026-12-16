@@ -484,6 +484,9 @@ pub struct App {
     monitors: Vec<crate::display::Monitor>,
     /// This PC's graphics cards, for the GPU row (asked once at start, src/gpu.rs, #6636).
     gpus: Vec<nvf_settings_layout::gpu::Gpu>,
+    /// This Windows build runs under Wine or Proton (src/wine.rs), for the ray-traced rows'
+    /// known-crash hint (#8367).
+    under_wine: bool,
     /// The Language list (the language files found at start).
     languages: Vec<crate::display::Choice>,
     /// "Delete them now": asking first, then the request's answer.
@@ -1117,6 +1120,7 @@ impl App {
             bar_h: 56.0,
             monitors: crate::display::monitors(),
             gpus: crate::gpu::adapters(),
+            under_wine: crate::wine::under_wine(),
             languages: crate::display::language_choices(&fnv_util::words::dirs(
                 std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).as_deref(),
                 EngineHome::user().map(|h| h.root).as_deref(),
@@ -3379,7 +3383,14 @@ impl App {
                         }
                         heading = Some(r.heading.clone());
                     }
-                    self.setting_row(ui, &r.key, &r.label, &r.note, r.kind.as_ref(), greyed.as_deref());
+                    // The ray-traced rows where the game's known-crash rule may refuse them
+                    // (#8367): a line under the note, the row not greyed.
+                    let note = match self.known_crash_hint(&r.key) {
+                        Some(hint) if r.note.is_empty() => hint,
+                        Some(hint) => format!("{}\n{hint}", r.note),
+                        None => r.note.clone(),
+                    };
+                    self.setting_row(ui, &r.key, &r.label, &note, r.kind.as_ref(), greyed.as_deref());
                 }
             }
         });
@@ -3966,6 +3977,19 @@ impl App {
     }
 
     /// The value of `key` as the page shows it now: an unsaved change, else the INI's.
+    /// The known-crash hint for row `key` (nvf_settings_layout `known_crash`, #8367): one of the
+    /// four ray-traced rows, on a Windows build not under Wine, the player's key not on, and the
+    /// card the game will use AMD's.
+    fn known_crash_hint(&self, key: &str) -> Option<String> {
+        use nvf_settings_layout::known_crash;
+        if !known_crash::ROWS.contains(&key) {
+            return None;
+        }
+        let key_on = self.current(known_crash::KEY).as_deref().and_then(nvf_settings_layout::parse_switch) == Some(true);
+        let choice = self.current(nvf_settings_layout::gpu::KEY).unwrap_or_default();
+        known_crash::hint_applies(cfg!(windows), self.under_wine, key_on, &self.gpus, &choice).then(known_crash::hint)
+    }
+
     fn current(&self, key: &str) -> Option<String> {
         self.edits.get(key).or_else(|| self.stored.get(key)).cloned()
     }
