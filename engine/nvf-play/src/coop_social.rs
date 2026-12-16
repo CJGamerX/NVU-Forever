@@ -1676,7 +1676,7 @@ mod caravan_link_tests {
         let rt = script.rt.as_ref().unwrap();
         let (forms, refs) = (rt.game.world.forms, rt.game.world.placed);
         let sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) };
-        let mate = |id| Mate { id, name: format!("P{id}"), reference: 0x1000 + u32::from(id), here: true, feet: [0.0; 3], yaw: 0.0, down: false, body: None, lost: false };
+        let mate = |id| Mate { id, name: format!("P{id}"), reference: 0x1000 + u32::from(id), here: true, feet: [0.0; 3], yaw: 0.0, down: false, body: None, lost: false, ..Mate::default() };
         let mut app = App::new();
         app.init_resource::<Time<Real>>()
             .init_resource::<Social>()

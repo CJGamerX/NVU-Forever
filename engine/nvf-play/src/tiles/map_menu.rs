@@ -816,7 +816,7 @@ fn map_picture_piece(ui: &Ui, clip: &str, picture: &str) -> Option<Piece> {
         Some(atlas) => Source::Index(atlas),
         None => Source::Own,
     };
-    Some(Piece { tile: parent, look: Look::Picture { name, source, fit: Fit::Stretch }, rect, clip: Some(cut), colour: [r, g, bl, alpha], depth, tex: None, turn: None, crop: None })
+    Some(Piece { tile: parent, look: Look::Picture { name, source, fit: Fit::Stretch }, rect, clip: Some(cut), colour: [r, g, bl, alpha], depth, tex: None, turn: None, crop: None, head: false })
 }
 
 /// Whether `tile` is one of the maps' location icons (a [`MARKER_ROW`] row, World Map and Local
@@ -977,6 +977,7 @@ fn map_companion_pieces(ui: &Ui, s: &WorldShown) -> Vec<Piece> {
                 tex: None,
                 turn: None,
                 crop: None,
+                head: false,
             }
         })
         .collect()

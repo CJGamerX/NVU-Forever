@@ -205,6 +205,7 @@ fn verify_caravan_retry(named: bool, nested: bool, through: Option<FormId>) {
         activated: &mut activated,
         combat: None,
         object_hits: None,
+        hud: None,
         next_state: None,
         dt: 0.0,
     };

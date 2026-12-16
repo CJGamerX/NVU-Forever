@@ -625,7 +625,7 @@ fn bounded(ok: bool) -> Result<Option<LastState>, Reason> {
 }
 
 /// All [`PlayerState::more`] bits defined by this protocol revision.
-const KNOWN_MORE: u8 = more_flag::SWIMMING | more_flag::COMBAT | more_flag::NO_TRAVEL | more_flag::IN_MENU | more_flag::MELTDOWN | more_flag::BLOCKING;
+const KNOWN_MORE: u8 = more_flag::SWIMMING | more_flag::COMBAT | more_flag::NO_TRAVEL | more_flag::IN_MENU | more_flag::MELTDOWN | more_flag::LOADING | more_flag::BLOCKING;
 
 /// Finite, within the world, the angles wrapped, the worn list within its bound.
 fn state_bounds(s: &mut PlayerState) -> Result<(), Reason> {
@@ -883,6 +883,7 @@ mod tests {
         // Reject every unassigned `more` bit dynamically (stays parallel-safe when LOADING 0x20 lands
         // alongside BLOCKING 0x40, while 0x80 remains unassigned).
         assert_ne!(KNOWN_MORE & more_flag::BLOCKING, 0);
+        assert_ne!(KNOWN_MORE & more_flag::LOADING, 0);
         assert_eq!(KNOWN_MORE & 0x80, 0);
         for bit in (0u8..8).map(|i| 1u8 << i).filter(|&b| b & KNOWN_MORE == 0) {
             let s = PlayerState { more: bit, ..at(0.0, 0.0) };
@@ -890,6 +891,16 @@ mod tests {
         }
         let good = PlayerState { pipboy: 2, attack_kind: attack::POWER_RIGHT, emote: EmoteState { phase: emote::ONCE, t: EMOTE_T_MAX, ..EmoteState::default() }, more: KNOWN_MORE, ..at(0.0, 0.0) };
         assert_eq!(check(&mut g, &mut state(good), now), Verdict::Accept);
+    }
+
+    #[test]
+    fn loading_more_flag_is_accepted_and_unknown_high_bit_is_dropped() {
+        let now = Instant::now();
+        let mut g = Guard::default();
+        let all_known = more_flag::SWIMMING | more_flag::COMBAT | more_flag::NO_TRAVEL | more_flag::IN_MENU | more_flag::MELTDOWN | more_flag::LOADING;
+        assert_eq!(check(&mut g, &mut state(PlayerState { more: more_flag::LOADING, ..at(0.0, 0.0) }), now), Verdict::Accept);
+        assert_eq!(check(&mut g, &mut state(PlayerState { more: all_known, ..at(0.0, 0.0) }), now), Verdict::Accept);
+        assert_eq!(check(&mut g, &mut state(PlayerState { more: 0x80, ..at(0.0, 0.0) }), now), refused(Reason::Bounds));
     }
 
     #[test]

@@ -1158,7 +1158,7 @@ impl Runtime {
     }
 
     /// After the tick: close the menu the player answered, if it is still the one open.
-    pub(crate) fn finish_answer(&mut self) {
+    pub fn finish_answer(&mut self) {
         if let Some((menu, front)) = self.closing.take() {
             if self.game.menu == Some(menu) && (menu != MENU_MESSAGE || self.game.front_box_identity() == front) {
                 self.game.close_menu();

@@ -111,6 +111,7 @@ fn walk_scene(check: impl FnOnce(&mut Pilot, &mut Walk, &mut Hands<'_, '_>)) {
         activated: &mut activated,
         combat: None,
         object_hits: None,
+        hud: None,
         next_state: None,
         dt: 0.1,
     };

@@ -44,7 +44,9 @@
 //!   the summary the probe fills and the most probes at once.
 
 use super::*;
+use bevy::camera::visibility::RenderLayers;
 use bevy::light::LightProbe;
+use crate::place_layers::{Slot, SlotAware};
 
 /// The most room probes at once: Bevy's reflection probes per view (bevy_pbr light_probe
 /// `MAX_VIEW_LIGHT_PROBES`) [documented: engine/vendor/bevy_pbr/src/light_probe/mod.rs].
@@ -138,6 +140,7 @@ pub(super) fn update(
     eye: Vec3,
     lamps: &[(u64, Lamp)],
     profile: &DomeProfile,
+    slot: Slot,
 ) {
     let mut have: Vec<u32> = Vec::new();
     for (entity, mut probe) in probes.iter_mut() {
@@ -169,7 +172,13 @@ pub(super) fn update(
             continue;
         }
         let Some(light) = light else { continue };
-        let entity = commands.spawn((LightProbe::default(), probe_transform(room), Visibility::default())).id();
+        // On the current seamless doors place's slot (place_layers.rs): `SlotAware` lets
+        // `follow` remap it on crossings, and starting on `slot.place()` for B/C matches
+        // `follow` on the spawn frame itself.
+        let entity = commands.spawn((LightProbe::default(), probe_transform(room), Visibility::default(), SlotAware)).id();
+        if slot != Slot::A {
+            commands.entity(entity).insert(RenderLayers::layer(slot.place()));
+        }
         let mut probe = RoomProbe::new(*id);
         let (inputs, reach) = probe_inputs(light, *id, *room, eye, lamps);
         probe.in_reach = reach;
