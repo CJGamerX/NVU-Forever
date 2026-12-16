@@ -73,7 +73,8 @@ pub(super) fn add(app: &mut SubApp, arm: Arm, refuse: Option<Refuse>, shared: su
     let look = crate::rt_settings::tuning().filter(|t| t.contact && arm == Arm::Hard);
     let contact = look.is_some();
     let half_contact = look.is_some_and(|t| t.half);
-    nvf_assets::nif_material::set_rt_bounce_contact(contact, half_contact);
+    let ao = if half_contact { crate::rt_settings::contact_ao(crate::dev_aids::var) } else { nvf_assets::nif_material::ContactAo::Stack };
+    nvf_assets::nif_material::set_rt_bounce_contact(contact, half_contact, ao);
     let contact = if let Some(t) = look {
         let strength = t.strength;
         let degrees = t.spread;
@@ -90,7 +91,7 @@ pub(super) fn add(app: &mut SubApp, arm: Arm, refuse: Option<Refuse>, shared: su
     let super::Shared { bound, sizes, mode, active, asked, s2, scene_place, opened } = shared;
     // The frame's mode starts as the arm's (off for the contact rays alone), so the first frame
     // says no change of F6.
-    app.insert_resource(RtState { arm: Some(arm), refuse, s2, contact, half_contact, frame_mode: mode.get(), ..RtState::default() }).insert_resource(bound).insert_resource(sizes).insert_resource(mode).insert_resource(active).insert_resource(asked).insert_resource(scene_place).insert_resource(opened).init_resource::<RoomShare>();
+    app.insert_resource(RtState { arm: Some(arm), refuse, s2, contact, contact_ao: look.map(|_| ao), half_contact, frame_mode: mode.get(), ..RtState::default() }).insert_resource(bound).insert_resource(sizes).insert_resource(mode).insert_resource(active).insert_resource(asked).insert_resource(scene_place).insert_resource(opened).init_resource::<RoomShare>();
     app.add_systems(ExtractSchedule, extract);
     app.add_systems(Render, (prepare.in_set(RenderSystems::PrepareResources), heard.in_set(RenderSystems::Cleanup)));
     if arm == Arm::Hard {
@@ -115,6 +116,8 @@ struct RtState {
     arm: Option<Arm>,
     /// Short-range bounce contact tuning for the eligible NIF pipelines; zero when disabled.
     contact: u32,
+    contact_ao: Option<nvf_assets::nif_material::ContactAo>,
+    screen_ao_said: Option<bool>,
     /// A requested rg32float kernel. An optional texture or pipeline failure switches the
     /// pass back to direct-only with its original R32F depth and four lamp slots.
     half_contact: bool,
@@ -709,7 +712,7 @@ pub(super) fn slots_due(current: Option<Place>, said: Option<Place>, indices: &[
 }
 
 /// A view as the visibility pass reads it: its projection, its jitter and its main-pass size.
-type ViewParts = (&'static ExtractedView, Option<&'static TemporalJitter>, Option<&'static MainPassResolutionOverride>);
+type ViewParts = (&'static ExtractedView, Option<&'static TemporalJitter>, Option<&'static MainPassResolutionOverride>, Has<bevy::pbr::NvfAmbientOcclusionBindings>);
 
 /// Prepare, after bevy_pbr's `prepare_lights` (CreateViews): the device asked once (each pipeline
 /// that can be drawn in the view counted); where it admits them the pipeline list told, the view's
@@ -747,16 +750,25 @@ fn prepare(
             }
         }
         let totals = fragment_totals(&device, &layouts, &mesh.mesh_layouts);
+        // The bounce light's known-crash rule (#8069), after the ray queries (the device's
+        // features, nothing made), before anything of the effects is made.
+        let rule = crate::rtgi_volume::driver_rule(&adapter.get_info());
+        let known_crash = rule == crate::rtgi_volume::DriverRule::KnownCrash && device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
         let answer = match state.refuse {
             Some(Refuse::Rays) => Err(Refusal::NoRayQueries),
             Some(Refuse::Limit) => Err(Refusal::Limit(format!("test aid {}", super::REFUSE_AID))),
+            _ if known_crash => Err(Refusal::KnownCrash),
             _ => admit(device.features(), &device.limits(), &totals).and_then(|c| nvf_rtgi_live::supported(device.wgpu_device()).map(|()| c).map_err(Refusal::Limit)),
         };
+        if let Some(line) = rule.admitted_anyway().filter(|_| answer.is_ok()) {
+            info!("rt shadows: {line}");
+        }
         let limits = device.limits();
         // For the settings page (rt_settings.rs): a refusal of the device greys the row.
         crate::rt_settings::heard(crate::rt_settings::Feature::Effects, match &answer {
             Ok(_) => crate::rt_settings::Answer::Admitted,
             Err(Refusal::NoRayQueries) => crate::rt_settings::Answer::NoRayTracing,
+            Err(Refusal::KnownCrash) => crate::rt_settings::Answer::KnownCrash,
             Err(_) => crate::rt_settings::Answer::Short,
         });
         match answer {
@@ -872,7 +884,17 @@ fn prepare(
         let viewed = state.view.and_then(|v| views.get(v.entity).ok());
         // The main pass's viewport (an upscaler's size, the camera's origin) and the projection the
         // prepass drew with: jittered as Bevy jitters it (TAA, DLSS, FSR) by that viewport.
-        let frame_view = viewed.map(|(view, jitter, over)| {
+        if let (Some(mode), Some((_, _, _, screen_ao))) = (state.contact_ao, viewed) {
+            if scene_ready && state.screen_ao_said != Some(screen_ao) {
+                state.screen_ao_said = Some(screen_ao);
+                if screen_ao {
+                    info!("rtgi: indoor bounce contact AO mode {}", mode.name());
+                } else {
+                    info!("rtgi: screen-space occlusion off: contact alone");
+                }
+            }
+        }
+        let frame_view = viewed.map(|(view, jitter, over, _)| {
             let vp = view.main_pass_viewport(over);
             let mut clip_from_view = view.clip_from_view;
             if let Some(j) = jitter {

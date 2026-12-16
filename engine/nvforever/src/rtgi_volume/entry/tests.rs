@@ -2,9 +2,9 @@
 
 use super::super::plan::{plan, Admission, Key, Now, Plan};
 use super::super::{made, Charge, HookState, Place, RtgiRequest};
-use super::device::word;
+use super::device::{word, Link};
 use super::live::{BounceShown, RoomShown};
-use super::{debug_text, uncovered, Entry, Mode};
+use super::{debug_text, empty_again, take_away, uncovered, Entry, Mode};
 use super::visit::{ramp, Admitted, Do, Frame, Limits, Phase, Stocked, Visits, Wait, GAVE_UP, SOLVED, WARM};
 use crate::rtgi_collect::worker::{Polled, Worker};
 use bevy::ecs::system::{Commands, ResMut, RunSystemOnce};
@@ -122,7 +122,7 @@ fn a_volume_not_drawn_before_the_screen_comes_down_keeps_an_empty_texture_bound(
 
 /// The entry's resource around `visits`, as `add` makes it, with no worker, device word or aid.
 fn entry_of(visits: Visits) -> Entry {
-    Entry { visits, worker: Worker::default(), link: Default::default(), budget: Default::default(), taken: None, again: None, travelled: None, mode: Mode::default(), fading: None, remove: None }
+    Entry { visits, worker: Worker::default(), link: Default::default(), budget: Default::default(), taken: None, again: None, travelled: None, mode: Mode::default(), fading: None, remove: None, shown: None }
 }
 
 /// A solved volume of `p`, as the worker publishes it.
@@ -225,6 +225,79 @@ fn a_removal_under_the_screen_waits_for_the_screens_look() {
     world.insert_resource(screen(true));
     world.run_system_once(uncovered).expect("the system runs");
     assert_eq!((request_key(&world), world.resource::<Entry>().remove), (Some(warm), None));
+}
+
+/// The request is shared with the exterior window (rtgi_window/driver.rs `writes`): the entry takes
+/// away, or replaces with the empty texture, only its own visit's, looked at as each command is
+/// applied; the window's (another place) stays. The removal under the screen, its empty texture
+/// when the screen came down in that frame, the stock light in play, and the rule itself as a visit
+/// left (`Do::Forget`) uses it.
+#[test]
+fn the_entry_never_takes_away_or_replaces_the_windows_request() {
+    let (t0, p) = (Instant::now(), doc(0));
+    let out = Place { cell: 0x000D_A726, travels: 0, game: Some(7) };
+    let window = Some(RtgiRequest::window_empty(out, 1).key());
+    // A refusal under the screen, the window's request in before the screen looked: not removed.
+    let mut v = visits();
+    v.frame(&at(t0, 0, Some(p)));
+    let d = v.refused(p, ms(t0, 600), "the fit: NoReceivers").expect("refused");
+    let mut world = World::new();
+    world.insert_resource(entry_of(v));
+    world.insert_resource(RtgiRequest::empty(p, WARM));
+    conclude_in(&mut world, d, true);
+    assert_eq!(world.resource::<Entry>().remove, Some(p));
+    world.insert_resource(RtgiRequest::window_empty(out, 1));
+    world.insert_resource(screen(true));
+    world.run_system_once(uncovered).expect("the system runs");
+    assert_eq!((request_key(&world), world.resource::<Entry>().remove), (window, None), "the window's stays");
+    // The render world ending a published visit under the screen, the screen down as it looked:
+    // the empty texture does not go over the window's.
+    let mut v = visits();
+    v.frame(&at(t0, 0, Some(p)));
+    assert!(in_time(v.solved(p, ms(t0, 400))));
+    let steps = v.frame(&Frame { ended: Some((p, "Refused")), ..at(t0, 500, Some(p)) });
+    let d = steps.into_iter().find(|d| matches!(d, Do::Stock(..))).expect("the stock light");
+    let mut world = World::new();
+    world.insert_resource(entry_of(v));
+    world.insert_resource(solved_request(p));
+    conclude_in(&mut world, d, true);
+    world.insert_resource(RtgiRequest::window_empty(out, 1));
+    world.insert_resource(screen(false));
+    world.run_system_once(uncovered).expect("the system runs");
+    assert_eq!(request_key(&world), window, "not replaced");
+    // A published volume not drawn as the screen came down (the stock light in play, `conclude`):
+    // the empty texture does not go over the window's.
+    let mut v = visits();
+    v.frame(&at(t0, 0, Some(p)));
+    assert!(in_time(v.solved(p, ms(t0, 400))));
+    let mut world = World::new();
+    world.insert_resource(entry_of(v));
+    world.insert_resource(RtgiRequest::window_empty(out, 1));
+    world.insert_resource(screen(false));
+    world.run_system_once(uncovered).expect("the system runs");
+    assert_eq!(world.resource::<Entry>().visits.visit().map(|v| v.phase), Some(Phase::Stock));
+    assert_eq!(request_key(&world), window, "not replaced");
+    // The rule: this visit's request goes, the window's stays; the empty texture replaces this
+    // visit's, goes in where there is none, never over the window's.
+    let gave_up = Some(Key { place: p, revision: GAVE_UP, solved: false });
+    for (there, taken, emptied) in [
+        (Some(RtgiRequest::empty(p, WARM)), None, gave_up),
+        (Some(RtgiRequest::window_empty(out, 1)), window, window),
+        (None, None, gave_up),
+    ] {
+        let mut world = World::new();
+        if let Some(r) = there.clone() {
+            world.insert_resource(r);
+        }
+        world.run_system_once(move |mut commands: Commands| take_away(&mut commands, p)).expect("the system runs");
+        assert_eq!(request_key(&world), taken, "taken away");
+        let mut world = World::new();
+        if let Some(r) = there {
+            world.insert_resource(r);
+        }
+        world.run_system_once(move |mut commands: Commands| empty_again(&mut commands, p)).expect("the system runs");
+        assert_eq!(request_key(&world), emptied, "emptied");
+    }
 }
 
 /// The stock light's request by where the screen is, not by the phase that got there: under the
@@ -668,6 +741,42 @@ fn a_device_refused_in_stage_one_takes_nothing_and_holds_nothing() {
     assert_eq!(v.wait(), Wait::Nothing);
 }
 
+/// Kernels that failed to compile are the device's refusal, latched once (#7337): a device admitted
+/// by stage one is refused from then on, and the next visit warms nothing and takes no room, where
+/// it would otherwise capture and prepare it and only then fail at the kernels' wait.
+#[test]
+fn a_kernel_failure_is_the_devices_refusal() {
+    let link = Link::default();
+    assert_eq!(link.lock().latch_kernels(), None, "no answer from the kernels yet");
+    link.lock().capability = Some(Ok(()));
+    assert_eq!(link.lock().latch_kernels(), None, "kernels still being made");
+    link.lock().kernels = Some(Err("the shader did not compile".into()));
+    let why = link.lock().latch_kernels();
+    assert_eq!(why.as_deref(), Some("the kernels: the shader did not compile"));
+    assert_eq!(link.lock().latch_kernels(), None, "said once");
+    let capability = link.lock().capability.clone();
+    assert_eq!(capability, Some(Err("the kernels: the shader did not compile".into())));
+    assert!(link.lock().gpu.is_none());
+    // A failure before stage one answered is its answer too (stage one then asks nothing).
+    let early = Link::default();
+    early.lock().kernels = Some(Err("no thread".into()));
+    assert_eq!(early.lock().latch_kernels().as_deref(), Some("the kernels: no thread"));
+    // The visit, with the device as entry.rs `entry` reads it.
+    let (t0, p) = (Instant::now(), doc(0));
+    let mut v = visits();
+    let device = capability.as_ref().map(|c| c.as_ref().map(|_| ()).map_err(String::as_str));
+    let steps = v.frame(&Frame { device, ..at(t0, 0, Some(p)) });
+    assert_eq!(steps, [Do::Stock(p, "the device: the kernels: the shader did not compile".into())]);
+    assert!(!steps.iter().any(|d| matches!(d, Do::Warm(_) | Do::Take(..))), "no warm request, no room taken");
+    assert_eq!(v.wait(), Wait::Nothing);
+    // A visit armed while the device was admitted, before the kernels failed, gives up at once.
+    let mut v = visits();
+    assert_eq!(v.frame(&Frame { room: false, ..at(t0, 0, Some(p)) }), [Do::Warm(p)]);
+    let steps = v.frame(&Frame { device, room: true, ..at(t0, 5, Some(p)) });
+    assert_eq!(stock(&steps), Some("the device: the kernels: the shader did not compile"));
+    assert!(!steps.iter().any(|d| matches!(d, Do::Take(..))));
+}
+
 /// The capture, the worker or the volume refused: the stock light at once, with the reason; one
 /// stopped by the deadline before the frame looked gives the limit as its reason.
 #[test]
@@ -746,7 +855,9 @@ fn the_volume_and_its_fit_are_published_together() {
     assert!(key.solved && key.revision == SOLVED && key.place == doc(0));
     assert_eq!(request.atlas().0, volume.atlas);
     let u = request.uniform();
-    assert_eq!((u.light.x, u.light.y, u.light.z), (made::FIT.b, made::FIT.g, 1.0), "the fit at full share");
+    // b as the room's kept ambient takes it after the fit (rt_settings.rs `KEPT_SCALE`, #7082, or its aid).
+    let (bounce, kept) = crate::rt_settings::room_scales();
+    assert_eq!((u.light.x, u.light.y, u.light.z), (made::FIT.b * kept, made::FIT.g * bounce, 1.0), "the fit at full share");
     assert_eq!(u.fit.x, made::FIT.pay);
     assert_eq!(Arc::strong_count(&charge), 2);
     drop(request);
@@ -868,7 +979,7 @@ fn the_debug_line() {
 #[test]
 fn the_admitted_word_is_shared_with_the_lit_line_alone() {
     use bevy::ecs::world::CommandQueue;
-    let entry = || super::Entry { visits: visits(), worker: Worker::default(), link: super::Link::default(), budget: nvf_rtgi_live::Budget::default(), taken: None, again: None, travelled: None, mode: Mode::default(), fading: None, remove: None };
+    let entry = || super::Entry { visits: visits(), worker: Worker::default(), link: super::Link::default(), budget: nvf_rtgi_live::Budget::default(), taken: None, again: None, travelled: None, mode: Mode::default(), fading: None, remove: None, shown: None };
     let (world, mut queue) = (World::new(), CommandQueue::default());
     let mut commands = Commands::new(&mut queue, &world);
     let (t0, p, q) = (Instant::now(), doc(0), doc(1));
@@ -890,4 +1001,120 @@ fn the_admitted_word_is_shared_with_the_lit_line_alone() {
     assert_eq!(lit, [Do::Lit(q)]);
     e.conclude(&lit[0], true, &mut commands);
     assert_eq!(e.link.admitted(), Some(q), "said with the admitted line");
+}
+
+/// A visit of a made-up cell of the test's own, so that its guards in lost.rs's global note
+/// (`lost::held`) are told apart from every other test's.
+fn own(cell: u32) -> Place {
+    Place { cell, travels: 0, game: Some(7) }
+}
+
+/// #8069: the admitted room's lost-room guard, held by the entry from the worker's result, goes
+/// once the render world drew its visit's volume steadily for `SHOWN_SECS`, and before that with
+/// the visit's stock light, its end (`Do::Forget`) or the render world's end of its light; another
+/// visit's frames do not let it go. Each case checks the global note itself.
+#[test]
+fn the_admitted_rooms_guard_goes_with_its_frames_or_its_visit() {
+    use super::lost::{held, until_shown, Present, Run, SHOWN_SECS};
+    use bevy::ecs::world::CommandQueue;
+    let (world, mut queue) = (World::new(), CommandQueue::default());
+    let mut commands = Commands::new(&mut queue, &world);
+    let t0 = Instant::now();
+    // `n` frames, 10 a second from t0.
+    let frames = |run: Run, place: Place, n: u64| (0..n).fold(run, |r, i| r.after(Some(place), Present::Own, t0 + Duration::from_millis(100 * i)));
+    // The frames: one short, another visit's, then the last one.
+    let (p, q) = (own(0x00EE_0001), own(0x00EE_0002));
+    let mut e = entry_of(visits());
+    e.shown = Some(until_shown(p));
+    assert_eq!(held(p.cell), 1);
+    let run = frames(Run::default(), p, 150);
+    e.presented(run, None);
+    assert_eq!(held(p.cell), 1, "14.9 s steady: held");
+    e.presented(frames(Run::default(), q, 200), None);
+    assert_eq!(held(p.cell), 1, "another visit's frames");
+    e.presented(run.after(Some(p), Present::Own, t0 + SHOWN_SECS), None);
+    assert!(e.shown.is_none());
+    assert_eq!(held(p.cell), 0, "15 s steady: let go");
+    // The render world ended the visit's light: drawn no more, let go.
+    let p = own(0x00EE_0003);
+    let mut e = entry_of(visits());
+    e.shown = Some(until_shown(p));
+    e.presented(Run::default(), Some(q));
+    assert_eq!(held(p.cell), 1, "another visit's end");
+    e.presented(Run::default(), Some(p));
+    assert_eq!(held(p.cell), 0, "its own end");
+    // Left before the count.
+    let p = own(0x00EE_0004);
+    let mut e = entry_of(visits());
+    e.shown = Some(until_shown(p));
+    e.forgot();
+    assert_eq!(held(p.cell), 0, "the visit left");
+    // The stock light for the visit.
+    let p = own(0x00EE_0005);
+    let mut e = entry_of(visits());
+    e.visits.frame(&at(t0, 0, Some(p)));
+    e.shown = Some(until_shown(p));
+    let refused = e.visits.refused(p, ms(t0, 100), "a test's refusal").expect("the stock light");
+    e.conclude(&refused, true, &mut commands);
+    assert_eq!(held(p.cell), 0, "refused");
+}
+
+/// #8069: `Entry::result` keeps the worker's guard of an admitted volume, and drops it with a
+/// result that is not published (no visit, or a visit no longer at work on that room).
+#[test]
+fn a_result_keeps_its_guard_only_when_admitted() {
+    use super::lost::{held, until_shown};
+    use super::{Report, Solved};
+    use bevy::ecs::world::CommandQueue;
+    let (world, mut queue) = (World::new(), CommandQueue::default());
+    let mut commands = Commands::new(&mut queue, &world);
+    let report = |p: Place| Report { outcome: Ok(Solved { request: solved_request(p), points: 1, atlas: [3, 3, 12], fit: made::FIT, peak: 0, shown: Some(until_shown(p)) }) };
+    // Admitted: the visit at work on its room when the result comes.
+    let p = own(0x00EE_0011);
+    let mut e = entry_of(visits());
+    let steps = e.visits.frame(&at(Instant::now(), 0, Some(p)));
+    assert!(steps.iter().any(|d| matches!(d, Do::Take(..))), "the room taken: {steps:?}");
+    e.result(report(p), true, &mut commands);
+    assert!(e.shown.as_ref().is_some_and(|s| s.place() == p), "kept by the entry");
+    assert_eq!(held(p.cell), 1);
+    e.forgot();
+    assert_eq!(held(p.cell), 0);
+    // No visit: dropped with the result.
+    let p = own(0x00EE_0012);
+    let mut e = entry_of(visits());
+    e.result(report(p), true, &mut commands);
+    assert!(e.shown.is_none());
+    assert_eq!(held(p.cell), 0, "no visit: not kept");
+    // A visit done already (the stock light): not admitted, dropped with the result.
+    let p = own(0x00EE_0013);
+    let (t0, mut e) = (Instant::now(), entry_of(visits()));
+    e.visits.frame(&at(t0, 0, Some(p)));
+    let refused = e.visits.refused(p, ms(t0, 100), "a test's refusal").expect("the stock light");
+    assert!(matches!(refused, Do::Stock(..)));
+    e.result(report(p), true, &mut commands);
+    assert!(e.shown.is_none());
+    assert_eq!(held(p.cell), 0, "not admitted: not kept");
+}
+
+/// #8069, the watch's cost: the readers are watched only while the held solved request waits for
+/// its first draw or its steady stretch is followed, and the set is built again only when the pipeline
+/// cache may have changed (another size, or a pipeline waiting when it was built or now).
+#[test]
+fn the_watch_ends_with_the_count_and_keeps_its_set() {
+    use super::device::{readers_current, watched};
+    use super::lost::{Present, Run, SHOWN_SECS};
+    let p = doc(0);
+    let held = Some((p, SOLVED));
+    let t0 = Instant::now();
+    assert!(!watched(None, None, Run::default()), "nothing held: nothing watched");
+    assert!(watched(held, None, Run::default()), "its first draw waited for");
+    let counted = (0..150).fold(Run::default(), |r, i| r.after(Some(p), Present::Own, t0 + Duration::from_millis(100 * i)));
+    assert!(watched(held, held, counted), "said, still followed");
+    let done = counted.after(Some(p), Present::Own, t0 + SHOWN_SECS);
+    assert!(!watched(held, held, done), "long enough: watched no more");
+    assert!(!readers_current(None, (10, false)), "never built");
+    assert!(readers_current(Some((10, false)), (10, false)), "the same cache: kept");
+    assert!(!readers_current(Some((10, false)), (11, false)), "a pipeline added");
+    assert!(!readers_current(Some((10, false)), (10, true)), "one waiting now");
+    assert!(!readers_current(Some((10, true)), (10, false)), "one waiting when built, ready since");
 }

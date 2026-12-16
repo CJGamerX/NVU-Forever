@@ -683,8 +683,8 @@ fn resurrect_generates_a_dead_actor_again_where_it_lies() {
     let first = g.take_resurrections();
     assert_eq!((first.len(), first[0].regenerated, first[0].animate), (1, false, false));
     // Killed, one item taken from the corpse, moved by a script, then raised with the
-    // animate flag: its own item list is not rolled again (what is left stays, capture
-    // rs1), and it stands where it was put.
+    // animate flag: it stands up as it was, nothing rolled again (what is left stays,
+    // capture rs1; #7395's captures), where it was put.
     call(&mut g, 0x108B, Some(ADULT_REF), &[r(PLAYER)]);
     call(&mut g, 0x1052, Some(ADULT_REF), &[r(MISC), n(1.0)]);
     let put = [150.0, -20.0, 8.0];
@@ -699,9 +699,33 @@ fn resurrect_generates_a_dead_actor_again_where_it_lies() {
     g.stand_where_the_body_lies(adult, [180.0, -10.0, 9.0]);
     assert_eq!(g.world.peek(adult).unwrap().pos, [180.0, -10.0, 9.0]);
     assert!(g.teleported.contains(&adult));
-    assert_eq!(g.rolls(adult), 1);
-    assert_eq!(g.take_resurrections(), vec![fnv_game::resurrect::Resurrection { actor: adult, animate: true, regenerated: true, rolls: 1, restocked: 0 }]);
+    // That flag 1 rolls a leveled actor's picks not at all is a hypothesis (#7395;
+    // observer check 7395-resurrect-actor-items-and-picks).
+    assert_eq!(g.rolls(adult), 0, "ResurrectActor 1 rolls nothing (#7395)");
+    assert_eq!(g.take_resurrections(), vec![fnv_game::resurrect::Resurrection { actor: adult, animate: true, regenerated: true, rolls: 0, restocked: 0 }]);
     assert!(g.take_resurrections().is_empty());
+}
+
+/// #7395: `ResurrectActor 0` takes back what was given to a placed reference too, not only
+/// to one created at run time [observed: o43, 2026-12-13, #7739, console reads through
+/// nvf_capture: placed Easy Pete given 123 caps, killed, raised with 0: his own 3 caps
+/// made up again as 4, the gift gone]. The engine's own revivals keep what it carries.
+#[test]
+fn resurrect_actor_0_takes_back_what_a_placed_actor_was_given() {
+    let f = fixture();
+    let mut g = game(&f);
+    let adult = FormId(ADULT_REF);
+    assert!(!adult.is_dynamic());
+    call(&mut g, 0x1002, Some(ADULT_REF), &[r(MISC), n(3.0)]);
+    call(&mut g, 0x108B, Some(ADULT_REF), &[r(PLAYER)]);
+    call(&mut g, 0x108C, Some(ADULT_REF), &[n(0.0)]);
+    assert_eq!(call(&mut g, 0x102E, Some(ADULT_REF), &[]), 0.0);
+    assert_eq!(call(&mut g, 0x102F, Some(ADULT_REF), &[r(MISC)]), 0.0, "the given items are gone");
+    // The engine's revival (SetUnconscious on a corpse, ResurrectAll, ...) keeps them.
+    call(&mut g, 0x1002, Some(ADULT_REF), &[r(MISC), n(3.0)]);
+    call(&mut g, 0x108B, Some(ADULT_REF), &[r(PLAYER)]);
+    g.resurrect(adult, false);
+    assert_eq!(call(&mut g, 0x102F, Some(ADULT_REF), &[r(MISC)]), 3.0, "an engine revival keeps them");
 }
 
 #[test]
@@ -2150,6 +2174,37 @@ fn the_player_sees_a_body_in_the_cameras_view() {
     assert_eq!(call(&mut g, get_los, Some(PLAYER), &[r(ADULT_REF)]), 0.0);
 }
 
+/// #7056: a script's Look holds "until StopLook or the target leaves the loaded area"
+/// [documented: GECK wiki Look]. A target moved to another loaded cell keeps it; once its
+/// cell is no longer loaded the next frame lets the Look go. A Look on the player holds
+/// wherever the player goes.
+#[test]
+fn a_look_ends_when_its_target_leaves_the_loaded_cells() {
+    use fnv_game::functions::senses::Look;
+    let f = fixture();
+    let mut g = game(&f);
+    let (adult, child, player) = (FormId(ADULT_REF), FormId(CHILD_REF), FormId(PLAYER));
+    call(&mut g, 0x105C, Some(ADULT_REF), &[r(CHILD_REF), n(1.0)]);
+    call(&mut g, 0x105C, Some(CHILD_REF), &[r(PLAYER)]);
+    g.tick();
+    assert_eq!(g.script_look(adult), Some(Look { target: child, rotate_body: true }), "the target is in the loaded cell");
+    assert_eq!(g.script_look(child), Some(Look { target: player, rotate_body: false }));
+    // Moved from one loaded cell to another: the Look holds.
+    g.set_loaded([FormId(CELL), FormId(EXT_CELL)].into_iter().collect());
+    g.set_actor_place(child, Some(FormId(EXT_CELL)), [100.0, 100.0, 0.0], 0.0).unwrap();
+    g.tick();
+    assert_eq!(g.script_look(adult).map(|l| l.target), Some(child), "moved between loaded cells");
+    // Its cell unloaded: the Look ends at the next frame.
+    g.set_loaded([FormId(CELL)].into_iter().collect());
+    g.tick();
+    assert_eq!(g.script_look(adult), None, "the target left the loaded area");
+    assert!(g.body_looks().is_empty());
+    // The player as the target is always in the loaded area, whichever cells are loaded.
+    g.player_entered(Some(FormId(EXT_CELL)));
+    g.tick();
+    assert_eq!(g.script_look(child), Some(Look { target: player, rotate_body: false }));
+}
+
 #[test]
 fn show_repair_menu_opens_the_vendors_repair_services() {
     use fnv_game::repair::{RepairRequest, REPAIR_SERVICES_MENU};
@@ -2224,6 +2279,20 @@ fn animation_state_told_by_the_engine() {
     assert_eq!(call(&mut g, 0x1070, Some(ADULT_REF), &[]), 0.0);
     g.set_furniture_use(adult, Some(FurnitureUse { reference: FormId(CONT_REF), marker_id: 11, state: 3 }));
     assert_eq!(call(&mut g, 0x1070, Some(ADULT_REF), &[]), 1.0);
+    // An idle the engine reports playing is the SpecialIdle group (#7636: Montgomery's
+    // vent jump in Operation Anchorage); the body's own group still answers for itself.
+    g.set_furniture_use(adult, None);
+    let plays = |g: &mut Game, name: &str| {
+        let arg = group(g, name);
+        call(g, 0x1128, Some(ADULT_REF), &[arg])
+    };
+    g.set_anim_state(adult, AnimState { group: Some("Idle"), ..Default::default() });
+    assert_eq!(plays(&mut g, "SpecialIdle"), 0.0);
+    g.set_idle_playing(adult, Some(FormId(CONT_REF)));
+    assert_eq!(plays(&mut g, "SpecialIdle"), 1.0);
+    assert_eq!(plays(&mut g, "Idle"), 1.0);
+    g.set_idle_playing(adult, None);
+    assert_eq!(plays(&mut g, "SpecialIdle"), 0.0);
 }
 
 /// The miscellaneous statistics the rules count (docs/spec-notes/misc-stats.md), and

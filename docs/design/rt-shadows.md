@@ -176,7 +176,8 @@ The aid's arm `NVF_PLAY_DEBUG_RT_SHADOWS=hard` (with the bounce light's kept roo
   for lamps without a shadow, `nvf_ao_shadowed` and `nvf_ao_spec_shadowed` for shadowed ones,
   mixed by the ALC shadow's fade since upstream's rewrite of 2026-11-24) treat a slotted lamp on a
   receiver as a shadowed lamp whose shadow has faded in fully, in the diffuse line and the
-  highlight's.
+  highlight's. [design] On the indoor Softer and Pronounced bounce, the default blends screen-space AO
+  toward the darker estimate by contact coverage and receiver side weight. Flat ambient keeps its AO.
 - **ALC**: a lamp in the view's slots draws no ALC map while the pass is available (it dispatched in
   the last 30 frames, F6 not off, its pipeline not failed; `RtActive`), decided before ALC chooses
   its lamps; a pass that stops or fails gives them back (they fade in as any light newly chosen);
@@ -436,7 +437,7 @@ Doc's house and the Saloon (counted in the structure's line).
 ## What the main session measures (S1a, S1b)
 
 - Smoke: `rt-shadows-off`, `rt-shadows-plumb`, `rt-shadows-spike`, `rt-shadows-refused-rays`,
-  `rt-shadows-refused-limit`, `rt-shadows-refused-room`, `rt-shadows-travel` (tools/smoke/scenarios.toml).
+  `rt-shadows-refused-limit`, `rt-shadows-refused-room`, `rt-shadows-travel` (tools/smoke/scenarios/).
 - Warm restart with the pipeline list on (`NVF_PIPELINE_MANIFEST=1`): a spike run, then a spike
   run again (the complete summary of its RT recipes after the admission: at least one replayed,
   none failed or given up; no failure in the list; no validation error), then a run without the aid (the `held back` line, no
@@ -476,23 +477,42 @@ is set (`rt_shadows.rs` `arm`), so every scenario with it runs as before. Withou
   pass is not available to the slots (`available`), so ALC keeps every lamp. What it costs over
   the faithful look is the structure's build and upkeep and the contact pass; the patched lamp
   loop's visibility read stays.
+- [design] For indoor probe bounce, `NVF_PLAY_DEBUG_RTGI_CONTACT_AO` defaults to `darker`.
+  G is screen-space visibility and C is contact visibility. Both take the same per-channel
+  multibounce fit with the receiver's diffuse colour when enabled. Material occlusion multiplies
+  both. The weight w is the sum of matching, traced bilinear tap weights times the receiver's
+  side weight (contact strength divided by the configured strength). The default blends G
+  toward min(G, C) by w. An open overhead ray therefore preserves screen-space creases.
+  `replace` blends G toward C by w. An untraced tap, a depth mismatch or a horizontal receiver
+  supplies zero weight. `stack` keeps the previous product of G and raw contact visibility.
+  With screen-space occlusion off, contact alone attenuates the material-occluded bounce.
+- [documented: `rt_settings.rs` LOOKS, `ssao.rs` LIGHTING_STRENGTH, `ssao_lighting.wesl`
+  nvf_ao_multibounce_linear] At full coverage, full side weight and full blockage, the packed contact
+  visibilities are 94/255 (Pronounced) and 122/255 (Softer). Relative to stack, darker can
+  increase the probe term by at most 255/94 (2.71×) or 255/122 (2.09×), since it never exceeds
+  G. At raw G = 0.45, a white channel with multibounce gives G = 0.865. Pronounced then
+  goes from 0.319 to 0.791 and Softer from 0.414 to 0.865. For a black channel the corresponding
+  pairs are 0.166 to 0.369 and 0.215 to 0.450. These are linear bounce multipliers before other light.
 - Both: the hard arm in mode hard, with the contact rays.
 - F6 (and F7, F8, the debug line) exist only in a build with the aids.
 
-The device's refusal of the RT bindings greys the lamp shadows row for the run (no ray queries,
-or a limit short); the look's row greys only with the bounce light's refusal (its fit still acts
-without the contact rays). A refusal greys a row only while it is off (a look: Faithful,
-`rt_settings::refused_status`): a greyed row takes no edit, so a row stored on would stay on,
-refused at every start, with no way to turn it off in the game. While on it stays live and its
-note says the refusal (`refused_note`, "No ray tracing on this GPU, so this does nothing. It can
-be turned off, not on again."); once off it greys. Under Physical lighting the lamp loop's hook is not installed, so the
-lamp shadows row is greyed there (`nvf_settings_layout::NEEDS_CHOICE`), and its value, kept On
-while greyed, does not start the hard arm either (`effects_wanted`, the same rule): no device
-check, no per-frame systems, no structure for a hook that is not made. The look's row stays live:
-under Physical lighting it sets the physical bounce's gain alone (rt_settings.rs `LOOKS`' physical
-column, rtgi-volume.md "Under Physical lighting"), and its contact rays are not asked for
-(`rt_settings::tuning` gives no display values there), so Softer or Pronounced alone does not
-start the hard arm (`effects_wanted`) and nothing of the effects is built for them.
+The device's refusal of the RT bindings greys the lamp shadows row for the run (no ray queries, a
+limit short, or the bounce light's known-crash rule, #8069: AMD integrated graphics on Windows,
+asked after the ray queries and before anything of the effects is made, unless the player's INI key
+`rt-ignore-known-crash` admits the adapter anyway, rtgi-entry.md "The device"); the look's row greys
+only with the bounce light's refusal (its fit still acts without the contact rays). A refusal greys
+a row only while it is off (a look: Faithful, `rt_settings::refused_status`): a greyed row takes no
+edit, so a row stored on would stay on, refused at every start, with no way to turn it off in the
+game. While on it stays live and its note says the refusal (`refused_note`, "No ray tracing on this
+GPU, so this does nothing. It can be turned off, not on again."); once off it greys. Under Physical
+lighting the lamp loop's hook is not installed, so the lamp shadows row is greyed there
+(`nvf_settings_layout::NEEDS_CHOICE`), and its value, kept On while greyed, does not start the hard
+arm either (`effects_wanted`, the same rule): no device check, no per-frame systems, no structure
+for a hook that is not made. The look's row stays live: under Physical lighting it sets the physical
+bounce's gain alone (rt_settings.rs `LOOKS`' physical column, rtgi-volume.md "Under Physical
+lighting"), and its contact rays are not asked for (`rt_settings::tuning` gives no display values
+there), so Softer or Pronounced alone does not start the hard arm (`effects_wanted`) and nothing of
+the effects is built for them.
 
 ## Not yet
 
