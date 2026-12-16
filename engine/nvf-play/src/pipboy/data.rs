@@ -3393,7 +3393,7 @@ pub(crate) fn arrow_turn(heading: f32) -> f32 {
 /// The player's standing with reputation `rep` (its title), when the scripts' game runs.
 fn standing(game: &Game, rep: u32) -> Option<String> {
     let rt = game.script.as_ref().and_then(|s| s.rt.as_ref())?;
-    let [infamy, fame] = rt.game.player.reputation.get(&FormId(rep)).copied().unwrap_or_default();
+    let [infamy, fame] = rt.game.shown_reputation().get(&FormId(rep)).copied().unwrap_or_default();
     let scale = rt.game.data.reputations.get(&FormId(rep)).copied().unwrap_or(0.0) as f64;
     let setting = |n: &str| game.sim.as_ref().and_then(|s| crate::reputation::string_setting(&s.forms.settings, n));
     Some(crate::reputation::title_shown(fnv_game::functions::reputation_level(fame, scale), fnv_game::functions::reputation_level(infamy, scale), setting))

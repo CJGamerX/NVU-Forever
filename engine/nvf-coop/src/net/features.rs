@@ -133,6 +133,15 @@ mod tests {
     }
 
     #[test]
+    fn shared_faction_standing_requires_both_peers() {
+        let current = Offer::default();
+        let mut older = current.clone();
+        older.features.retain(|f| f.id != 7447);
+        assert_eq!(current.select(&older), Err(Mismatch::Required(7447)));
+        assert_eq!(older.select(&current), Err(Mismatch::Required(7447)));
+    }
+
+    #[test]
     fn independent_rules_compose_in_either_order() {
         let mut a = Offer::default();
         let mut b = a.clone();

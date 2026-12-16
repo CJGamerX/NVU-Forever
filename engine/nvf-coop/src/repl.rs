@@ -895,6 +895,12 @@ pub enum Effect {
     /// kept text (a switch's 1 or 0, a choice's name): sent when one changes and when a
     /// guest's stream starts, shown to a guest read-only. A new row needs no new message.
     Lobby { rows: Vec<(String, String)> },
+    /// Shared faction standing (the host's `shared-faction-standing` lobby row,
+    /// `fnv_game::coop_standing`): `shared` on, the host's real reputations (REPU FormID,
+    /// infamy, fame), at most [`STANDING_MAX`], for a guest's Pip-Boy to show; `shared`
+    /// off, the guest shows its own again. Sent when the row or a value changes and when a
+    /// guest's stream starts.
+    Standing { shared: bool, reps: Vec<(u32, [f32; 2])> },
     /// A message (MESG) a host script showed for one player alone (`ShowMessage` run on
     /// that player's behalf, a trigger it walked into): sent to that guest only, shown as
     /// the script's own message is, in the corner.
@@ -903,6 +909,9 @@ pub enum Effect {
     /// run on that player's behalf): sent to that guest only; `system`: PlaySound's flag.
     Heard { sound: u32, system: bool },
 }
+
+/// Reputations an [`Effect::Standing`] carries at most (FalloutNV.esm has 13 REPU records; the add-ons and mods add more).
+pub const STANDING_MAX: usize = 32;
 
 pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
@@ -981,6 +990,17 @@ pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
                 rec.push(12);
                 rec.push(u8::from(*extra));
             }
+            Effect::Standing { shared, reps } => {
+                rec.push(18);
+                rec.push(u8::from(*shared));
+                let reps: Vec<&(u32, [f32; 2])> = reps.iter().filter(|(_, v)| v.iter().all(|x| x.is_finite())).take(STANDING_MAX).collect();
+                rec.push(reps.len() as u8);
+                for (rep, [infamy, fame]) in reps {
+                    rec.extend_from_slice(&rep.to_le_bytes());
+                    rec.extend_from_slice(&infamy.to_le_bytes());
+                    rec.extend_from_slice(&fame.to_le_bytes());
+                }
+            }
             Effect::Lobby { rows } => {
                 rec.push(11);
                 // At most 255 rows of at most 255 bytes a key and a value.
@@ -1007,7 +1027,8 @@ pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
 
 /// The effects of a [`kind::EFFECTS`] item (None: it does not parse, or a float is not
 /// finite). Codes 9 and 10 are kept for the grass fire's effects, which this build does
-/// not read. Code 11 is the lobby settings and code 12 the extra-games choice.
+/// not read. Code 11 is the lobby settings, code 12 the extra-games choice and code 18 the
+/// shared faction standing.
 pub fn unpack_effects(item: &[u8]) -> Option<Vec<Effect>> {
     let (&k, rest) = item.split_first()?;
     if k != kind::EFFECTS {
@@ -1027,6 +1048,18 @@ pub fn unpack_effects(item: &[u8]) -> Option<Vec<Effect>> {
             7 => Effect::Dismember { actor: r.u32()?, data: r.u32()?, part: r.u16()?, location: r.i32()?, exploded: r.u8()? != 0, point: r.finite3()?, dir: r.finite3()? },
             8 => Effect::Sync { serial: r.u32()?, done: r.u8()? != 0 },
             12 => Effect::Games { extra: r.u8()? != 0 },
+            18 => {
+                let shared = r.u8()? != 0;
+                let n = r.u8()? as usize;
+                if n > STANDING_MAX {
+                    return None;
+                }
+                let mut reps = Vec::with_capacity(n);
+                for _ in 0..n {
+                    reps.push((r.u32()?, [r.finite()?, r.finite()?]));
+                }
+                Effect::Standing { shared, reps }
+            }
             11 => {
                 let n = r.u8()?;
                 let mut rows = Vec::with_capacity(n as usize);
@@ -1614,6 +1647,8 @@ mod tests {
             Effect::Sync { serial: 7, done: true },
             Effect::Games { extra: true },
             Effect::Games { extra: false },
+            Effect::Standing { shared: true, reps: vec![(0x0011_E662, [80.0, 2.5]), (0x0012_9A7A, [0.0, 0.0])] },
+            Effect::Standing { shared: false, reps: Vec::new() },
             Effect::Shown { message: 0x0017_4AC6 },
             Effect::Heard { sound: 0x0016_1FC6, system: false },
             Effect::Heard { sound: 0x0016_1FC6, system: true },

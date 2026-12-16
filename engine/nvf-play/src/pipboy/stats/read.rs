@@ -393,7 +393,8 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
         s.perks = perks;
         // Reputations with any fame or infamy [hypothesis: the list shows those].
         let mut standings: Vec<Standing> = Vec::new();
-        for (&rep, &[infamy, fame]) in &g.player.reputation {
+        // A co-op guest sharing the host's faction standing shows the host's (`fnv_game::coop_standing`).
+        for (&rep, &[infamy, fame]) in g.shown_reputation() {
             if fame <= 0.0 && infamy <= 0.0 {
                 continue;
             }

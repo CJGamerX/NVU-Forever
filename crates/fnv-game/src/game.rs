@@ -2315,6 +2315,9 @@ pub struct Game<'a> {
     pub arm_opponent: std::sync::OnceLock<FormId>,
     /// Party mode's state (`crate::coop_party`): empty unless the lobby has it on.
     pub party: crate::coop_party::PartyState,
+    /// Shared faction standing (`crate::coop_standing`): off unless the host's lobby has it
+    /// on. Not saved.
+    pub coop_standing: crate::coop_standing::SharedStanding,
     /// A co-op replication guest's: the host's actors hostile to the players in the
     /// host's world (fighting one or ready to attack one), which this game's compass marks
     /// hostile as its own would be; this game runs none of the scripts that turned them.
@@ -3981,6 +3984,7 @@ impl<'a> Game<'a> {
             extra_games: false,
             arm_opponent: std::sync::OnceLock::new(),
             party: Default::default(),
+            coop_standing: Default::default(),
             coop_hostile: BTreeSet::new(),
             coop_verdicts: BTreeSet::new(),
             coop_deaths_taken_back: BTreeMap::new(),

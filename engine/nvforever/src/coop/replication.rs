@@ -75,6 +75,18 @@ const SUMMON_NEAR: f32 = 64.0;
 /// still reports the old one while it loads (`settled_guests`) [design].
 const SUMMON_SETTLE: f32 = 15.0;
 
+/// What the guests are told of shared faction standing (`Effect::Standing`,
+/// `fnv_game::coop_standing`): whether it is on, and the host's real reputations
+/// (infamy, fame) by reputation form; off, nothing.
+type Standing = (bool, Vec<(u32, [f32; 2])>);
+
+fn standing_of(g: &fnv_game::game::Game) -> Standing {
+    if !g.coop_standing.on {
+        return (false, Vec::new());
+    }
+    (true, g.standing_to_share().into_iter().map(|(rep, [infamy, fame])| (rep.0, [infamy as f32, fame as f32])).collect())
+}
+
 /// Whether two summons go to the same place.
 fn same_summon(a: &Effect, b: &Effect) -> bool {
     match (a, b) {
@@ -142,6 +154,8 @@ pub(super) struct Repl {
     games_sent: Option<bool>,
     /// The lobby settings last sent to the guests (`games::sync_lobby_settings`).
     lobby_sent: Option<Vec<(String, String)>>,
+    /// The shared faction standing last sent to the guests (`fnv_game::coop_standing`).
+    standing_sent: Option<Standing>,
     /// The host's: each guest's perks as its game last told them, until the guest's actor
     /// holds them (`fnv_game::Game::set_coop_perks`).
     perks_in: HashMap<u8, Vec<u32>>,
@@ -855,6 +869,15 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             info!("replication: the lobby settings go to the guests: {} row(s)", coop.lobby_rows.len());
             effects.push(Effect::Lobby { rows: coop.lobby_rows.clone() });
         }
+        // Shared faction standing: the host's real reputations, for the guests' Pip-Boys.
+        let standing = standing_of(g);
+        if r.standing_sent.as_ref() != Some(&standing) {
+            if r.standing_sent.as_ref().is_none_or(|(was, _)| *was != standing.0) {
+                info!("replication: shared faction standing goes to the guests: {}", if standing.0 { "on" } else { "off" });
+            }
+            effects.push(Effect::Standing { shared: standing.0, reps: standing.1.clone() });
+            r.standing_sent = Some(standing);
+        }
         // The body parts gone on the host.
         effects.append(&mut r.dismembered);
         if !effects.is_empty() {
@@ -935,6 +958,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                 r.rules_sent = None;
                 r.games_sent = None;
                 r.lobby_sent = None;
+                r.standing_sent = None;
                 if !r.anims_for.contains(&id) {
                     r.anims_for.push(id);
                 }
@@ -1345,6 +1369,13 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                                         info!("replication: the host's extra games: {}", if extra { "on" } else { "off" });
                                     }
                                     coop.host_extra = Some(extra);
+                                }
+                                Effect::Standing { shared, reps } => {
+                                    let heard: Option<std::collections::BTreeMap<FormId, [f64; 2]>> = shared.then(|| reps.iter().map(|&(rep, [infamy, fame])| (FormId(rep), [f64::from(infamy), f64::from(fame)])).collect());
+                                    if g.coop_standing.host_reputation.is_some() != heard.is_some() {
+                                        info!("replication: the host's faction standing: {}", if shared { "shared" } else { "this player's own" });
+                                    }
+                                    g.coop_standing.host_reputation = heard;
                                 }
                                 Effect::Lobby { rows } => {
                                     if coop.host_lobby.as_ref() != Some(&rows) {

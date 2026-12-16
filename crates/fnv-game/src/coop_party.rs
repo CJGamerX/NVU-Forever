@@ -597,7 +597,10 @@ impl Game<'_> {
                 }
             }
         }
-        for &(r, [infamy, fame]) in told.reps.iter().take(REPS_MAX) {
+        // Shared faction standing: the guest's talk reads the host's fame and infamy
+        // (`crate::coop_standing`), so its own are left out.
+        let reps = if self.coop_standing.on { &[][..] } else { &told.reps[..] };
+        for &(r, [infamy, fame]) in reps.iter().take(REPS_MAX) {
             if self.data.reputations.contains_key(&r) && infamy.is_finite() && fame.is_finite() {
                 t.reps.insert(r, [f64::from(infamy).clamp(0.0, REP_LIMIT), f64::from(fame).clamp(0.0, REP_LIMIT)]);
             }
