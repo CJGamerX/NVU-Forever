@@ -706,7 +706,7 @@ fn gather(
                         fnv_codemod::phase2c1::ObjectiveTarget::RefTarget(raw_ref) => {
                             let resolved = p2c.as_deref().map(|b| b.resolve_world_ref(raw_ref)).unwrap_or(raw_ref);
                             let graph = graph.get_or_insert_with(|| DoorGraph::build(sim.refs));
-                            quest_mark_at(&sim, loc, graph, &mut quest_door_cache.routes, FormId(resolved), false)
+                            quest_mark_at(&sim, &destroyed, loc, graph, &mut quest_door_cache.routes, FormId(resolved), false)
                                 .map(|(p, door)| (p, door.is_none().then_some(resolved).filter(|id| bodies.contains_key(id))))
                         }
                     };
