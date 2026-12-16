@@ -999,7 +999,7 @@ fn network_co_ops_save_fields_are_absent_solo_and_round_trip_when_set() {
     let mut g = game(&f);
     g.new_game();
     g.world.get(FormId::PLAYER_REF).unwrap();
-    let fields = ["\"character_id\"", "\"claims\"", "\"coop_presence\""];
+    let fields = ["\"character_id\"", "\"claims\"", "\"coop_presence\"", "\"coop_places\""];
     let solo = g.snapshot();
     let text = serde_json::to_string(&solo).unwrap();
     assert!(fields.iter().all(|f| !text.contains(f)), "a solo save");
@@ -1013,6 +1013,8 @@ fn network_co_ops_save_fields_are_absent_solo_and_round_trip_when_set() {
     g.player.claims.stages.entry(FormId(QUEST)).or_default().push(ClaimedStage { stage: 10, line: None });
     g.player.claims.markers.insert(FormId(0x0000_1234));
     g.coop_presence.stages.entry(FormId(QUEST)).or_default().entry(10).or_default().insert(id);
+    let place = fnv_game::coop_joint::SavedPlace { interior: true, cell: 0x0010_4C2B, feet: [10.5, -20.0, 30.0], yaw: 1.5 };
+    assert!(g.coop_places.remember(id, place));
     let s = g.snapshot();
     let text = serde_json::to_string(&s).unwrap();
     assert!(fields.iter().all(|f| text.contains(f)));
@@ -1023,6 +1025,7 @@ fn network_co_ops_save_fields_are_absent_solo_and_round_trip_when_set() {
     assert_eq!(h.player.character_id, id);
     assert_eq!(h.player.claims, g.player.claims);
     assert!(h.coop_presence.was_there(FormId(QUEST), 10, id));
+    assert_eq!(h.coop_places.get(id), Some(place), "the host's save keeps where the character was");
 }
 
 /// A co-op guest's save: its own game as it was when it joined, with the

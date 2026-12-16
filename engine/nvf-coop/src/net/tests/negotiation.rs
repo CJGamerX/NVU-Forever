@@ -43,6 +43,59 @@ fn mixed_builds_share_state_and_only_send_negotiated_voice() {
 }
 
 #[test]
+fn guest_place_requires_matching_builds() {
+    for missing_on_host in [false, true] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        let offer = if missing_on_host { &mut host.offer } else { &mut guest.offer };
+        offer.without_guest_place();
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.take_events(), [Event::Incompatible(Mismatch::Required(features::GUEST_PLACE))]);
+        assert!(host.peers.is_empty());
+    }
+}
+
+#[test]
+fn spawn_only_travels_from_the_host_with_guest_place_selected() {
+    use crate::progress::Progress;
+    for selected in [true, false] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if !selected {
+            host.offer.without_guest_place();
+            guest.offer.without_guest_place();
+        }
+        let mut clock = Instant::now();
+        guest.tick(clock);
+        host.tick(clock);
+        guest.tick(clock);
+        assert_eq!(guest.id(), Some(1));
+        assert_eq!(host.supports(addr(2), features::GUEST_PLACE), selected);
+        assert_eq!(guest.supports(addr(1), features::GUEST_PLACE), selected);
+        let spawn = Progress::Spawn { found: false, interior: false, cell: 0, feet: [0.0; 3], yaw: 0.0 };
+        let item = Progress::For { to: 1, what: Box::new(spawn) }.encode();
+        assert!(!guest.send_reliable(None, item.clone()));
+        assert!(host.send_reliable(Some(1), item.clone()));
+        assert_eq!(host.peers[0].rel.pending(), usize::from(selected));
+        if !selected {
+            // [design] An unsolicited Spawn must not block the next reliable item.
+            assert!(host.peers[0].rel.push(item.clone()));
+        }
+        let next = Progress::Save { stamp: 1, kind: Progress::AUTO }.encode();
+        assert!(host.send_reliable(Some(1), next.clone()));
+        let seen = run(&mut [&mut host, &mut guest], &mut clock, Duration::from_millis(10), |seen| {
+            seen[1].iter().any(|e| matches!(e, Event::Reliable { item, .. } if item == &next))
+        });
+        assert_eq!(seen[1].contains(&Event::Reliable { id: 0, item }), selected);
+    }
+}
+
+#[test]
 fn incompatible_rules_and_cores_never_allocate_a_slot() {
     for (side, reason) in [(0, Mismatch::Required(100001)), (1, Mismatch::Required(100001)), (1, Mismatch::Core)] {
         let hub = Hub::new();

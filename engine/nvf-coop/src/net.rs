@@ -1325,14 +1325,18 @@ impl Session {
     /// ([`Event::RelReset`]).
     #[must_use = "a full stream refuses the item"]
     pub fn send_reliable(&mut self, to: Option<u8>, item: Vec<u8>) -> bool {
+        let spawn = crate::progress::is_spawn(&item);
         if self.is_host() {
             let mut all = true;
             for p in self.peers.iter_mut().filter(|p| to.is_none_or(|t| t == p.id)) {
+                if spawn && !p.agreed.as_ref().is_some_and(|a| a.has(features::GUEST_PLACE)) {
+                    continue;
+                }
                 all &= p.rel.push(item.clone());
             }
             all
         } else {
-            self.rel.push(item)
+            !spawn && self.rel.push(item)
         }
     }
 
@@ -2465,6 +2469,9 @@ impl Session {
                     }
                 }
                 for item in self.rel.receive_at(frame, now) {
+                    if crate::progress::is_spawn(&item) && !self.supports(from, features::GUEST_PLACE) {
+                        continue;
+                    }
                     self.push_event(Event::Reliable { id: 0, item });
                 }
             }
@@ -2751,6 +2758,11 @@ impl Link {
     /// [`Session::bad_messages`].
     pub fn bad_messages(&self, id: u8) -> u64 {
         self.with(|s| s.bad_messages(id))
+    }
+
+    /// [design] A guest waits for a place only when the host selected it.
+    pub fn guest_place_selected(&self) -> bool {
+        self.with(|s| s.host_agreement.as_ref().is_some_and(|a| a.has(features::GUEST_PLACE)))
     }
 
     /// [`Session::send_reliable`].

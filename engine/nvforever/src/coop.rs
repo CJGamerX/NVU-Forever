@@ -182,6 +182,7 @@ pub(crate) mod checks;
 mod codemod_sync;
 mod far_combat;
 pub(crate) mod leave;
+mod places;
 mod progress;
 mod rejoin;
 mod replication;
@@ -1184,6 +1185,7 @@ impl Coop {
             match Link::new(Session::join_on(Box::new(transport), Box::new(secret), &[addr], 0, &self.name, net::new_token())) {
                 Ok(link) => {
                     info!("co-op: joining the lobby on this PC at {addr} (split screen)");
+                    self.progress.places.reset_guest();
                     self.link = Some(link);
                     self.control = None;
                     self.joining = Joining::Finding;
@@ -1197,6 +1199,7 @@ impl Coop {
         match connect::guest_link(at, &self.name, &self.join_password) {
             Ok((link, control)) => {
                 self.joined_code = Some(at.to_string());
+                self.progress.places.reset_guest();
                 self.link = Some(link);
                 self.control = Some(control);
                 self.joining = Joining::Finding;
@@ -2818,9 +2821,13 @@ fn take_events(
             // For `replication::replicate`; a stream started again also sends the host's
             // progress views again from the start.
             e @ (Event::Reliable { .. } | Event::RelReset { .. } | Event::Actors { .. }) => {
-                if let Event::RelReset { id } = e {
+                if let Event::RelReset { id } = &e {
                     coop.progress.views.again();
-                    coop.codemod.rel_resets.push(id);
+                    coop.codemod.rel_resets.push(*id);
+                    // A guest's game started again in its slot: its place waits (places.rs).
+                    if is_host {
+                        coop.progress.places.started_again(*id);
+                    }
                 }
                 coop.repl.inbox.push(e)
             }
