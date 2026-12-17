@@ -102,7 +102,7 @@
 //! followed by the cells still pending and the time since the footprint was placed or moved.
 
 use crate::world::{bevy_to_game, Streamer, WorldData};
-use bevy::asset::{AssetId, RenderAssetUsages};
+use bevy::asset::{AssetId, RenderAssetUsages, StrongHandle};
 use bevy::image::ImageSampler;
 use bevy::light::CascadeShadowConfig;
 use bevy::math::Affine3A;
@@ -122,7 +122,7 @@ use fnv_world::land::{load_land, LandParts, SIDE as LAND_SIDE, SPACING};
 use fnv_world::{cell_of, WorldIndex, CELL_SIZE};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
 /// World units per texel [engineering choice: two LAND vertex steps, 16 texels a cell].
@@ -599,6 +599,8 @@ impl HeightGrid {
             if !matches!(st, CellState::Loaded | CellState::Upgrading) {
                 continue;
             }
+            // Assumes a loaded cell has no invalid texel (a tile is applied whole), where
+            // `height_stats` counts them one by one.
             valid_texels += cell_texels;
             let cs = self.cell_stats[slot];
             let (clo, chi) = if !self.raised[slot] {
@@ -2530,7 +2532,25 @@ struct HeightUpload {
     side: u32,
     version: u64,
     payload: UploadPayload,
-    attempts: u8,
+    owner: ImageOwner,
+}
+
+/// Whether the main world still holds an upload's image. It keeps no image alive itself.
+#[derive(Clone, Debug)]
+struct ImageOwner(Option<Weak<StrongHandle>>);
+
+impl ImageOwner {
+    fn of(handle: &Handle<Image>) -> Self {
+        match handle {
+            Handle::Strong(strong) => Self(Some(Arc::downgrade(strong))),
+            Handle::Uuid(..) => Self(None),
+        }
+    }
+
+    /// False once every handle is gone: the map was cleared, or published into a new image.
+    fn holds_image(&self) -> bool {
+        self.0.as_ref().is_none_or(|w| w.strong_count() > 0)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2596,6 +2616,18 @@ pub(crate) struct MipPipeline {
     chains: HashMap<AssetId<Image>, MipChain>,
 }
 
+impl MipPipeline {
+    /// Take the uploads whose GPU image is `prepared`, in order. The others stay pending for as
+    /// long as the main world holds their image, however many frames that takes: `publish` has
+    /// already marked its grid published, so a dropped full upload would leave mip 0 empty until
+    /// the next recentre.
+    fn take_prepared(&mut self, prepared: impl Fn(AssetId<Image>) -> bool) -> Vec<HeightUpload> {
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending).into_iter().partition(|u| prepared(u.image));
+        self.pending = waiting.into_iter().filter(|u| u.owner.holds_image()).collect();
+        ready
+    }
+}
+
 const MIP_WORKGROUP: u32 = 8;
 
 fn mip_layout_descriptor() -> BindGroupLayoutDescriptor {
@@ -2649,17 +2681,9 @@ pub(crate) fn update_heightfield_mips(
         });
     }
 
-    // Apply mip-0 uploads whose GpuImage is prepared; retry up to 2 frames if not ready yet
-    // (dropping uploads for images that were cleared/dropped on the main world).
-    let pending = std::mem::take(&mut pipe.pending);
-    for mut u in pending {
-        let Some(gpu) = gpu_images.get(u.image) else {
-            u.attempts += 1;
-            if u.attempts <= 2 {
-                pipe.pending.push(u);
-            }
-            continue;
-        };
+    // Apply mip-0 uploads whose GpuImage is prepared; the others wait for theirs.
+    for u in pipe.take_prepared(|id| gpu_images.get(id).is_some()) {
+        let Some(gpu) = gpu_images.get(u.image) else { continue };
         if gpu.texture.width() != u.side
             || gpu.texture.height() != u.side
             || gpu.texture.format() != IMAGE_FORMAT
@@ -3070,7 +3094,7 @@ fn publish(
                 UploadPayload::Patches { per_cell: g.per_cell as u32, patches }
             }
         };
-        uploads.push(HeightUpload { image: handle.id(), side: side as u32, version: field.version, payload, attempts: 0 });
+        uploads.push(HeightUpload { image: handle.id(), side: side as u32, version: field.version, payload, owner: ImageOwner::of(handle) });
     }
     let cells = g.cells();
     g.mark_published();
@@ -4816,5 +4840,37 @@ mod tests {
         assert!(mip_state.is_ready(first_handle.id(), 2));
         assert!(!mip_state.is_ready(first_handle.id(), 3), "newer version waits");
     }
-}
 
+    /// A GPU image that comes late (pipelined rendering, a busy first frame) must not cost the map
+    /// its full mip 0: later publications send only patches.
+    #[test]
+    fn an_upload_waits_for_its_gpu_image_and_goes_with_the_map() {
+        let mut images = Assets::<Image>::default();
+        let mut handle = images.add(uninit_heightfield_image(SIDE, max_mip_level(SIDE) + 1));
+        let upload = |h: &Handle<Image>, version, payload| HeightUpload { image: h.id(), side: SIDE as u32, version, payload, owner: ImageOwner::of(h) };
+        let patch = || UploadPayload::Patches { per_cell: 1, patches: Vec::new() };
+        let mut pipe = MipPipeline::default();
+        pipe.pending.push(upload(&handle, 1, UploadPayload::Full(Vec::new())));
+        for frame in 0..10u64 {
+            assert!(pipe.take_prepared(|_| false).is_empty());
+            assert!(matches!(pipe.pending[0].payload, UploadPayload::Full(_)), "the full upload still waits after frame {frame}");
+            pipe.pending.push(upload(&handle, frame + 2, patch()));
+        }
+
+        // The image arrives: everything goes out, the full upload first, the patches in order.
+        let ready = pipe.take_prepared(|id| id == handle.id());
+        assert!(matches!(ready[0].payload, UploadPayload::Full(_)));
+        assert_eq!(ready.iter().map(|u| u.version).collect::<Vec<_>>(), (1..=11).collect::<Vec<_>>());
+        assert!(pipe.pending.is_empty());
+
+        // The main world replaces its image before the GPU had it: only the new one's upload stays.
+        pipe.pending.push(upload(&handle, 12, UploadPayload::Full(Vec::new())));
+        handle = images.add(uninit_heightfield_image(SIDE, max_mip_level(SIDE) + 1));
+        pipe.pending.push(upload(&handle, 13, UploadPayload::Full(Vec::new())));
+        assert!(pipe.take_prepared(|_| false).is_empty());
+        assert_eq!(pipe.pending.iter().map(|u| u.version).collect::<Vec<_>>(), [13]);
+        drop(handle);
+        assert!(pipe.take_prepared(|_| false).is_empty());
+        assert!(pipe.pending.is_empty(), "a cleared map's upload is let go");
+    }
+}
