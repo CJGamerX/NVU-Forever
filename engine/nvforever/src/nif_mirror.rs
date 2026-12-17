@@ -35,13 +35,7 @@ impl Plugin for NifMirrorPlugin {
         crate::nif_attachments::install(app);
         nvf_play::visual_root_cache::install(app);
         app.configure_sets(PostUpdate, MirrorSystems.before(BoneOverrideSystems::Record));
-        app.add_systems(
-            Update,
-            enable_separate_player_models
-                .in_set(nvf_play::PlaySet::Scripts)
-                .after(nvf_play::ScriptStep::Keys)
-                .before(nvf_play::ScriptStep::Run),
-        );
+        app.add_systems(Startup, enable_separate_player_models);
         app.add_systems(
             PostUpdate,
             (
@@ -57,10 +51,7 @@ impl Plugin for NifMirrorPlugin {
     }
 }
 
-/// Enable separate 1st/3rd-person player scene trees before `ScriptStep::Run` on every
-/// frame (including while `ScriptState::rt` is still `None` during startup / `--load` so
-/// `run_scripts` applies it to the newly created `Runtime` before `restore_save`,
-/// `Moment::Restart`, `files_wait` (#7900), and `Moment::Load` run) [design].
+/// Record the host setting before the first Update initializes or restores the runtime.
 fn enable_separate_player_models(script: Option<ResMut<ScriptState>>) {
     if let Some(mut script) = script {
         script.set_separate_player_models();
@@ -150,7 +141,7 @@ struct WatchedDrawn {
     stamp: Option<u64>,
     /// The watched references.
     seen: HashSet<u32>,
-    /// VisualRootCache::refs_revision when isual was taken.
+    /// VisualRootCache::refs_revision when visual was taken.
     cache_revision: Option<u64>,
     /// The watched references with a marked entity.
     visual: Vec<u32>,
@@ -2714,12 +2705,12 @@ mod tests {
         state.rt = None;
         assert!(!state.separate_player_models_enabled());
 
-        let mut world = World::new();
-        world.insert_resource(state);
-        world.run_system_once(enable_separate_player_models).unwrap();
+        let mut app = App::new();
+        app.insert_resource(state).add_plugins(NifMirrorPlugin);
+        app.world_mut().run_schedule(Startup);
 
         assert!(
-            world.resource::<ScriptState>().separate_player_models_enabled(),
+            app.world().resource::<ScriptState>().separate_player_models_enabled(),
             "NifMirrorPlugin::enable_separate_player_models must record separate player models even while ScriptState::rt is None"
         );
     }
