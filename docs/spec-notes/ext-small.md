@@ -13,7 +13,7 @@ game except AnhNVSE (`GetCameraFOV` below), so nothing else here is `[observed]`
 | Function | NVForever |
 |---|---|
 | ArrayToString `array` | PrintVar's text of the array (`[1, 2]`, a map's `key: value`) [documented: "Returns the specified array variable as a string"; decision: the form, the page shows none]; "" for no array [hypothesis] |
-| GetCameraFOV `1stPerson` | the last SetCameraFOV's value, else the one the player set on the settings page (Field of view, Viewmodel field of view; `--fov`, `--viewmodel-fov`), which the engine tells the game state at start and after each change [decision: it stands for the original's INI values, which its FOV setting writes], else the INI's fDefaultWorldFOV / fDefault1stPersonFOV ([Display]), else 75 / 55 [documented: "Returns the FOV value for the camera"; observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730) + JohnnyGuitarNVSE 528 + AnhNVSE 131, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated staging copy, read-only, `w6d13_24_camera_fov_set_get_playercamfov_and_packed_fov_stub` (`tools/capture/nvse/catalogs/wave6d13_ui_controls_camera_anim.json`): `init(75.0,55.0,jg=75.0/55.0/55.0)\|90(90.0,60.0,jg=90.0/60.0)\|hi(160.0,160.0)\|neg(0.25,75.0)\|def(75.0,75.0)\|pk=-1.0` — initial world/1st-person FOV are `75.0`/`55.0`, `SetCameraFOV 90 60` round-trips through `GetCameraFOV` and `GetPlayerCamFOV`, high values clamp to `160.0`, and negative world FOV clamps to `0.25`; no DLL or source consulted] |
+| GetCameraFOV `1stPerson` | the last SetCameraFOV's value, else the runtime `SetNumericINISetting` override on `fDefaultWorldFOV:Display` / `fDefault1stPersonFOV:Display` [hypothesis: `SetNumericINISetting` on these keys updates live camera FOV immediately; 20–150 clamp is [design]], else the one the player set on the settings page (Field of view, Viewmodel field of view; `--fov`, `--viewmodel-fov`), which the engine tells the game state at start and after each change [decision: it stands for the original's INI values, which its FOV setting writes], else the INI's fDefaultWorldFOV / fDefault1stPersonFOV ([Display]), else 75 / 55 [documented: "Returns the FOV value for the camera"; observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730) + JohnnyGuitarNVSE 528 + AnhNVSE 131, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated staging copy, read-only, `w6d13_24_camera_fov_set_get_playercamfov_and_packed_fov_stub` (`tools/capture/nvse/catalogs/wave6d13_ui_controls_camera_anim.json`): `init(75.0,55.0,jg=75.0/55.0/55.0)\|90(90.0,60.0,jg=90.0/60.0)\|hi(160.0,160.0)\|neg(0.25,75.0)\|def(75.0,75.0)\|pk=-1.0` — initial world/1st-person FOV are `75.0`/`55.0`, `SetCameraFOV 90 60` round-trips through `GetCameraFOV` and `GetPlayerCamFOV`, high values clamp to `160.0`, and negative world FOV clamps to `0.25`; no DLL or source consulted] |
 | UpdateTubeMesh (QuitMeshinWithMeAndUpdateAlready) | 0 [decision: NVForever builds no tube mesh] |
 | NX_GetQVEVFL | 0 [decision: the page gives no arguments and leaves its use to an outside tutorial] |
 
@@ -34,7 +34,7 @@ game except AnhNVSE (`GetCameraFOV` below), so nothing else here is `[observed]`
 | Function | NVForever |
 |---|---|
 | Sandbox | 0 [documented: "This is NOT a function"; it is in the catalogue as a page] |
-| ShowBookMenu `[showTake] [book]` | on a reference, `Activate player` [documented: "behaves similarly to 'bookref.activate player'"; decision: no Take choice, the engine's book screen has none] |
+| ShowBookMenu `[showTake] [book]` | opens standalone `BookMenu` (1026) (`Game::show_book_menu`) for a placed `BOOK` reference subject or an explicit `BOOK` base/reference argument (`showTake != 0` enables Take on a live placed reference whose `BOOK` `DATA` flags do not set "Can't be Taken") [documented: GECK wiki `ShowBookMenu`, "behaves similarly to 'bookref.activate player'", and `schemas/script/functions.json` (`calling_reference: bookReference`, params `showTakeButton`, `book`, `returns: void`); design: returns `1` when `BookMenu` opens and `0` otherwise, defaults `showTake` to `1` when a placed reference is resolved and `0` for a bare base form, and also accepts a `BOOK` reference in arg 0; Taking transfers the placed reference to `PlayerREF` via default activation without re-triggering `OnActivate` or prematurely granting skill points] |
 | GetButcherPeteVersion | 0 [documented: "if the mod isn't installed it will simply return 0"] |
 | GetLockedAlt | a terminal: 0 open (no lock data, a script unlocked it, hacked), 2 locked out (a failed hack, a Requires Key level), else 1; anything else as GetLocked [documented: the table; hypothesis: the password note is not checked] |
 | GetQuestFailedAlt `quest` | GetQuestFailed [documented] |
@@ -47,6 +47,11 @@ game except AnhNVSE (`GetCameraFOV` below), so nothing else here is `[observed]`
 | ToggleContainerMenuItemTransfer, ToggleItemQuantitySuffix `state`; ToggleMuzzleFlashLights `[state]` | kept (1 off); the last switches without a state [documented; hypothesis: 1 means off; follow-up: the engine's menus and lights do not read them] |
 | GetGameHotReloaded, ToGECK | 0 [decision: NVForever does not hot-reload scripts and has no GECK beside it] |
 | GetOCSettings / SetOCSettings `trait [value]` | what SetOCSettings put (traits 1-12), else 0 [decision: Overcharge's files are not read] |
+| GetSmoothIronsightsValue / SetSmoothIronsightsValue `index [value]` (`GSIV` / `SSIV`) | session-only in-memory map keyed by non-negative integer index, defaulting to `0.0` when unset; setter returns `1`, or `0` on invalid indices or non-finite values without mutating state [observed: `SetSmoothIronsightsValue` (`index value`) and alias `GSIV` (`index`) from plain-text NVSE UDFs read directly as UTF-8 text — Animated Location Discovery v1.7 (Nexus Mods `#94822`, `<https://www.nexusmods.com/newvegas/mods/94822>`, `NVSE\user_defined_functions\ALD\PlayAnim.gek`) and Animated Moments v1.3.3 (Nexus Mods `#92752`, `<https://www.nexusmods.com/newvegas/mods/92752>`, `NVSE\user_defined_functions\AnimatedMoments\PlayAnim.gek`); plain-text `.gek` UDFs only (no compiled `SCDA` opcode matching used, `command_opcodes.json` unchanged, no script lines copied, and no plugin DLL or source was consulted); hypothesis: symmetric full getter name `GetSmoothIronsightsValue` and short setter alias `SSIV` (neither is invoked in those two UDFs); design: session-only in-memory map, `0.0` default when unset, and setter returning `1` (NVForever's own session-only shim; #6753)] |
+| PN_GetProjectileExplosion `projectile` | Returns the projectile's explosion or a null form. See [Project Nevada](#project-nevada). |
+| PN_GetExplosionDamage / PN_GetExplosionForce `explosion`, PN_SetExplosionForce `force explosion` | Share explosion traits 1 and 0 with JIP. The setter returns zero. |
+| PN_ListClear `formList`, PN_SetConditionDamagePenalty `multiplier` | Clear a list or set the penalty within [0, 1]. Both return zero. |
+| NVRGetSetting / NVRSetSetting / NVRSetSettingS `section key [value]` | session-only case-insensitive in-memory store (`0.0` / `""` when unset; setters return `1`, or `0` on empty section/key or non-finite float) [observed: command names (`NVRGetSetting`, `NVRSetSetting`, `NVRSetSettingS`) and `section key [value]` argument forms from `SCTX` (script source text) of `Cartographer.esp` `SCPT` `CRTNVRSwapper` (`0x0100A533`) in Cartographer v1.2.1 (Nexus Mods `#88451`, `<https://www.nexusmods.com/newvegas/mods/88451>`), read via `fnvtool esm decode --schema schemas/fnv --edid CRTNVRSwapper Cartographer.esp`; no script lines copied and New Vegas Reloaded's DLL and source were not consulted; session-only in-memory storage, `0.0` / `""` default when unset, and setter returning `1` (with `IsPluginInstalled "NewVegasReloaded"` and `GetCommandOpcode` staying `0`) are [design] (NVForever's own fallback shim, not claiming NVR parity; #6754)] |
 | GetOCWeaponConfig | 0 [decision: the same] |
 | GetOCWeaponState / SetOCWeaponState `weapon trait [value]` | by actor, weapon and trait (1-19); the setter returns the value [hypothesis] |
 | CreateOCLightClone `light actor` | a TempCloneForm copy of the light [documented: "Returns with the cloned light form"; decision: its colour stays, no Overcharge heat is kept] |
@@ -71,6 +76,78 @@ form leaves the previous form alone. [hypothesis] The previous form remains avai
 The named and runtime-compiled calls share this behavior. The original command
 opcode, the settled return, and weather progression during interior visits are
 open in observer check `5483-climate-control-weather`.
+
+### Project Nevada
+
+[observed] 2026-12-13, FalloutNV.exe 1.4.0.525 (040020D0), xNVSE 6.4.9,
+JIP LN NVSE 57.30, Project Nevada NVSE 2.5 (pn_nvse.dll, plugin version 2),
+10 official base masters. One isolated boot ran all five probes from
+`tools/capture/nvse/catalogs/wave_pn_nvse_probes.json` via
+Main Menu (MenuMode 1013) -> CenterOnCell GSDocMitchellHouse.
+Only public script calls and console output supplied the observations.
+No binary, DLL or source was consulted. The plugin ran as an opaque dependency.
+
+[observed]
+
+```text
+PROBE|wpn_01_opcodes_and_plugin|op(pe=8485,ed=8486,ef=8487,sf=8489,lc=8490,cd=8492)|pl(l=1,u=1,vl=2,vu=2)
+```
+
+In order, the opcodes identify the projectile getter, damage getter, force
+getter, force setter, list clear and penalty setter. Both spellings of the
+plugin name reported version 2.
+
+[observed]
+
+```text
+PROBE|wpn_02_pn_getprojectileexplosion|eq(0=00000000:00000000,1=0007078B:0007078B,2=000001F5:000001F5,clr=000001F5,orig=00000000)|edge(bad=11,nul=11,ref=10)
+```
+
+The PN and JIP projectile getters agreed on the clone. Passing null to the
+JIP setter left the second explosion in place. The original stayed empty.
+The two 11s encode a null result for Caps and null (10 plus the zero test).
+
+[observed]
+
+```text
+PROBE|wpn_03_pn_explosion_damage_and_force|dmg(pn=100.00,jip=100.00,after=123.50)|frc0(pn=250.00,jip=250.00,orig=250.00)|set(r1=0.00,pn1=175.50,j1=175.50,rz=0.00,pnz=0.00,rn=0.00,pnn=-25.00,jn=-25.00)|edge(bad=100.00,ref=1000.00)
+```
+
+JIP trait 1 writes changed PN damage. Force writes returned zero and kept
+positive, zero and negative values. The Caps helper adds all three numeric
+results to 100. Its unchanged sum is consistent with zero for each call.
+The console rejected base-object dot calls for the projectile getter and
+both force commands. The reference markers encode helper completion, not
+successful calls. [design] Require explicit forms and store finite f32 force.
+
+[observed]
+
+```text
+PROBE|wpn_04_pn_listclear|emp(n0=0,r=0,n1=0)|pop(n2=2,r=0,n3=0)|van(n0=2,r=0,n1=0,rest=2)|edge(nul=10)
+```
+
+The empty and populated 020427 list and vanilla 020428 ended empty.
+The probe restored both vanilla entries. The null marker adds 10 to the
+return value. [design] Guard with `resolve_base_of_sig(..., b"FLST")` and
+return zero on other forms. An earlier isolated Caps call crashed FalloutNV.exe,
+so this catalog excludes that call.
+
+[observed]
+
+```text
+PROBE|wpn_05_pn_setconditiondamagepenalty|orig(j=0.6700,pn=0.6700)|base(22.00,22.00,18.31,14.63,11.68)|p02a(r=0.00,pn=0.2000,j=0.6700,d=14.63)|pneg(r=0.00,pn=0.2000,j=0.6700,d=14.63)|p02b(r=0.00,pn=0.2000,j=0.6700,d=14.63)|phi(r=0.00,pn=0.2000,j=0.6700,d=14.63)|p0(r=0.00,pn=0.0000,j=0.6700,d=14.63)|p1(r=0.00,pn=1.0000,j=0.6700,d=14.63)|rest(r=0.00,pn=0.6700,j=0.6700,d=14.63)
+```
+
+[observed] After separate 0.20 writes, -0.5 and 2.0 each left PN at 0.20.
+Both endpoints were accepted. PN_GetConditionDamagePenalty showed a separate
+value while JIP GetConditionDamagePenalty and calculated damage at 25%
+condition stayed fixed. The probe restored the original PN value.
+
+[documented] Project Nevada v2.5, `readme - Project Nevada.txt`, lines 137
+and 1199–1205, describes the configurable condition damage penalty.
+[design] NVForever applies the last accepted PN or JIP setter to gameplay.
+JIP readback and its calculated damage queries retain the JIP value.
+Only the six commands above are shimmed. The PN getter is a probe control.
 
 ### Live inventory settings
 
@@ -139,8 +216,9 @@ conflicting INI, unknown/string/malformed fallback, current changes and restore
 rebinding; actual ammunition totals across parent, child and Hardcore-mode choices;
 actual Pip-Boy stack weight/value; and settings/startup/restored caches through
 the existing handoff. The opt-in selector requires a dedicated
-`NVF_STEWIE_PROFILE_HOME`, `--ignored` and `--test-threads=1`; skipping it supplies
-no validation evidence.
+`NVF_STEWIE_PROFILE_HOME`, `--ignored` and `--test-threads=1`; since #7904 the ordinary
+control `stewie_profile_controls_run_each_in_a_fresh_process` runs it that way in a
+process of its own on every test run.
 
 [implementation evidence: head `68a9c978`, 2026-11-17] The
 [natural hosted run](https://github.com/LootJunkieAzza/NVForever/actions/runs/44155882635)

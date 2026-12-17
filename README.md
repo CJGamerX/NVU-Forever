@@ -15,11 +15,24 @@ Microsoft or Obsidian Entertainment. See [LEGAL.md](LEGAL.md).
 3. Run `nvforever.exe` (or `./nvforever.sh` on Linux) and point it at your game folder
    when asked.
 
+The Windows programs are not code-signed yet, so the first start may bring up SmartScreen's
+**Windows protected your PC** with an unknown publisher. That is about the missing
+signature, not a detection. Download only from the releases page above and, if you want to
+be sure, compare the archive's checksum with `SHA256SUMS.txt` on the same release
+(`Get-FileHash` in PowerShell). If they match, open the prompt's details and choose to run
+the program.
+
 NVForever never writes into the game folder. Its settings, saves and logs live in
-`Documents\My Games\NVForever`.
+`Documents\My Games\NVForever`. To keep them elsewhere (another drive, or out of a
+OneDrive-synced Documents), use **Home folder → Change…** on the launcher's Game folder
+page: it copies your settings, load order, saves and mods to the new folder (or starts
+empty there) and leaves the old folder as it was.
 
 Optional: NVIDIA DLSS upscaling on an RTX graphics card (Windows), with files downloaded
 from NVIDIA: see [docs/dlss.md](docs/dlss.md).
+
+Optional: the launcher's look, from its built-in themes to your own colours: see
+[docs/launcher-themes.md](docs/launcher-themes.md).
 
 ## Mods
 
@@ -27,6 +40,7 @@ from NVIDIA: see [docs/dlss.md](docs/dlss.md).
   **Run**, then **<Edit…>**) and start it from there. It loads the plugins ticked in MO2,
   in MO2's order, and the game folder MO2 manages. See
   [docs/mod-organizer-2.md](docs/mod-organizer-2.md). `--mo2` only reads that instance.
+  Started from MO2, NVForever leaves out the launcher's own mods folder.
 - **Without a mod manager:** put the mod in the game's `Data` folder, then turn its plugin
   on in `Documents\My Games\NVForever\plugins.txt` with a `*` in front of its line. The
   order of the lines is the load order. NVForever keeps its own list, so the original
@@ -80,7 +94,10 @@ used. Reading another program's instance with `--mo2` stays read-only.
 You can still drop an archive onto the Mods page. **Quick Install** opens.
 OK uses the archive as it is. Manual lists the files, and `<data>` is the
 folder that becomes the mod. Nothing is copied until OK, and it is not copied
-into Data.
+into Data. The install runs in the background with a progress bar and a **Stop**
+button; the rest of the Mods page and Play wait until it ends. After an install, a copy of the archive (or of a single file installed by
+itself, such as a plugin) is kept in the launcher's `downloads` folder (the **Downloads**
+tab). **Saves** is a tab on the right of the Mods page.
 
 Script extenders (xNVSE, JIP LN, JohnnyGuitar and several smaller ones) are built into the
 engine: their script functions run without the plugin `.dll` files, which NVForever never

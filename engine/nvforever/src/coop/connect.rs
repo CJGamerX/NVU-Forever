@@ -11,10 +11,15 @@
 //! key, the same code (an online code taken back from the service with the lobby's
 //! secret, `host_again`) and the same choices when matchmaking state survives the restart,
 //! so the guests' sessions start again (`nvf_coop::noise`, a host started again) [design].
+//! Before it goes, the old run tells its guests it is loading a save (`Link::hand_over`,
+//! `nvf_coop::net::Msg::Restarting`): each guest's corner says so, it waits for the new
+//! run, and once welcomed back it is taken beside the host again (`super::rejoin`) (#5908).
 //!
 //! Log: `co-op: hosting on UDP port <p> (encrypted; this game's key <fp>)`, `co-op: lobby
 //! code <code> ...`, `co-op: joining ...`, `co-op: online: <note>`, `co-op: <name> asks to
 //! join ...`, `co-op: a load restarts the game: the lobby goes with it (port <p>)`, `co-op:
+//! the guests are told the host is loading a save`, `co-op: the lobby the load handed over
+//! could not be opened again: <why>`, `co-op:
 //! the online lobby <code> again, through <service>`, and the online checks' own `co-op
 //! connect: ...` line (`nvf_coop::online`).
 
@@ -74,13 +79,21 @@ pub const TITLE_ENV: &str = "NVF_COOP_TITLE";
 pub const PASSWORD_ENV: &str = "NVF_COOP_PASSWORD";
 
 /// The load order's hash, given to the matchmaking service by a host and compared by a guest
-/// before it connects (`nvf_coop::online`), and how many plugins it has (the browser's
-/// listing shows the count).
-static LOAD_ORDER: std::sync::OnceLock<(String, u32)> = std::sync::OnceLock::new();
+/// before it connects (`nvf_coop::online`), how many plugins it has (the browser's listing
+/// shows the count), and this game's store edition: both without the record-less store files
+/// at its end (`super::edition`, #8026).
+static LOAD_ORDER: std::sync::OnceLock<(String, u32, String)> = std::sync::OnceLock::new();
 
 /// Note the load order (main.rs, once the plugins are opened).
-pub fn set_load_order(plugins: &[String]) {
-    let _ = LOAD_ORDER.set((load_order_hash(plugins), plugins.len() as u32));
+pub fn set_load_order(plugins: &[super::edition::LoadOrderEntry]) {
+    let c = super::edition::compared(plugins);
+    for f in &c.left_out {
+        info!("co-op: {f} is a store edition's own file with no records: left out of the load-order check (edition {})", c.edition);
+    }
+    for f in &c.kept {
+        info!("co-op: {f} is a store edition's own file, but plugins load after it (their form IDs follow its slot): kept in the load-order check");
+    }
+    let _ = LOAD_ORDER.set((load_order_hash(&c.plugins), c.plugins.len() as u32, c.edition));
 }
 
 /// FNV-1a (64-bit) of the plugins' names, lower case, one per line, in order, in hex: the same
@@ -96,12 +109,17 @@ fn load_order_hash(plugins: &[String]) -> String {
 
 /// This game's load order hash (empty before the plugins are opened).
 pub(super) fn load_order() -> String {
-    LOAD_ORDER.get().map(|(h, _)| h.clone()).unwrap_or_default()
+    LOAD_ORDER.get().map(|(h, _, _)| h.clone()).unwrap_or_default()
 }
 
 /// How many plugins this game's load order has.
 pub(super) fn plugin_count() -> u32 {
-    LOAD_ORDER.get().map_or(0, |(_, n)| *n)
+    LOAD_ORDER.get().map_or(0, |(_, n, _)| *n)
+}
+
+/// This game's store edition (`super::edition`; `""` for none of the store files).
+pub(super) fn edition() -> String {
+    LOAD_ORDER.get().map(|(_, _, e)| e.clone()).unwrap_or_default()
 }
 
 /// A host's choices from the environment: a lobby a load restarted, or a scripted run.
@@ -111,6 +129,20 @@ pub(super) fn options_from_env() -> HostOptions {
 
 fn options_from(env: impl Fn(&str) -> Option<String>) -> HostOptions {
     HostOptions { public: env(PUBLIC_ENV).is_some_and(|v| v.trim() == "1"), title: env(TITLE_ENV).unwrap_or_default(), password: env(PASSWORD_ENV).unwrap_or_default() }
+}
+
+/// The scripted runs' own port for split screen's lobby opened to online players (the
+/// game's own is [`DEFAULT_PORT`]; [`HOST_ENV`] is not read here, it makes a run host an
+/// ordinary lobby).
+pub const ONLINE_PORT_ENV: &str = "NVF_COOP_ONLINE_PORT";
+
+/// The port split screen's lobby opens to online players on.
+pub(super) fn online_port() -> u16 {
+    online_port_from(|k| std::env::var(k).ok())
+}
+
+fn online_port_from(env: impl Fn(&str) -> Option<String>) -> u16 {
+    env(ONLINE_PORT_ENV).and_then(|v| v.trim().parse().ok()).filter(|p| *p != 0).unwrap_or(DEFAULT_PORT)
 }
 
 /// The lobby a run before handed over, if it did: its port, and its online code with the
@@ -157,8 +189,16 @@ pub(super) fn hand_over(coop: &mut Coop) {
             None => std::env::remove_var(k),
         }
     }
+    let_go(coop);
+}
+
+/// The link of a host whose game starts again for a load: its guests are told the host is
+/// loading a save (`Link::hand_over`, so each says why it waits, #5908), and it goes
+/// without a goodbye; the lobby is this run's no longer.
+pub(super) fn let_go(coop: &mut Coop) {
     if let Some(link) = coop.link.take() {
-        link.abandon();
+        info!("co-op: the guests are told the host is loading a save");
+        link.hand_over();
     }
     coop.control = None;
     coop.handed_off = true;
@@ -173,7 +213,7 @@ pub(super) fn forget_lobby() {
 
 /// The online lobby's information for the service.
 fn host_info(name: &str, o: &HostOptions, place: &str, friendly_fire: bool) -> HostInfo {
-    HostInfo { name: name.into(), load_order_hash: load_order(), listing: super::browse::listing_for(o, name, place, friendly_fire, plugin_count()), password: o.password.clone() }
+    HostInfo { name: name.into(), load_order_hash: load_order(), listing: super::browse::listing_for(o, name, place, friendly_fire, plugin_count()), password: o.password.clone(), edition: edition() }
 }
 
 /// A host's link on `port`, every network, and its control, with the host's choices.
@@ -210,6 +250,21 @@ pub(super) fn host_link(port: u16, name: &str, o: &HostOptions, place: &str, fri
     Ok((link, control))
 }
 
+/// A network side for a lobby: its transport, admission and control.
+pub(super) type NetworkSide = (Box<dyn nvf_coop::seam::Transport>, Box<dyn nvf_coop::seam::Admission>, Control);
+
+/// The network's side of split screen's lobby: a stack on `port` that asks `service` for an
+/// online code, its admission, and its control. [`nvf_coop::net::Session::open_network`]
+/// puts it beside player 2's loopback side.
+pub(super) fn network_side(service: &str, port: u16, name: &str, o: &HostOptions, place: &str, friendly_fire: bool) -> Result<NetworkSide, String> {
+    let socks = Sockets::host(port, Scope::All).map_err(|e| trf("Cannot open UDP port {port} on this PC ({e}): is another game using it?", &[("port", &port), ("e", &e)]).to_string())?;
+    let (mut stack, control) = Stack::host(socks, identity(), None);
+    stack.go_online(service, host_info(name, o, place, friendly_fire));
+    info!("co-op: asking {service} for an online code (split screen's lobby, UDP port {port}, encrypted; this game's key {})", stack.identity().fingerprint());
+    let admission = stack.admission();
+    Ok((Box::new(stack), Box::new(admission), control))
+}
+
 /// A guest's link to the host `at` names (an online code, an address code, or an address),
 /// with the lobby's password (empty: none; the service checks it for an online code).
 pub(super) fn guest_link(at: &str, name: &str, password: &str) -> Result<(Link, Control), String> {
@@ -220,7 +275,7 @@ pub(super) fn guest_link(at: &str, name: &str, password: &str) -> Result<(Link, 
         let me = identity();
         let token = stack::token_of(&me.public());
         let fp = me.fingerprint();
-        let (stack, control) = Stack::join_online(&service, code, name, &load_order(), password, me).map_err(|e| trf("Cannot open a connection: {e}", &[("e", &e)]).to_string())?;
+        let (stack, control) = Stack::join_online(&service, code, name, &load_order(), &edition(), password, me).map_err(|e| trf("Cannot open a connection: {e}", &[("e", &e)]).to_string())?;
         info!("co-op: joining online code {at} through {service} as {name} (encrypted; this game's key {fp})");
         let admission = stack.admission();
         let s = Session::join_on(Box::new(stack), Box::new(admission), &[stack::ONLINE_HOST], 0, name, token);
@@ -273,6 +328,13 @@ pub(super) fn close_router(port: u16) {
 /// (the host's Co-op screen says so).
 const CODE_FILE: &str = "lobby-code.txt";
 
+/// [`CODE_FILE`] removed: the lobby it named is closed.
+pub(super) fn forget_code() {
+    if let Some(f) = fnv_install::EngineHome::default_root().map(|h| h.join(CODE_FILE)) {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
 /// The lobby's code, kept in [`CODE_FILE`].
 fn keep_code(code: &str) {
     if let Some(f) = fnv_install::EngineHome::default_root().map(|h| h.join(CODE_FILE)) {
@@ -313,6 +375,18 @@ pub(super) fn online_event(coop: &mut Coop, e: OnlineEvent, notes: &mut Vec<Stri
             coop.code = Some(code);
             coop.online_pending = false;
             coop.note = None;
+        }
+        // Split screen's lobby opened to online players, no code given yet: the reason is
+        // shown, and the lobby stays local (no address code: the router is not asked for split
+        // screen). A failure after the code was given (the service lost) is logged only, as
+        // the ordinary host lobby does: the online guests stay.
+        OnlineEvent::Failed(why) if coop.local_only() => {
+            warn!("co-op: online code: {why}");
+            if coop.online_pending {
+                let shown = trf("No online code: {why}", &[("why", &why)]).to_string();
+                notes.push(shown.clone());
+                coop.close_online(Some(shown));
+            }
         }
         OnlineEvent::Failed(why) if coop.is_host() => {
             warn!("co-op: online code: {why}");
@@ -359,6 +433,10 @@ pub(super) fn online_event(coop: &mut Coop, e: OnlineEvent, notes: &mut Vec<Stri
         }
         OnlineEvent::HostedOpen { relay, side, .. } => info!("co-op: a session on the hosted relay {relay} ({side:?} side)"),
         OnlineEvent::Note(n) => info!("co-op: online: {n}"),
+        OnlineEvent::OtherEdition { name, mine, theirs } => {
+            info!("co-op: another store edition: {} {theirs:?}, this game {mine:?} (joining goes on)", name.as_deref().unwrap_or("the host"));
+            notes.push(super::edition::notice(name.as_deref(), &mine, &theirs));
+        }
     }
 }
 
@@ -370,6 +448,9 @@ pub(super) fn poll(mut coop: ResMut<Coop>, mut corner: Option<ResMut<nvf_play::c
     let mut notes = Vec::new();
     for e in events {
         online_event(coop, e, &mut notes);
+        if coop.local_only() && coop.control.is_none() {
+            break; // the lobby closed online: the rest of this batch is stale
+        }
     }
     if let Some(c) = corner.as_mut() {
         for n in notes {
@@ -420,6 +501,37 @@ mod tests {
         assert!(!env.contains_key(CODE_ENV) && !env.contains_key(SECRET_ENV));
         assert_eq!(handed_over_from(|k| env.get(k).cloned()), Some((27999, None)));
         assert_eq!(handed_over_from(|_| None), None);
+    }
+
+    /// The port split screen's lobby opens to online players on: the default, or a run's own.
+    #[test]
+    fn the_online_port_is_the_default_unless_a_run_names_one() {
+        assert_eq!(online_port_from(|_| None), DEFAULT_PORT);
+        assert_eq!(online_port_from(|_| Some(" 27973 ".into())), 27973);
+        assert_eq!(online_port_from(|_| Some("junk".into())), DEFAULT_PORT);
+        assert_eq!(online_port_from(|_| Some("0".into())), DEFAULT_PORT);
+    }
+
+    /// A failure of the service for split screen's lobby opened to online players: before
+    /// the code was given the lobby closes online again and says why (the page's note); after
+    /// it, the online side stays (its guests are not kicked) and only the log says so.
+    #[test]
+    fn the_service_failing_closes_the_online_side_only_before_its_code() {
+        let mut coop = Coop::new("Courier".into());
+        coop.host_local(None).expect("a loopback lobby");
+        let (_, _, control) = network_side("http://127.0.0.1:9", 0, "Courier", &HostOptions::default(), "", false).expect("a network side");
+        let mut notes = Vec::new();
+        coop.control = Some(control);
+        coop.online_pending = false;
+        coop.code = Some("K7Q-M2X".into());
+        online_event(&mut coop, OnlineEvent::Failed("service lost".into()), &mut notes);
+        assert!(coop.control.is_some() && coop.code.is_some() && notes.is_empty(), "after the code: the guests stay");
+        coop.online_pending = true;
+        coop.code = None;
+        online_event(&mut coop, OnlineEvent::Failed("no service".into()), &mut notes);
+        assert!(coop.control.is_none() && coop.local_only(), "before the code: closed online, player 2's lobby stays");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(coop.note.as_deref(), notes.first().map(String::as_str));
     }
 
     /// The same load order hashes the same on every PC (case does not matter); another

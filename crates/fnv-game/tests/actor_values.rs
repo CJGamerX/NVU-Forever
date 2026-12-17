@@ -261,12 +261,15 @@ fn a_creature_has_attributes_and_its_combat_skill() {
     for (i, want) in [8.0, 7.0, 6.0, 2.0, 3.0, 4.0, 5.0].into_iter().enumerate() {
         assert_eq!(get(&mut g, CREA_REF, av::STRENGTH + i as u16), want);
     }
-    for c in [av::BIG_GUNS, av::ENERGY_WEAPONS, av::EXPLOSIVES, av::MELEE_WEAPONS, av::GUNS] {
+    // Combat Skill stands for Unarmed too (#4365: CrRadroach's Unarmed 25 with Combat 25).
+    for c in [av::BIG_GUNS, av::ENERGY_WEAPONS, av::EXPLOSIVES, av::MELEE_WEAPONS, av::GUNS, av::UNARMED] {
         assert_eq!(get(&mut g, CREA_REF, c), 65.0);
     }
     assert_eq!(get(&mut g, CREA_REF, av::SNEAK), 40.0);
-    // No field: the formula. Barter from Charisma 2 and Luck 5: 2 + 4 + ⌈2.5⌉.
-    assert_eq!(get(&mut g, CREA_REF, av::BARTER), 9.0);
+    // A creature's other skills are 0, not the attribute formula (#4365: Science 0).
+    for c in [av::BARTER, av::LOCKPICK, av::MEDICINE, av::REPAIR, av::SCIENCE, av::SPEECH, av::SURVIVAL] {
+        assert_eq!(get(&mut g, CREA_REF, c), 0.0, "code {c}");
+    }
     assert_eq!(get(&mut g, CREA_REF, av::HEALTH), 120.0);
     assert_eq!(get(&mut g, CREA_REF, av::FATIGUE), 80.0);
     assert_eq!(get(&mut g, CREA_REF, av::SPEED_MULTIPLIER), 150.0);
@@ -557,4 +560,44 @@ fn speed_mult_scales_the_players_speed() {
     // Never below standing still.
     call(&mut g, MOD, PLAYER, &[code(av::SPEED_MULTIPLIER), n(-500.0)]);
     assert_eq!(g.move_speed_mult(p), 0.0);
+}
+
+#[test]
+fn heal_rate_derives_from_endurance_tiers_and_gmsts() {
+    let mut f = fixture();
+    // Override Endurance 8 bonus to verify GMST lookup alongside default tiers.
+    f.forms.settings.insert("favdhealrateendurance8bonus".into(), fnv_sim::settings::Setting::Float(7.5));
+    let mut g = game(&f);
+
+    for (end, expected) in [
+        (1.0, 0.0),
+        (5.0, 0.0),
+        (6.0, 5.0),
+        (7.0, 5.0),
+        (8.0, 7.5),
+        (9.0, 10.0),
+        (10.0, 10.0),
+        (12.0, 10.0),
+    ] {
+        call(&mut g, SET, PLAYER, &[code(av::ENDURANCE), n(end)]);
+        assert_eq!(call(&mut g, GET_BASE, PLAYER, &[code(av::HEAL_RATE)]), expected, "base HealRate at END {end}");
+        assert_eq!(get(&mut g, PLAYER, av::HEAL_RATE), expected, "current HealRate at END {end}");
+    }
+
+    // Permanent modifier stacks on top of the derived base, and Hardcore does not zero the AV.
+    call(&mut g, SET, PLAYER, &[code(av::ENDURANCE), n(9.0)]);
+    call(&mut g, MOD, PLAYER, &[code(av::HEAL_RATE), n(2.0)]);
+    g.set_hardcore(true);
+    assert_eq!(call(&mut g, GET_BASE, PLAYER, &[code(av::HEAL_RATE)]), 10.0);
+    assert_eq!(get(&mut g, PLAYER, av::HEAL_RATE), 12.0);
+
+    // `fAVDHealRateBase` GMST override adds to every tier (including END 1–5 and END > 10).
+    let mut f_base = fixture();
+    f_base.forms.settings.insert("favdhealratebase".into(), fnv_sim::settings::Setting::Float(2.5));
+    let mut g_base = game(&f_base);
+    for (end, expected) in [(5.0, 2.5), (6.0, 7.5), (12.0, 12.5)] {
+        call(&mut g_base, SET, PLAYER, &[code(av::ENDURANCE), n(end)]);
+        assert_eq!(call(&mut g_base, GET_BASE, PLAYER, &[code(av::HEAL_RATE)]), expected, "base HealRate with fAVDHealRateBase at END {end}");
+        assert_eq!(get(&mut g_base, PLAYER, av::HEAL_RATE), expected, "current HealRate with fAVDHealRateBase at END {end}");
+    }
 }

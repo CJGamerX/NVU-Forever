@@ -117,6 +117,96 @@ impl SessionPresence {
     }
 }
 
+/// Where a guest was in the host's world: a worldspace (`interior` false) or an interior cell
+/// (`cell` is its FormID), the feet and the compass heading in radians.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SavedPlace {
+    pub interior: bool,
+    /// Saved as a `"0x%08X"` string so the save remapper moves it with the load order.
+    #[serde(with = "hex_form")]
+    pub cell: u32,
+    pub feet: [f32; 3],
+    pub yaw: f32,
+}
+
+/// `u32` FormID <-> `"0x%08X"` text, the shape the save remapper rewrites.
+mod hex_form {
+    pub fn serialize<S: serde::Serializer>(v: &u32, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(&format_args!("0x{v:08X}"))
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+        let t = <String as serde::Deserialize>::deserialize(d)?;
+        let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(&t);
+        u32::from_str_radix(hex, 16).map_err(serde::de::Error::custom)
+    }
+}
+
+impl SavedPlace {
+    /// Largest coordinate a place may hold (game units; the map is well inside it) [design].
+    pub const LIMIT: f32 = 1.0e6;
+
+    /// Whether the numbers are sane: finite and inside [`SavedPlace::LIMIT`] [design].
+    pub fn sane(&self) -> bool {
+        self.cell != 0 && self.feet.iter().all(|v| v.is_finite() && v.abs() <= Self::LIMIT) && self.yaw.is_finite()
+    }
+}
+
+/// Where each character that played in this host's world last was, kept in the host's save
+/// (shared progression on): a character that joins a session started from this save spawns
+/// there instead of beside the host [design: coop-shared-progress.md §5]. Absent in a solo
+/// save, in a save of a host that never had such a guest, and in older saves.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedPlaces {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub places: BTreeMap<CharacterId, SavedPlace>,
+}
+
+impl SavedPlaces {
+    /// Characters kept at most (a lobby holds far fewer); past it the lowest-numbered goes [design].
+    pub const MAX: usize = 64;
+
+    pub fn is_empty(&self) -> bool {
+        self.places.is_empty()
+    }
+
+    /// Keep `place` for `who`. Refused (false): character 0, or a place that is not
+    /// [`SavedPlace::sane`].
+    pub fn remember(&mut self, who: CharacterId, place: SavedPlace) -> bool {
+        if who == 0 || !place.sane() {
+            return false;
+        }
+        if !self.places.contains_key(&who) && self.places.len() >= Self::MAX {
+            let first = self.places.keys().next().copied();
+            if let Some(f) = first {
+                self.places.remove(&f);
+            }
+        }
+        self.places.insert(who, place);
+        true
+    }
+
+    pub fn get(&self, who: CharacterId) -> Option<SavedPlace> {
+        self.places.get(&who).copied()
+    }
+}
+
+/// The claimed stages of a ledger in the order they were claimed: `order` names the quest
+/// of each claim in turn, and what it does not cover (a ledger from before it) follows,
+/// quest by quest (module notes) [design].
+pub fn claim_sequence(claims: BTreeMap<FormId, Vec<ClaimedStage>>, order: &[FormId]) -> Vec<(FormId, ClaimedStage)> {
+    let mut waiting: BTreeMap<FormId, std::collections::VecDeque<ClaimedStage>> = claims.into_iter().map(|(q, s)| (q, s.into())).collect();
+    let mut out = Vec::new();
+    for q in order {
+        if let Some(c) = waiting.get_mut(q).and_then(|w| w.pop_front()) {
+            out.push((*q, c));
+        }
+    }
+    for (q, rest) in waiting {
+        out.extend(rest.into_iter().map(|c| (q, c)));
+    }
+    out
+}
+
 /// The dialogue line whose result script set a stage: the INFO, and whether it was its
 /// end script (else its begin script).
 pub type Line = (FormId, bool);
@@ -138,23 +228,33 @@ pub struct ClaimLedger {
     pub stages: BTreeMap<FormId, Vec<ClaimedStage>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub done: BTreeMap<FormId, BTreeSet<i32>>,
+    /// The quest of each claim in the order the claims were taken (one entry per claimed
+    /// stage still waiting), so the own world replays them in that order across quests: a
+    /// quest another one's stage starts is replayed after that stage [design]. A ledger
+    /// from before this field has none: its quests replay one after the other by ID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<FormId>,
     /// Reputation this character's own acts changed in another player's world while it
     /// had a claimed quest open (a seen murder's infamy: coop-shared-progress.md §3.6), by reputation and
     /// axis (0 the one `crate::functions::crime_infamy` moves); replayed with the stages.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reputation: BTreeMap<FormId, [f64; 2]>,
-    /// Map markers this character found in another player's world while sharing quest
-    /// progress : found in its own save at its next load, without the notice.
+    /// Map markers this character found in another player's world: its own save's found
+    /// set gets them when it is written (`nvf-play` `save::guest_engine`), without the notice.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub markers: BTreeSet<FormId>,
 }
 
 impl ClaimLedger {
     pub fn is_empty(&self) -> bool {
-        self.stages.is_empty() && self.done.is_empty() && self.reputation.is_empty() && self.markers.is_empty()
+        self.stages.is_empty() && self.done.is_empty() && self.order.is_empty() && self.reputation.is_empty() && self.markers.is_empty()
     }
     pub fn claimed(&self, q: FormId, stage: i32) -> bool {
         self.stages.get(&q).is_some_and(|s| s.iter().any(|c| c.stage == stage)) || self.done.get(&q).is_some_and(|s| s.contains(&stage))
+    }
+    /// Whether a stage of `q` at or past `stage` was claimed (waiting or replayed).
+    pub fn claimed_from(&self, q: FormId, stage: i32) -> bool {
+        self.stages.get(&q).is_some_and(|s| s.iter().any(|c| c.stage >= stage)) || self.done.get(&q).is_some_and(|s| s.iter().any(|d| *d >= stage))
     }
     fn has_quest(&self, q: FormId) -> bool {
         self.stages.contains_key(&q) || self.done.contains_key(&q)
@@ -309,9 +409,10 @@ impl Game<'_> {
     /// game's quests as at join. A stage taken is written into the character's ledger.
     pub fn take_joint_offer(&mut self, own: &BTreeMap<FormId, QuestState>, offer: &StageOffer) -> Result<(), TurnedDown> {
         // The prerequisites are the data's (`crate::coop_prereqs`).
-        let prereq = || self.coop_prereqs().met(offer.quest, own);
+        let prereq = || self.coop_prereqs().met(offer.quest, own, &self.player.claims);
         check(own, &self.player.claims, offer, prereq)?;
         self.player.claims.stages.entry(offer.quest).or_default().push(ClaimedStage { stage: offer.stage, line: offer.line });
+        self.player.claims.order.push(offer.quest);
         Ok(())
     }
 
@@ -332,28 +433,37 @@ impl Game<'_> {
             return Vec::new();
         }
         let claims = std::mem::take(&mut self.player.claims.stages);
+        let order = std::mem::take(&mut self.player.claims.order);
         let reputation = std::mem::take(&mut self.player.claims.reputation);
         let mut lines = Vec::new();
         self.coop_replaying = true;
-        for (q, stages) in claims {
-            let ended = self.quests.get(&q).is_some_and(|s| s.completed || s.failed);
-            let mut applied = 0;
-            for c in &stages {
-                self.player.claims.done.entry(q).or_default().insert(c.stage);
-                if ended || self.quests.get(&q).is_some_and(|s| s.stages_done.contains(&c.stage)) {
-                    continue;
-                }
-                if let Some((info, end)) = c.line {
-                    self.replay_line(info, end);
-                }
-                if !self.quests.get(&q).is_some_and(|s| s.stages_done.contains(&c.stage)) {
-                    self.set_stage(q, c.stage);
-                }
-                applied += 1;
+        // Whether each quest was over before its first claimed stage replayed, and how
+        // many of its stages this replay set, in the order the quests were first claimed.
+        let mut ended_before: BTreeMap<FormId, bool> = BTreeMap::new();
+        let mut applied: Vec<(FormId, usize)> = Vec::new();
+        for (q, c) in claim_sequence(claims, &order) {
+            let ended = *ended_before.entry(q).or_insert_with(|| self.quests.get(&q).is_some_and(|s| s.completed || s.failed));
+            if !applied.iter().any(|(a, _)| *a == q) {
+                applied.push((q, 0));
             }
-            if applied > 0 {
+            self.player.claims.done.entry(q).or_default().insert(c.stage);
+            if ended || self.quests.get(&q).is_some_and(|s| s.stages_done.contains(&c.stage)) {
+                continue;
+            }
+            if let Some((info, end)) = c.line {
+                self.replay_line(info, end);
+            }
+            if !self.quests.get(&q).is_some_and(|s| s.stages_done.contains(&c.stage)) {
+                self.set_stage(q, c.stage);
+            }
+            if let Some(n) = applied.iter_mut().find(|(a, _)| *a == q) {
+                n.1 += 1;
+            }
+        }
+        for (q, n) in applied {
+            if n > 0 {
                 let name = self.data.quests.get(&q).and_then(|d| d.name.clone().or_else(|| d.edid.clone())).unwrap_or_else(|| format!("{q}"));
-                tracing::info!("co-op: replayed {applied} claimed stage(s) of {name}");
+                tracing::info!("co-op: replayed {n} claimed stage(s) of {name}");
                 lines.push(fnv_util::words::trf("From co-op: {name}", &[("name", &name)]));
             }
         }

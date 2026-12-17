@@ -61,7 +61,7 @@ pub fn counter_low_choices() -> Vec<Choice> {
 
 /// Crosshair style (nvf-play reticle.rs `CrosshairStyle`, kept by its name).
 pub fn crosshair_choices() -> Vec<Choice> {
-    vec![choice("Cross", "Cross"), choice("Arrows", "Arrows")]
+    vec![choice("Cross", "Cross"), choice("Dot", "Dot"), choice("Cross and dot", "Cross and dot"), choice("Circle", "Circle"), choice("Arrows", "Arrows")]
 }
 
 /// The HUD's and the Pip-Boy's named colours (nvf-play ui_colour.rs `PRESETS`, Amber being
@@ -120,8 +120,16 @@ pub fn steps(key: &str) -> Option<Vec<String>> {
         "field-of-view" => Some((0..13).map(|i| format!("{}°", 50 + 5 * i)).collect()),
         "viewmodel-field-of-view" => Some((0..13).map(|i| format!("{}°", 30 + 5 * i)).collect()),
         // The light in the air's strength, 0 % to 200 % in steps of 10 (engine
-        // settings.rs `air_strength_slider`: the stored part is strength / 2).
-        "volumetric-light-strength" => Some((0..21).map(|i| format!("{}%", 10 * i)).collect()),
+        // settings.rs `air_strength_slider`: the stored part is strength / 2), and the terrain
+        // parallax's depth, likewise (`parallax_depth_slider`, #7342).
+        "volumetric-light-strength" | "terrain-parallax-depth" => Some((0..21).map(|i| format!("{}%", 10 * i)).collect()),
+        // The terrain parallax's contrast, 0 % to 100 % in steps of 10 (engine settings.rs
+        // `parallax_contrast_slider`: the stored part is the contrast itself, #7403).
+        "terrain-parallax-contrast" => Some((0..11).map(|i| format!("{}%", 10 * i)).collect()),
+        // The screen-space reflections' reach, the perceptual roughness 0.30 to 0.90 in steps of
+        // 0.05, shown with two decimals (engine surface_buffer/reflect.rs `ReflectionReach`: the
+        // stored part is (reach - 0.30) / 0.60).
+        "screen-space-reflections-reach" => Some((0..13).map(|i| format!("0.{:02}", 30 + 5 * i)).collect()),
         // The Custom difficulty's three: 50-300% in steps of 5 (nvf-play difficulty.rs).
         "difficulty-player-damage" | "difficulty-npc-damage" | "difficulty-kill-xp" => Some((0..51).map(|i| format!("{}%", 50 + 5 * i)).collect()),
         k if colour_of_part(k).is_some() => Some((0..=255).map(|i: u32| i.to_string()).collect()),
@@ -136,12 +144,35 @@ pub fn steps(key: &str) -> Option<Vec<String>> {
 pub fn named_choices(key: &str) -> Option<Vec<Choice>> {
     let names: &[&str] = match key {
         "button-style" => &["Auto", "Xbox", "PlayStation"],
-        "upscaler" => &["Off", "FSR 3.1", "DLSS", "SGSR 2"],
+        "upscaler" => &["Off", "FSR 3.1", "DLSS", "SGSR 2", "Bilinear", "MetalFX"],
         "upscaler-quality" => &["Native AA", "Quality", "Balanced", "Performance", "Ultra Performance"],
         "dlss-model" => &["Default", "K", "L", "M", "J"],
         "fsr-library" => &["Built-in", "Game folder"],
         "frame-generation-frames" => &["2x", "3x", "4x"],
         "decal-limit" => &["100", "200", "300", "500"],
+        // nvforever cloud_height.rs `CHOICES` (#4727 part B), kept by name.
+        "cloud-height" => &["Default", "High", "Higher", "Highest"],
+        // nvforever texture_size.rs `CHOICES`.
+        "texture-size" => &["Full", "Half", "Quarter"],
+        // nvforever quality_governor.rs `Mode`, kept by name.
+        "adaptive-quality" => &["Off", "Balanced", "Aggressive"],
+        // nvf-play reticle/look.rs `SIZES`, `THICKNESSES`, `GAPS`, `COLOURS`, kept by name.
+        "crosshair-size" => &["Small", "Medium", "Large"],
+        "crosshair-thickness" => &["Thin", "Medium", "Thick"],
+        "crosshair-gap" => &["Tight", "Normal", "Wide"],
+        "crosshair-colour" => &["HUD colour", "White", "Green", "Cyan", "Yellow", "Pink"],
+        "crosshair-opacity" => &["25%", "40%", "55%", "70%", "85%", "100%"],
+        "crosshair-first-person" | "crosshair-third-person" => &["Dynamic", "Fixed", "Arrows", "Hidden"],
+        "crosshair-aim-first-person" => &["Hidden", "Same as hip", "Dot", "Big dot"],
+        "crosshair-aim-third-person" => &["Same as hip", "Dot", "Big dot", "Hidden"],
+        "crosshair-scoped" => &["Nothing", "Dot", "Big dot"],
+        "crosshair-no-gun" => &["Arrows", "Style", "Dot", "Hidden"],
+        "crosshair-spread-shows" => &["Gap", "Size", "Gap and size"],
+        "crosshair-spread-limit" => &["Narrow", "Medium", "Wide", "Unlimited"],
+        "crosshair-spread-speed" => &["Slow", "Normal", "Fast", "Instant"],
+        "crosshair-spread-scale" => &["50%", "75%", "100%", "150%", "200%", "250%", "300%"],
+        "crosshair-shotguns" => &["Pellets", "Aim"],
+        "crosshair-shotgun-style" => &["Same", "Cross", "Dot", "Cross and dot", "Circle", "Arrows"],
         _ => return None,
     };
     Some(names.iter().map(|n| choice(*n, *n)).collect())
@@ -369,6 +400,32 @@ mod tests {
             assert!(x.contains(&format!("=> \"{}\"", c.label)), "{c:?}");
         }
         assert!(x.contains("save: |w| w.resource::<CrosshairStyle>().name().to_string()"), "the crosshair style is kept by name");
+        // The crosshair's look rows (reticle/look.rs), kept by name.
+        let lk = play("reticle/look.rs");
+        for (key, table) in [
+            ("crosshair-size", "SIZES"),
+            ("crosshair-thickness", "THICKNESSES"),
+            ("crosshair-gap", "GAPS"),
+            ("crosshair-opacity", "OPACITIES"),
+            ("crosshair-first-person", "VIEW_MODES"),
+            ("crosshair-third-person", "VIEW_MODES"),
+            ("crosshair-aim-first-person", "AIM_FIRST"),
+            ("crosshair-aim-third-person", "AIM_THIRD"),
+            ("crosshair-scoped", "SCOPED"),
+            ("crosshair-no-gun", "NO_GUN"),
+            ("crosshair-spread-shows", "SPREAD_SHOWS"),
+            ("crosshair-spread-limit", "SPREAD_LIMITS"),
+            ("crosshair-spread-speed", "SPREAD_SPEEDS"),
+            ("crosshair-spread-scale", "SPREAD_SCALES"),
+            ("crosshair-shotguns", "SHOTGUNS"),
+            ("crosshair-shotgun-style", "SHOTGUN_STYLES"),
+        ] {
+            let names: Vec<String> = named_choices(key).unwrap().iter().map(|c| format!("\"{}\"", c.label)).collect();
+            assert!(lk.contains(&format!("pub const {table}: [&str; {}] = [{}];", names.len(), names.join(", "))), "{key}");
+        }
+        for c in named_choices("crosshair-colour").unwrap() {
+            assert!(lk.contains(&format!("(\"{}\", ", c.label)), "crosshair-colour: {c:?}");
+        }
         let u = play("ui_colour.rs");
         assert!(u.contains("pub const PRESETS: [(&str, [u8; 3]); 4] = [(\"Amber\", AMBER_RGB), (\"Green\", [26, 255, 128]), (\"Blue\", [46, 207, 255]), (\"White\", [230, 240, 255])];"));
         assert!(u.contains("pub const CUSTOM: &str = \"Custom\";"));
@@ -389,6 +446,22 @@ mod tests {
         let strength = steps("volumetric-light-strength").unwrap();
         assert_eq!((strength.len(), strength[0].as_str(), strength[15].as_str(), strength[20].as_str()), (21, "0%", "150%", "200%"));
         assert_eq!(strength[(0.75f64 * 20.0).round() as usize], "150%");
+        assert_eq!(steps("terrain-parallax-depth"), Some(strength), "the terrain parallax's depth: the same steps (#7342)");
+        assert!(engine("settings.rs").contains("shown: Some(TerrainParallaxDepth::shown)") && engine("terrain.rs").contains("pub const PARALLAX_DEPTH_MOST: f32 = 2.0;"));
+        // #7403: the contrast's 11 steps; a stored 0.3 reads 30 %, as the game's page shows it.
+        let contrast = steps("terrain-parallax-contrast").unwrap();
+        assert_eq!((contrast.len(), contrast[0].as_str(), contrast[3].as_str(), contrast[10].as_str()), (11, "0%", "30%", "100%"));
+        assert_eq!(contrast[(0.3f64 * 10.0).round() as usize], "30%");
+        assert!(engine("settings.rs").contains("shown: Some(TerrainParallaxContrast::shown)") && engine("terrain.rs").contains("pub const PARALLAX_CONTRAST_STEPS: f32 = 10.0;"));
+        // The screen-space reflections' reach: 13 steps; a stored 0.5 reads 0.60, as the game's
+        // page shows it.
+        let reach = steps("screen-space-reflections-reach").unwrap();
+        assert_eq!((reach.len(), reach[0].as_str(), reach[3].as_str(), reach[12].as_str()), (13, "0.30", "0.45", "0.90"));
+        assert_eq!(reach[(0.5f64 * 12.0).round() as usize], "0.60");
+        let r = engine("surface_buffer/reflect.rs");
+        for c in ["pub(crate) const REACH_LEAST: f32 = 0.30;", "pub(crate) const REACH_MOST: f32 = 0.90;", "pub(crate) const REACH_STEP: f32 = 0.05;", "const STEPS: usize = 12;", "format!(\"{:.2}\", ReflectionReach::from_part(part).0)"] {
+            assert!(r.contains(c), "surface_buffer/reflect.rs no longer has {c}");
+        }
         assert_eq!(steps("pipboy-blue").unwrap().len(), 256);
         assert_eq!(colour_of_part("hud-green"), Some("hud-colour"));
         assert_eq!(preset_rgb("blue"), Some([46, 207, 255]));
@@ -406,7 +479,7 @@ mod tests {
         }
         assert!(pad.contains("save: |w| w.resource::<ButtonStyle>().name().to_string()"));
         let st = engine("settings.rs");
-        assert!(st.contains("const UPSCALERS: [(&str, Upscaler); 4] = [(\"Off\", Upscaler::Off), (\"FSR 3.1\", Upscaler::Fsr), (\"DLSS\", Upscaler::Dlss), (\"SGSR 2\", Upscaler::Sgsr2)];"));
+        assert!(st.contains("const UPSCALERS: [(&str, Upscaler); 6] = [(\"Off\", Upscaler::Off), (\"FSR 3.1\", Upscaler::Fsr), (\"DLSS\", Upscaler::Dlss), (\"SGSR 2\", Upscaler::Sgsr2), (\"Bilinear\", Upscaler::Bilinear), (\"MetalFX\", Upscaler::MetalFx)];"));
         assert!(st.contains("save: upscaler_chosen,") && st.contains("save: quality_chosen,") && st.contains("save: model_chosen,"));
         assert!(st.contains("const FSR_LIBRARY_BUILT_IN: &str = \"Built-in\";") && st.contains("const FSR_LIBRARY_FOLDER: &str = \"Game folder\";"));
         assert!(st.contains("const FRAMES_CHOICES: [&str; 3] = [\"2x\", \"3x\", \"4x\"];"));
@@ -438,6 +511,16 @@ mod tests {
             assert!(dob.contains(&format!("(\"{w}\", DistantObjects::")), "distant_objects.rs: {w}");
         }
         assert!(dob.contains("pub const CHOICES: [(&'static str, DistantObjects); 3]"));
+        // #4727 part B: the Cloud height row's names, in the game's order.
+        let ch = engine("cloud_height.rs");
+        let names: Vec<String> = named_choices("cloud-height").unwrap().into_iter().map(|c| c.label).collect();
+        let head = format!("pub const CHOICES: [(&str, f32); {}] = [", names.len());
+        let line = ch.lines().find(|l| l.starts_with(&head)).unwrap_or_else(|| panic!("cloud_height.rs: {head}"));
+        let mut at = 0;
+        for n in &names {
+            let w = format!("(\"{n}\", ");
+            at += line[at..].find(&w).unwrap_or_else(|| panic!("cloud_height.rs `CHOICES`: {n} after the one before it: {line}")) + w.len();
+        }
         assert!(st.contains("pub(crate) const LEGACY_KEY: &str = \"fsr-upscaling\";") && st.contains("set_older_key(app, UPSCALER_KEY, LEGACY_KEY)"));
         assert!(st.contains("if fnv_install::ini_get(&text, section, \"display-sync\").is_some() {") && st.contains("let Some(old) = fnv_install::ini_get(&text, section, \"vsync\")"), "the old vsync key is read only without display-sync");
         let q = engine("quality.rs");

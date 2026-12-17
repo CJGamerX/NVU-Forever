@@ -12,6 +12,11 @@
 //! [`dialogue_look`] turns the player's view to the actor they talk to.
 
 pub mod after_combat;
+pub mod armwrestle;
+pub mod armwrestle_coop;
+pub mod drink_coop;
+pub mod drink_contest;
+pub mod drink_world;
 pub mod mem_status;
 pub mod game_files;
 pub mod activate;
@@ -21,6 +26,8 @@ pub mod aim_zoom;
 pub mod touch_action_presentation;
 pub mod touch_movement;
 pub mod ambient;
+pub mod audio_decide;
+pub mod audio_probe;
 pub mod audio_out;
 pub mod bindings;
 pub mod blocking;
@@ -31,22 +38,50 @@ pub mod clutter_pose;
 pub mod collision_view;
 pub mod creator;
 pub mod combat;
+pub mod remote_shot;
 pub mod compass;
 pub mod compass_strip;
 pub mod clipboard;
+pub mod codemod_p2a;
+pub mod codemods;
+pub mod codemod_p2b;
+pub mod codemod_p2b1;
+pub mod codemod_p2c;
+pub mod codemod_p2c1;
+pub mod codemod_p2d;
+pub mod codemod_p3a;
+pub mod codemod_p3_1_assets;
+pub mod codemod_p3b;
+pub mod codemod_p3c;
+pub mod codemod_p3e;
+pub mod codemod_p3f;
+pub mod codemod_p3g;
+pub mod codemod_p3h;
+pub mod codemod_audio_live;
+pub mod codemod_p4a;
+pub mod codemod_p4b;
 pub mod console;
 pub mod soft_keyboard;
 pub mod editor;
 pub mod container_anim;
 pub mod control;
 pub mod controller_aim;
+pub mod coop_chat;
 pub mod coop_companions;
 pub mod coop_downed;
 pub mod coop_hold;
+pub mod coop_skip;
 pub mod coop_mates;
 pub mod coop_subtitles;
 pub mod coop_social;
 pub mod coop_tables;
+pub mod coop_party;
+pub mod darts_foes;
+pub mod match_lobby;
+pub mod minigames;
+pub mod pool;
+pub mod stake;
+pub mod table_spots;
 pub mod coop_talk;
 pub mod extra_games;
 pub mod coop_progress;
@@ -56,6 +91,7 @@ pub mod cursor;
 pub mod crime;
 pub mod dialogue;
 pub mod dialogue_look;
+pub mod dialogue_orbit;
 pub mod dialogue_zoom;
 pub mod dialogue_menu;
 pub mod dialogue_device;
@@ -66,6 +102,7 @@ pub mod touch_ui_options;
 pub mod difficulty;
 pub mod hardcore;
 pub mod dismember;
+pub mod door_handoff;
 pub mod doors;
 pub mod created_spots;
 pub mod dropped;
@@ -82,8 +119,14 @@ pub mod swing_traps;
 pub mod flashlight;
 pub mod free_cam;
 pub mod script_camera;
+pub mod camera_path;
+pub mod photo_folder;
 pub mod photo_lights;
+pub mod photo_path;
+pub mod photo_path_tab;
 pub mod photo_mode;
+pub mod live_tool;
+pub mod tool_kit;
 pub mod shake;
 pub mod sprint;
 pub mod game_start;
@@ -105,12 +148,14 @@ pub mod marker_added;
 pub mod vanity;
 pub mod grenade_indicator;
 pub mod hud_needs;
+pub mod hud_probe;
 pub mod hud_target;
 pub mod aim_assist;
 pub mod knockouts;
 pub mod loading;
 pub mod loading_look;
 pub mod lobby;
+pub mod lobby_settings;
 pub mod split_screen;
 pub mod main_menu;
 pub mod menu_scale;
@@ -141,11 +186,16 @@ pub mod perk_marks;
 pub mod message_menu;
 pub mod moved;
 pub mod music;
+pub mod occlusion;
+pub mod os_key_layout;
 pub mod pad;
 pub mod full_screen_key;
 pub mod pause;
 pub mod vector_font;
+pub mod vector_hud;
+pub mod vector_menu;
 pub mod graphics_resume;
+pub mod perf_probe;
 pub mod phys;
 pub mod phys_load;
 pub mod phys_rate;
@@ -165,6 +215,7 @@ pub mod reticle;
 pub mod rumble;
 pub mod safe_zone;
 pub mod save;
+pub mod seamless;
 pub mod screen_splatter;
 pub mod script;
 pub mod script_input;
@@ -190,13 +241,14 @@ pub mod space;
 pub mod stance;
 pub mod terminal;
 pub mod tiles;
+pub mod book_menu;
 pub mod tutorial_menu;
 pub mod tweaks;
 pub mod ui_pointer;
 pub mod credits;
 mod test_aid;
 pub use test_aid::melee_knockback::MeleeKnockbackAid;
-pub use test_aid::{drives_run, MEASURING_AIDS};
+pub use test_aid::{drives_run, AidPad, MEASURING_AIDS};
 pub mod sfx;
 pub mod start_read;
 pub mod sneak_gauges;
@@ -210,6 +262,7 @@ pub mod vats_classic;
 pub mod vats_mode;
 pub mod kill_cam;
 pub mod weapon_wheel;
+pub mod coop_voice;
 pub mod voice;
 pub mod voice_filter;
 pub mod wait;
@@ -274,6 +327,52 @@ pub enum PlayState {
     /// Behind a loading screen ([`loading`]): nothing happens in the world until the
     /// destination is loaded.
     Loading,
+}
+
+/// The steps of [`PlaySet::Scripts`], in this order (#7899). Every system of the set that
+/// touches the script runtime (`script::ScriptState`) is in one, so no two of them run in
+/// whichever order Bevy's executor picks; the test `tests/play_schedule.rs` checks it.
+/// `script::ScriptPlugin` chains them.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScriptStep {
+    /// The player's state the scripts read, handed over (`script_input`).
+    Handover,
+    /// A new game taken over, then the keys of the scripts' own screens (the script HUD's
+    /// menus, the tutorial and book menus): they take the frame's keys first.
+    Keys,
+    /// The Pip-Boy's lowering, which scripts read this frame (`pipboy`).
+    PipBoy,
+    /// Character creation's Vigor Tester screen (`chargen::vigor`).
+    Chargen,
+    /// The code mods' world changes, before scripts see the world: forms, references and
+    /// their dialogue (Phase 2C), then recipes, vendors and notes (2C.1), then the
+    /// vehicles' telemetry after physics (2D) [design].
+    CodeModForms,
+    CodeModWorld,
+    CodeModVehicles,
+    /// The dialogue screen's input (touch first) and what it publishes to the menu tiles.
+    Dialogue,
+    /// The tutorial menu's tiles, after its keys.
+    Tutorial,
+    /// The player's heading handed to the simulation, the scripts' frame
+    /// (`script::run_scripts`) and the heading they set handed back.
+    Run,
+    /// The code mods' hooks on what the scripts did this frame (Phase 2B).
+    CodeModHooks,
+    /// Phase 4B runtime bridge (cutscenes, VATS weakpoints, radio, destructibles) [design].
+    CodeModPhase4b,
+    /// What follows from the scripts' frame: world aids, control locks, the player walked or
+    /// held, the clock's rate, exits.
+    After,
+}
+
+impl ScriptStep {
+    /// Puts this step in [`PlaySet::Scripts`]: done by each plugin that adds a system to
+    /// it, so the system stays in the set in apps built without `script::ScriptPlugin`
+    /// (tests), which chains the steps.
+    pub(crate) fn configure(self, app: &mut App) {
+        app.configure_sets(Update, self.in_set(PlaySet::Scripts));
+    }
 }
 
 /// Order of the play systems within `Update`.
@@ -376,7 +475,7 @@ pub enum RenderCell {
 /// Where the player is now: the worldspace, and the interior cell when inside one. Set
 /// from [`PlayData`] at the start; physics changes it when it applies a [`Travel`]
 /// (PlaySet::Physics), so later sets of the same frame see the destination.
-#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Location {
     /// The worldspace (FormID): the one being played, or, inside an interior, the one
     /// the player last walked in.
@@ -432,8 +531,9 @@ pub struct OpenContainer {
 /// happened now. Visuals and collision follow it all the same; what reads a change as a
 /// deed of this moment (`crate::crime`, `crate::world_sounds`) must not.
 ///
-/// `taker`: an actor other than the player that picked the reference up (a script's
-/// `ref.Activate actor`, #3918), when known; such a pick-up is not the player's theft.
+/// `taker`: the actor that successfully picked up the reference, when known.
+/// A scripted `ref.Activate actor` can credit an NPC (#3918); such a pick-up is not the
+/// player's theft.
 ///
 /// `bought`: the player bought the reference from its owner (a merchant's owned loose
 /// item, `crate::menu::model`'s trade, #5913): gone into the player's inventory, paid
@@ -443,18 +543,25 @@ pub struct RefChanged {
     pub form_id: u32,
     pub restored: bool,
     pub taker: Option<u32>,
+    /// The item and count from the committed pickup outcome, when available.
+    pub transfer: Option<(fnv_sim::FormId, i32)>,
     pub bought: bool,
 }
 
 impl RefChanged {
     /// A change happening now.
     pub fn new(form_id: u32) -> RefChanged {
-        RefChanged { form_id, restored: false, taker: None, bought: false }
+        RefChanged { form_id, restored: false, taker: None, transfer: None, bought: false }
+    }
+
+    /// A successful transfer of a loose reference into an actor's inventory.
+    pub fn picked_up(form_id: u32, taker: u32) -> RefChanged {
+        RefChanged { taker: Some(taker), ..Self::new(form_id) }
     }
 
     /// A load's change: the reference as the save has it.
     pub fn restored(form_id: u32) -> RefChanged {
-        RefChanged { form_id, restored: true, taker: None, bought: false }
+        RefChanged { form_id, restored: true, ..Self::new(form_id) }
     }
 }
 
@@ -537,14 +644,16 @@ impl Plugin for PlayPlugin {
             .init_resource::<furniture::PlayerSeat>()
             .configure_sets(Update, (PlaySet::Input, PlaySet::Physics, PlaySet::Activation, PlaySet::Scripts, PlaySet::Ui, PlaySet::Sync).chain())
             .add_plugins((sim::SimPlugin, phys::PhysPlugin, player::PlayerPlugin, activate::ActivatePlugin, menu::MenuPlugin, dropped::DroppedPlugin, moved::MovedPlugin, pause::PausePlugin, wait::WaitPlugin, flashlight::FlashlightPlugin))
-            .add_plugins((script::ScriptPlugin, hitvol::HitVolumePlugin, combat::CombatPlugin, bullet_snap::BulletSnapPlugin, sfx::SfxPlugin, music::MusicPlugin, ambient::AmbientPlugin, radio::RadioPlugin, voice::VoicePlugin, holotape::HolotapePlugin, loading::LoadingPlugin, dialogue_look::DialogueLookPlugin, hud::HudPlugin, compass::CompassPlugin))
+            .add_plugins((script::ScriptPlugin, codemod_p2a::CodemodPhase2aPlugin, codemod_audio_live::CodemodAudioLivePlugin, hitvol::HitVolumePlugin, combat::CombatPlugin, bullet_snap::BulletSnapPlugin, sfx::SfxPlugin, music::MusicPlugin, ambient::AmbientPlugin))
+            .add_plugins((radio::RadioPlugin, voice::VoicePlugin, holotape::HolotapePlugin, loading::LoadingPlugin, dialogue_look::DialogueLookPlugin, hud::HudPlugin, compass::CompassPlugin))
+            .add_plugins(coop_voice::CoopVoicePlugin)
             .add_plugins((world_sounds::WorldSoundsPlugin, effect_sounds::EffectSoundsPlugin, reticle::ReticlePlugin, quick_loot::QuickLootPlugin, xp_meter::XpMeterPlugin, radiation::RadiationPlugin, borders::BordersPlugin))
             .add_plugins((ui_sounds::UiSoundsPlugin, pad::PadPlugin, key_repeat::KeyRepeatPlugin, rumble::RumblePlugin, shake::ShakePlugin, script_input::ScriptInputPlugin, aim_assist::AimAssistPlugin))
             .add_plugins(script_switches::ScriptSwitchesPlugin)
             .add_plugins(script_texture_filter::ScriptTextureFilterPlugin)
             .add_plugins((chargen::ChargenPlugin, creator::CreatorPlugin, fade::FadePlugin))
             .add_plugins((levelup::LevelUpPlugin, sneak_gauges::SneakGaugesPlugin, sound_cover::SoundCoverPlugin))
-            .add_plugins(campfire::CampfirePlugin)
+            .add_plugins((campfire::CampfirePlugin, seamless::SeamlessPlugin, door_handoff::ChildWorldHandoffPlugin))
             .add_plugins(perk_marks::PerkMarksPlugin)
             .add_plugins(softlock::SoftlockPlugin)
             .add_plugins(sup_screen::SupScreenPlugin)
@@ -552,8 +661,11 @@ impl Plugin for PlayPlugin {
             .add_plugins(tiles::TilesPlugin)
             .add_plugins(pipboy::PipBoyPlugin)
             .add_plugins(terminal::TerminalPlugin)
-            .add_plugins((coop_hold::CoopHoldPlugin, coop_downed::CoopDownedPlugin, coop_mates::CoopMatesPlugin, coop_subtitles::CoopSubtitlesPlugin))
+            .add_plugins((coop_hold::CoopHoldPlugin, coop_downed::CoopDownedPlugin, coop_mates::CoopMatesPlugin, coop_subtitles::CoopSubtitlesPlugin, coop_skip::CoopSkipPlugin))
+            // Co-op text chat: the line, the host's checks, the bubbles' text (#8124).
+            .add_plugins(coop_chat::CoopChatPlugin)
             .add_plugins(tutorial_menu::TutorialMenuPlugin)
+            .add_plugins(book_menu::BookMenuPlugin)
             .add_plugins(credits::CreditsPlugin)
             .add_plugins(lockpick::LockpickPlugin)
             .add_plugins(roulette::RoulettePlugin)
@@ -569,14 +681,25 @@ impl Plugin for PlayPlugin {
             .add_plugins(collision_view::CollisionViewPlugin)
             .add_plugins(free_cam::FreeCamPlugin)
             .add_plugins(script_camera::ScriptCameraPlugin)
+            .add_plugins(dialogue_orbit::DialogueOrbitPlugin)
             .add_plugins(photo_mode::PhotoModePlugin)
+            // Which live in-game tool (nvforever's visual preset editor) has the screen.
+            .init_resource::<live_tool::LiveTool>()
+            .add_systems(PreUpdate, live_tool::settle)
             .add_plugins(aim_zoom::AimZoomPlugin)
             .add_plugins(save::SavePlugin)
             .add_plugins(main_menu::MainMenuPlugin)
             .add_plugins(lobby::LobbyPlugin)
+            // Arm wrestling at the saloon's table (an Extra co-op game, `extra_games`).
+            .add_plugins((armwrestle::ArmWrestlePlugin, armwrestle_coop::ArmCoopPlugin))
+            // The drinking contest at the saloon's bar (an Extra co-op game): the game, its stake page and
+            // co-op, and its bottle in the world.
+            .add_plugins((drink_contest::DrinkContestPlugin, drink_coop::DrinkCoopPlugin, drink_world::DrinkWorldPlugin))
             // Co-op's social layer: the interaction wheel, one conversation per NPC, name
             // tags and pings, emotes (nothing runs outside a session but the emote wheel).
-            .add_plugins((coop_social::CoopSocialPlugin, coop_companions::CoopCompanionsPlugin, coop_talk::CoopTalkPlugin, extra_games::ExtraGamesPlugin, world_marks::WorldMarksPlugin, emotes::EmotesPlugin, safe_zone::SafeZonePlugin))
+            .add_plugins((coop_social::CoopSocialPlugin, coop_companions::CoopCompanionsPlugin, coop_talk::CoopTalkPlugin, extra_games::ExtraGamesPlugin, coop_party::CoopPartyPlugin, lobby_settings::LobbySettingsPlugin, world_marks::WorldMarksPlugin, emotes::EmotesPlugin, safe_zone::SafeZonePlugin))
+            // Co-op matches: darts, pool, Five Finger Fillet (extra games, sessions only).
+            .add_plugins((coop_tables::matches::MatchViewsPlugin, minigames::MinigamesPlugin, pool::PoolPlugin, match_lobby::MatchLobbyPlugin, table_spots::TableSpotsPlugin))
 
             .add_plugins(ui_pointer::UiPointerPlugin)
             .add_plugins(intro::IntroPlugin)
@@ -602,7 +725,13 @@ impl Plugin for PlayPlugin {
             .add_plugins(tweaks::TweaksPlugin)
             .add_plugins(hardcore::HardcorePlugin)
             .add_plugins((ui_colour::UiColourPlugin, language::LanguagePlugin))
-            .add_plugins((casino_hud::CasinoHudPlugin, flourish::FlourishPlugin, poker_tables::PokerTablesPlugin));
+            .add_plugins((casino_hud::CasinoHudPlugin, flourish::FlourishPlugin, poker_tables::PokerTablesPlugin))
+            .add_plugins(codemod_p2b::CodemodPhase2bPlugin)
+            .add_plugins(codemod_p2b1::CodemodPhase2b1Plugin)
+            .add_plugins(codemod_p2c::Phase2cPlugin)
+            .add_plugins(codemod_p2c1::CodemodPhase2c1Plugin)
+            .add_plugins(codemod_p2d::CodemodPhase2dPlugin)
+            .add_plugins(codemod_p4b::CodemodPhase4bPlugin);
         test_aid::setup(app);
         stress::setup(app);
         if benchmark {

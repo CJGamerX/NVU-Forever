@@ -127,6 +127,12 @@ impl Game<'_> {
     /// initialize freshly started `PlayAnimationPath` sequences on their first tick, and
     /// stop one-shot sequences that reached their end [observed: `w4e_08_knvse_legacy_anim_time`, #3803].
     pub(crate) fn script_sequences_tick(&mut self) {
+        // With no sequences there is nothing to integrate or stop, and with no clocks
+        // either the last step below (dropping the clocks of sequences gone) has nothing
+        // to drop: the whole tick does nothing.
+        if self.anim_paths.sequences.is_empty() && self.anim_paths.sequence_clocks.is_empty() {
+            return;
+        }
         let updates: Vec<_> = self
             .anim_paths
             .sequences
@@ -253,6 +259,10 @@ impl Game<'_> {
             } else {
                 self.script_sequence_clock(actor, first) + sequence.clock_offset
             }
+        } else if let Some(pose) = self.knvse.pipboy_sequence.as_ref()
+            .filter(|pose| actor == FormId::PLAYER_REF && first && pose.path == key)
+        {
+            pose.time
         } else {
             self.script_sequence_clock(actor, false) + self.knvse.offsets.get(&(actor, key)).copied().unwrap_or(0.0)
         }
@@ -430,7 +440,9 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // [observed: Idle reads 1 on a standing actor]
         "isanimplayingalt" => {
             let want = text(args, 0);
-            XVal::Num(f64::from(u8::from(g.senses.anim.get(&a).and_then(|s| s.group).is_some_and(|gr| gr.eq_ignore_ascii_case(&want)))))
+            let pipboy = a == FormId::PLAYER_REF && want.eq_ignore_ascii_case("pipboy") && g.knvse.pipboy_sequence.is_some();
+            let locomotion = g.senses.anim.get(&a).and_then(|s| s.group).is_some_and(|gr| gr.eq_ignore_ascii_case(&want));
+            XVal::Num(f64::from(u8::from(pipboy || locomotion)))
         }
         "getanimationsbyanimgroup" => {
             let want = text(args, 0);

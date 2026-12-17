@@ -193,6 +193,25 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
   left of a 1280 × 960 image. So the screen shows the canvas to about 964 across and 731
   down. NVForever draws the menus into such an image (interface lengths are its pixels)
   and puts it on the screen as it is.
+- **Stock screen bounds** [observed: read-only extraction of the first-person
+  `pipboyarm.nif` and `pipboyarmfemale.nif` from a staged `Fallout - Meshes.bsa`,
+  decoded with `fnvtool nif decode`]. Taking the minimum and maximum of each axis
+  over the 56 screen UVs in each model gave the same corners for both arms,
+  approximately (−0.010453255, 0.001969397) and (0.75292575, 0.7624793).
+- **Wider screen layout** [observed: [2026-12-11 original-game comparison in
+  #7026](https://github.com/LootJunkieAzza/NVForever/pull/7026#issuecomment-7642534976)].
+  Fallout New Vegas 1.4.0.525 with `FalloutNV.esm` alone, xNVSE 6.4.9 and JIP LN
+  57.30 for menu automation. The run started in Doc Mitchell's house and captured
+  Items and Stats in Goodsprings at noon, at 1280 × 720. The as-installed Vanilla
+  Style Pip-Boy 3000 v1.0 male arm retained stock bounds. With its 56 screen UV
+  pairs normalized to [0, 1] on each axis in a synthetic control, the original
+  menu left more unused glass on the right and bottom.
+- **Screen mapping and selection** [design] NVForever uses a zero origin and 0.8
+  extent for every screen mesh and selects one eligible visible screen for
+  the menu material, mouse, touch, map projection and aim aid. Input uses the
+  selected screen's posed geometry and the inverse of the canvas mapping.
+  Clearing the claim allows the flat display even on a stock rig with all
+  screens hidden. The aid uses double precision for UV triangle arithmetic.
 - **Colour** [observed: private job pipboy_special_device_base]: a filled bar in the
   original at noon in Goodsprings, level view, is about (177, 133, 47), dimmer than the
   playtest shots below, about (206, 163, 57) indoors and (201, 161, 54) at dusk. Whether the
@@ -477,8 +496,11 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
   - The selected item (the row under the pointer is selected) at the right
     [documented: places, `inventory_menu.xml`, `item_stats_display.xml`]: its picture
     (ICON) in `IM_ItemIcon` (450, 10, 380 square); its figures in `IM_ItemInfoRect`
-    (385, 340, 446 × 150), cards a third of it wide and high, 10 apart: DAM (WEAP base
-    damage) or DT (ARMO DNAM) at the left, WG and VAL; a weapon's STR (its Strength
+    (385, 340, 446 × 150), cards a third of it wide and high, 10 apart: DAM (the damage
+    a shot does: WEAP base damage at the item's condition and the player's skill, as
+    combat counts it, combat-rules.md §17; observed: the 9mm Pistol's 9, 9, 8, 5 at 100,
+    75, 50, 10 %, #7273) or DT (ARMO DNAM at the item's condition, the share the heading
+    adds up; observed: 10, 8, 6 at 50, 24.8, 0.4 %, #7256, #7272) at the left, WG and VAL; a weapon's STR (its Strength
     requirement) over VAL; the second row CND (a bar 62 in, 15 down, 20 high, 72 short
     of the card) and beside it, two cards and 10 wide, the ammunition ("20ga (2/30)":
     the AMMO short name, then what a clip holds of what is carried over what is
@@ -498,7 +520,9 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
       hypothesis: formula]: the damage a shot does at the item's condition
       (combat-rules.md §17) times its shots a second (an automatic weapon's fire rate,
       else its attack shots a second, else one), rounded [hypothesis: the GECK wiki's
-      Weapons page names damage and fire rate as the DPS calculator's inputs]. Shown in
+      Weapons page names damage and fire rate as the DPS calculator's inputs]. Since
+      #7273 the card's DPS is (DAM + the critical's share a shot) times its shots a
+      second, as `GetCalculatedWeaponDPS` counts it (combat-rules.md §17). Shown in
       the container and barter figures only: the original's ITEMS page has no DPS card
       (2026-10-24, below) [observed: the owner's ITEMS screenshots].
     - **The weapon's skill badge** (2026-10-24; replaces the ammunition's picture and
@@ -674,7 +698,9 @@ is the top left 85 × 92 of `head.dds`) [observed].
     `stats/mod.rs::use_hints`; #1899] On RAD, keyboard A and controller A/Cross both
     belong to RadAway while its hint is shown: use one carried item through the inventory's
     `ItemUsed` path and stay on Status > RAD. With none carried the hint is dim and
-    the press uses nothing and still stays on RAD. Rad-X remains unimplemented.
+    the press uses nothing and still stays on RAD. Rad-X is not used from RAD: its hint
+    stays dim and X does nothing [design]; whether the original uses it there is observer
+    check 7748-rad-x-from-the-stats-rad-page [hypothesis].
     A press that opened the page or changed its tab or frame is spent: the view's
     keys do not act on that frame, so A stepping from S.P.E.C.I.A.L. back to a Status
     left on RAD uses no RadAway [design: `stats/mod.rs::prepare`]. A box over the
@@ -784,7 +810,7 @@ is the top left 85 × 92 of `head.dds`) [observed].
   `perk=<FormID>` / `fame=<FormID>=<n>` to give the player something to show; each step and each selection is logged ("pipboy stats:
   Skills: Science 15 selected"), and a summary when a tab is drawn ("pipboy stats: LVL 1,
   HP 200/200, AP 80/80, XP 0/200; 7 S.P.E.C.I.A.L., 13 skills, …").
-  [design: `tools/smoke/scenarios.toml`, `engine/nvf-play/src/test_aid.rs`]
+  [design: `tools/smoke/scenarios/`, `engine/nvf-play/src/test_aid.rs`]
   `pipboy-stats-rad-radaway` presses real keyboard A on RAD with RadAway carried,
   requires its use and forbids a General-tab log. `pipboy-stats-cnd-limb-pad`
   uses `NVF_PLAY_TEST_KEYS=24:pad-X,25:pad-X`: a synthetic controller's West button
@@ -1100,7 +1126,11 @@ found for them.
 Tab 0, the last of #1513, as §5.1.2. Which sub-page: `stats_status_container/user0`, 0 CND, 1 RAD,
 2 EFF, 3 H2O, 4 FOD, 5 SLP; each button's `_selected` and each page's tiles follow it by the file
 [observed: the runs]. The display is left empty. Also on the root: `user1` the meter's value, the
-rads [observed: the runs, 0, then 450; hypothesis: a need's on its own page], `user2` 1000, the maximum;
+rads [observed: the runs, 0, then 450]; `user11`, `user12`, `user13` dehydration, hunger and sleep
+deprivation, which the arrows of H2O, FOD and SLP read (`stats_h20_arrow`, `stats_hunger_arrow`,
+`stats_sleep_arrow`: their track times `StatsMenu/user11`..`user13` over `user2`) [observed:
+`menus\main\stats_menu.xml`, 2026-12-07, #6524; before, a need was written to `user1` on its own
+page and its arrow stayed at 0]; `user2` 1000, the maximum;
 `user3`, `user4`, `user9`, `user10`, `_meter_height` stay the file's.
 
 | Tile and trait | Code writes | From [design] |
@@ -1113,7 +1143,7 @@ rads [observed: the runs, 0, then 450; hypothesis: a need's on its own page], `u
 | `stats_player_name/string` | "<name> - <`sStatsLVLAbbrev`> <level>": the hand-built page's "Level" is off the original's screen, so the setting's word | `Snapshot` |
 | hint `button_text/string` | a count in parentheses when some are carried, the item's name from its record | `model::hint_text`, `Hints` |
 | hint `_PCButtonText` | the key: `sPCMenuHintS`, `E`, `A`, `X`, with a controller the button's | `pad::game_hint` |
-| hint `target` | `Hints::lit` [owner 2026-10-27]: the file's alpha follows it, and a dim hint lets the pointer through, so behind the switch it cannot be clicked to be told why not; `brightness` is no signal [observed: the runs] | the hand-built rule of when; the original lights RadAway and Rad-X too, which are not used from here |
+| hint `target` | `Hints::lit` [owner 2026-10-27]: the file's alpha follows it, and a dim hint lets the pointer through, so behind the switch it cannot be clicked to be told why not; `brightness` is no signal [observed: the runs] | the hand-built rule of when; the original lights RadAway and Rad-X too; Rad-X is not used from here, whether the original uses it is observer check 7748-rad-x-from-the-stats-rad-page [hypothesis] |
 | hint `visible` | CND's two on CND, RAD's two on RAD, none else [observed: the runs] | `StatusShown` |
 | `stats_rad_resist_level/string`, `stats_player_rads/string` | "<n>%"; the rads, empty at 0 [observed: the runs] | `Snapshot` |
 | `stats_rads_mid/string`, `stats_rads_max/string` | 500 and 1000 [observed: the runs' shot] | `stats::RAD_MAX` |
@@ -1735,9 +1765,9 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
   pans it [design]; the pointer's own moves are followed, not Bevy's drag events, which
   ended at once because the map's nodes are drawn again as the highlight box follows the
   pointer (the owner's list 5, item 52). Test aid: `drag=<dx>:<dy>`.
-- **On a controller** [observed: the original] the right stick moves the highlight box
-  and, pushed past an edge, pans the map; the left stick's up and down zooms in and out
-  smoothly while held (the cursor and zoom speeds are design); see controller.md §3.
+- **On a controller** the left stick moves the highlight box and, pushed past an edge,
+  pans the map; the right stick's up and down zooms in and out smoothly while held
+  [observed: a player's report of the original, #6675; the opposite was built first, from a claim with no source recorded, and no capture of the original with a controller settles it yet] (the cursor and zoom speeds are design); see controller.md §3.
 - Checking it: as §7 with `page=data` and `tab=<0-4>`; `key=down|up|use` steps move and
   act on the DATA lists too. A run with a note, quests and the radio on:
   `NVF_PLAY_TEST_SCRIPT=3:info:0x001057E8:DocMitchellREF,4:start:VCG02,4.5:objective:VCG02:3,5:objective_done:VCG02:3,5.1:objective:VCG02:5`
@@ -1901,8 +1931,8 @@ Quests where nothing is said:
 |---|---|---|
 | The stations the Pip-Boy receives here (`crate::radio`'s list) | `MM_ListMarkerTemplate` rows under `MM_RadioStationList`, kept by the station's base FormID: `string`, `_selected` (the one playing: filled square), `_ShowEmptyMarker` 0, `_TextAlpha` 255; the list's `_enabled` 1 | The hand-built rows' words and square. Which template the original's code makes the stations from is not known [hypothesis: the marker template, as the playing station's square shows on the original's screenshots]. A click (`UseRecord`) or Enter tunes to the station, or turns the radio off on the one playing, the hand-built page's rule (`use_row`). |
 | The list's scroll | its own (`list::ListView`), as Quests' | The wheel over the page moves it. |
-| The waveform panel | `MM_WaveformRect/visible` 1 on Radio, 0 on the other tabs; `MM_Waveform/visible` 0 | Put right on every pass, as the lists' `visible`. The file's frame draws: its two tick meters and its centre line. `MM_DataRect` is hidden (`visible` 0, `_ItemType` 0). |
-| The trace while the radio plays (`data::WaveScope`) | none: painted over the tiles (`data::trace_over_tiles`), inside `MM_WaveformRect`'s box as laid out, cut to it | The hand-built trace (§5.3), its proportions scaled from the 350 square to the box measured (at 350 exactly the hand-built numbers: the line 5 short and 8 over the middle, 110 high at the loudest), in the hand-built line's colour, above the page's tiles in the Pip-Boy's image, as the hotkey panel over ITEMS (§5.2.1). No flat line of its own: the file's centre line stands under it, and alone while the radio is off. |
+| The waveform panel | `MM_WaveformRect/visible` 1 on Radio, 0 on the other tabs; `MM_Waveform/visible` 0; `MM_WaveformCenterLine/visible` 0 while playing (`Pane::Wave { on: true }`), 1 when off (`on: false`) | Put right on every pass, as the lists' `visible`. The file's frame draws its two tick meters, and its centre line only when the radio is off. `MM_DataRect` is hidden (`visible` 0, `_ItemType` 0). |
+| The trace while the radio plays (`data::WaveScope`) | none: painted over the tiles (`data::trace_over_tiles`), inside `MM_WaveformRect`'s box as laid out, cut to it | The hand-built trace (§5.3), its proportions scaled from the 350 square to the box measured (at 350 exactly the hand-built numbers: the line 5 short and 8 over the middle, 110 high at the loudest), in the hand-built line's colour, above the page's tiles in the Pip-Boy's image, as the hotkey panel over ITEMS (§5.2.1). While the radio plays, `MM_WaveformCenterLine` is hidden so the trace is the single line in the panel; when the radio is off, the file's centre line shows alone. |
 | The hints | A Tune with a controller, none with the keyboard | `tab_buttons`. |
 
 **What the code writes on the World Map** [design]: the model's (`pipboy::data::world_map`,
@@ -1922,8 +1952,8 @@ is drawn.
 | The widths | the hotrect's `user0` 24, `user1` 56, `user2` 40 | The hand-built page's sizes (§5.3). |
 | The markers the player knows (`known`), by reference | `MapMarkerTemplate` rows under the hotrect, kept by the marker's FormID: `_x`/`_y` (§5.3's projection, each marker by its own worldspace's numbers), `filename` (its icon, `model::marker_icon`), `_selected` (the marker the highlight box is on, the model's pick), `_LocationName`, `_MarkerIndex` | Made once and kept across frames and while the page goes down and up; a marker found or gone adds or unloads its row alone, and a frame whose markers did not change writes none of them (a pan or a zoom writes only the picture). The original makes them every update. |
 | The active quest's targets, by reference; the custom marker | `WorldMapQuestMarkerTemplate` rows under the hotrect: `_x`/`_y`, `filename` (`glow_hud_compass_objective_marker.dds`; the custom marker's `glow_hud_compass_pc_marker.dds` at depth 5) | The custom marker from the quest markers' template [hypothesis: the capture shows it as wide as they are, §5.3]. |
-| The dotted lines (#2054) | `WaypointTemplate` nodes under the hotrect at the arrow (named `WaypointStart`) and at each line's end (`WaypointIcon`); under the start node a `PathLineTemplate` line to each end: `user0` its length at a magnification of 1 (the window's units), `rotateangle` its direction (radians, from the window's x axis, y down); each line marked `OUTSIDE_CLIP`, so the map's window cuts it and its node's `clips` does not (#4685: the node's box had cut it to nothing outside the node) | As the hand-built lines (§5.3); one line per end from the arrow [hypothesis there]. The tile painter turns the line by `rotateangle` about the file's `rotateaxisx`/`rotateaxisy` (its left middle), clockwise with y down, as the hand-built line turns [hypothesis: the sense]. The nodes' and lines' size, `zoom`, `tile` and brightness are the file's (their brightness the arrow's, above). The original's line to the custom marker shows as small separate dots; its node read `width` 17.41, its line `height` 5.804, `rotateangle` 0.377 and -0.01 (radians) and `user0` the line's width plus 4 [observed: a capture of the original's World Map at 1280x720, 2026-11, heading 0]: radians and the length less 4 as here; its nodes are 0.8 of a marker width of 21.76 where NVForever gives 24 (`user0`, the hand-built page's), a known difference. |
-| The player's arrow | `MM_WorldMapCursor`: `_x`/`_y`, `rotateangle` the heading and the picture's own angle (radians, clockwise; `data::arrow_turn`, §5.3), `visible` while the player is on this map; `brightness` 255 when it has none | Its place, size and `zoom` (its width × 3.5, which draws `glow_cursor.dds`, 32 × 64 texels with its arrow in the top half, at 1.4 times its texels cut to the box) are the file's; the tile painter turns it about its middle (the file's axis traits). The original's arrow is a sharp triangle [observed: a capture of the original's World Map at 1280x720, 2026-11, heading 0], as this crop draws it. The brightness: the waypoint nodes and the dotted lines copy the arrow's, which the file does not give; a trait a tile does not have reads 0 in the tree while the painter draws a tile without one at 255, so the code gives the arrow 255 while nothing else gave it one (else the copies draw black). |
+| The dotted lines (#2054) | `WaypointTemplate` nodes under the hotrect at the arrow (named `WaypointStart`) and at each line's end (`WaypointIcon`); under the start node a `PathLineTemplate` line to each end: `user0` its length at a magnification of 1 (the window's units), `rotateangle` its direction (radians, counter-clockwise from the window's +x axis, y down); each line marked `OUTSIDE_CLIP`, so the map's window cuts it and its node's `clips` does not (#4685: the node's box had cut it to nothing outside the node) | As the hand-built lines (§5.3); one line per end from the arrow [hypothesis there]. The tile painter turns the line by `rotateangle` about the file's `rotateaxisx`/`rotateaxisy` (its left middle), counter-clockwise with y down [observed: menu-xml.md §3.1.4; pipboy.md §5.3]. The nodes' and lines' size, `zoom`, `tile` and brightness are the file's (their brightness the arrow's, above). The original's line to the custom marker shows as small separate dots; its node read `width` 17.41, its line `height` 5.804, `rotateangle` 0.377 and -0.01 (radians) and `user0` the line's width plus 4 [observed: a capture of the original's World Map at 1280x720, 2026-11, heading 0]: radians and the length less 4 as here; its nodes are 0.8 of a marker width of 21.76 where NVForever gives 24 (`user0`, the hand-built page's), a known difference. |
+| The player's arrow | `MM_WorldMapCursor`: `_x`/`_y`, `rotateangle` the negated heading and picture angle (radians, counter-clockwise; `-data::arrow_turn`, §5.3), `visible` while the player is on this map; `brightness` 255 when it has none | Its place, size and `zoom` (its width × 3.5, which draws `glow_cursor.dds`, 32 × 64 texels with its arrow in the top half, at 1.4 times its texels cut to the box) are the file's; the tile painter turns it about its middle (the file's axis traits). The original's arrow is a sharp triangle [observed: a capture of the original's World Map at 1280x720, 2026-11, heading 0], as this crop draws it. The brightness: the waypoint nodes and the dotted lines copy the arrow's, which the file does not give; a trait a tile does not have reads 0 in the tree while the painter draws a tile without one at 255, so the code gives the arrow 255 while nothing else gave it one (else the copies draw black). |
 | The highlight box, its name and a marker's reputation | `MM_MapHighlightBox`: `x`/`y` its middle on the model's highlight (in its own window's units: the map's window's offset from it added), `visible` 1, `_Title` the name and on a second line the reputation's (`model::reputation_line`) | The model's highlight: at the pointer over the map, else where it was left; on a marker within reach that marker's place [hypothesis there]. |
 | The windows | `MM_WorldMap_ClipWindow/visible`, `MM_Highlight_ClipWindow/visible` 1; the clip windows turned on (`item_menu::mark_menu`) | Put right on every pass. |
 | The place and the time | as on Quests | The shared headline writer. |
@@ -1945,8 +1975,23 @@ takes as the picture the rows' texture coordinates are of [design: the file has 
 | The outline's picture, once made | the hotrect's `filename` `nvf:local_map`, the runtime picture (`tiles::runtime_images`) given the outline's texture and its size in texels before the name is written; given again for each new outline (a new revision, so the painter repaints though the name stays); taken away when there is none; empty while the grid is being made | Painted from the hotrect's traits, outside the tree, as the World Map's picture. The outline is made anew when the map is dragged off it, the player goes elsewhere or in or out, and its picture once its grid is filled in (a few hundred rays a frame), so the picture comes as it fills in and is replaced as the place changes. |
 | The doors leading elsewhere and the markers the player knows near (outdoors) | `MapMarkerTemplate` rows by reference: `_x`/`_y` (the frame's texture coordinates), `filename` (the door icon or the marker's), `_selected`, `_LocationName` | Every door of the cells read and every known marker of this worldspace, those outside the window too (its clip window cuts them), so a pan or a zoom keeps their rows; the hand-built page still draws only those inside the window and a marker's width more (`data::WorldParts::rows`). |
 | The active quest's targets here, the custom marker in this space | `LocalMapQuestMarkerTemplate` rows by reference (the file's template keeps them inside the window), the custom marker's picture at depth 5 | No dotted line [observed: the original's Local Map has none, §5.3]. |
-| The player's arrow | `MM_LocalMapCursor`: `_x`/`_y`, `rotateangle` the heading and the picture's own angle (`data::arrow_turn`), `visible` 1 (the file's 0) | Turned about its middle by the file's axis traits. |
+| The player's arrow | `MM_LocalMapCursor`: `_x`/`_y`, `rotateangle` the negated heading and picture angle (`-data::arrow_turn`), `visible` 1 (the file's 0) | Turned about its middle by the file's axis traits. |
 | The highlight box | as on the World Map, its name a door's place name or a marker's | No reputation line. |
+
+**Stock headline/tab overlap verdict** [documented: installed `Fallout - Misc.bsa`,
+sha256 `61a2fdcff07eda5a19ceea6bb9cf661b250d36a231818e33d3d23be94f9299c2`,
+`map_menu.xml` extracted with `fnvtool`; re-verified 2026-12-09]: the tiles are
+`MM_MainRect` (y 50, height 650), `MM_HeadlineRect` (height 50, no own vertical
+offset, spanning 50–100), `MM_LocalMap_ClipWindow` (y 50 relative to the main
+rect, height 500, spanning 100–600) and `MM_Tabline` (y 650). The headline
+shares only a boundary with the map and the tabs start 50 units below it:
+**no overlap at either edge**. [design, #7019] On the Local Map only,
+`order_local_map` draws the visible headline subtree over the map when it
+crosses the window’s top edge, and the visible tab subtree when it crosses
+the bottom edge. The final piece indices determine draw order. Terrain,
+markers and the player arrow retain their relative order and existing clips,
+so they can remain visible through gaps in the bars. Unrelated pieces keep
+their slots. The stock layout and World Map keep their existing order.
 
 **The World Map's input** [design]: the tiles take the tabs and the hints (T8, as on the other
 tabs); the map's drag, the wheel's zoom, the controller's sticks, the highlight box and picking
@@ -2070,11 +2115,13 @@ and hits on the real file; their logs cannot prove pixels, only their shots can.
 on mouseover), which the hand-built page does not draw; the file's own hint rules are not used.
 Radio's waveform: the original animates `MM_Waveform` (which animation, and whether its centre line
 shows under it, is not known); here `MM_Waveform` stays hidden and the hand-built trace is painted
-over the file's frame, its centre line standing under the trace while the radio plays (the
-hand-built panel draws no flat line then). The World Map: the picture is a piece the page paints from
+over the file's frame, while `MM_WaveformCenterLine` is hidden whenever a station plays
+(`Pane::Wave { on: true }`) so the hand-built trace is the single line in the panel (avoiding two
+parallel horizontal lines where the trace's baseline differs from the file line's `y = 166`) and
+shown again when no station plays (`on: false`). The World Map: the picture is a piece the page paints from
 the file's hotrect's traits, outside the tree; the markers are kept, not made every update; the
-arrow and the dotted lines turn by `rotateangle` as the tile painter reads it (radians, clockwise
-with y down, about the file's `rotateaxisx`/`rotateaxisy` [hypothesis: the sense]); the question boxes are
+arrow and the dotted lines turn by `rotateangle` as the tile painter reads it (radians, counter-clockwise
+with y down, about the file's `rotateaxisx`/`rotateaxisy` [observed: menu-xml.md §3.1.4; pipboy.md §5.3]); the question boxes are
 NVForever's own box painted over the tiles (the original's box is another menu, not read here); the
 reputation's line is the hand-built page's words; the Local Map's picture is NVForever's
 outline of the collision (§5.3), not the original's picture of the place from above, and its frame
@@ -2240,7 +2287,7 @@ and the disabled-warm path keep their opening-frame sound. A cancelled hidden op
 has no access sound.
 The treatment's visible log is independent of when its layers were prepared.
 
-[design: `tools/smoke/scenarios.toml`, `engine/nvforever/src/pipboy_ready.rs`]
+[design: `tools/smoke/scenarios/`, `engine/nvforever/src/pipboy_ready.rs`]
 Run `pipboy-first-open` and `pipboy-first-open-no-warm`, then the unchanged
 `pipboy-screen-menu` and `pipboy-screen-menu-unworn`. `NVF_PLAY_TEST_PIPBOY_DRAW=1`
 installs the logging system only for the aid. Its first visible render report is
@@ -2259,7 +2306,7 @@ actual queued main entries and prepass cache, excluding the world's. IDs are loc
 each run. Both scenarios enable shader definitions and the submission report.
 
 [design: `engine/nvforever/src/pipboy_ready.rs`, `engine/nvf-play/src/pipboy.rs`,
-`ui_sounds.rs`, `tools/smoke/scenarios.toml`]
+`ui_sounds.rs`, `tools/smoke/scenarios/`]
 `pipboy-first-open` asserts that the first report after pose restoration has every
 shape prepared, bound and uploaded (shapes still out of view aren't queued yet), that a
 later report has at least 15 queued and all of those ready, and forbids the first-raise
@@ -2413,4 +2460,28 @@ still need runtime checks after this review revision.
   `list_box.xml` / `scrollbar_vert.xml` layouts that declare `lb_scrollbar` or
   `scrollbar_vert_marker` as `<hotrect>` containers stay on the tile tree without
   falling back to hand-drawn pages.
+
+### High Res Local Maps INI (`HighResLocalMaps.ini`)
+
+- **INI location, key, and shipped defaults** [documented: High Res Local Maps v1.2
+  (`https://www.nexusmods.com/newvegas/mods/77963`), shipped
+  `Data\NVSE\Plugins\HighResLocalMaps.ini`; no DLL or source code consulted]:
+  - Path: `Data\NVSE\Plugins\HighResLocalMaps.ini` (resolved case-insensitively through
+    the VFS).
+  - Section and key: `[Main]` `iResScale`.
+  - Shipped INI comments: `"; Set the resolution"`, `"; 0 = 256"`, `"; 1 = 512 (Default)"`,
+    `"; 2 = 1024"`, `"; Other values will fall back to default"`.
+- **NVForever outline mapping and budget scaling** [design: NVForever's own behaviour on
+  its raycast Local Map outline, not the plugin's]:
+  - **Vanilla unchanged when absent**: when `Data\NVSE\Plugins\HighResLocalMaps.ini` is
+    absent or unreadable, `HighResLocalMapsConfig::load_from_vfs` returns `None` and
+    outline generation stays at `1x` so unmodded vanilla behaviour is unchanged.
+  - **Tier-to-multiplier mapping**: when the INI is present, `[Main] iResScale` maps to
+    NVForever's Local Map outline sample-density multiplier as `0 => 1x`, `1 => 2x`,
+    `2 => 4x`, and missing or other values => `2x` default, clamped to `1..=4`
+    (`MAX_RES_SCALE`), preserving world-space extent, anchor, and marker alignment.
+  - **Cold outline raycast budget**: `pipboy::data::outline_budget` leaves vanilla
+    (`res_scale == 1`) and warm refreshes (`!cold`) at `OUTLINE_BUDGET` (`6 ms`), and
+    while cold (no previous outline image on screen yet) with `res_scale > 1` scales the
+    per-frame budget by `res_scale^2` clamped to `6x` (`1..=6`).
 

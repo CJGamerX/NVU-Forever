@@ -1164,7 +1164,7 @@ pub fn setup_rows_only(app: &mut App, file: SettingsFile) {
     app.add_systems(PostStartup, apply_stored);
     app.add_systems(PostStartup, fix_smooth_terrain.after(apply_stored));
     app.add_systems(PostStartup, check_notes.after(apply_stored));
-    app.add_systems(PostStartup, let_go_of_file.after(apply_stored).after(fix_smooth_terrain).after(check_notes));
+    app.add_systems(PostStartup, let_go_of_file.after(apply_stored).after(fix_smooth_terrain).after(check_notes).after(crate::lobby_settings::load));
 }
 
 /// After [`setup_rows_only`]'s read: no INI for the rest of the run.
@@ -1206,13 +1206,10 @@ pub fn fix_ui_scale(menu: Option<Res<crate::menu_scale::MenuScale>>, split: Opti
     }
 }
 
-/// `1`/`0` (also true/false, on/off, yes/no, any case).
+/// `1`/`0` (also true/false, on/off, yes/no, any case): the parser the launcher reads a switch by
+/// too (`nvf_settings_layout::parse_switch`).
 pub fn parse_switch(v: &str) -> Option<bool> {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "on" | "yes" => Some(true),
-        "0" | "false" | "off" | "no" => Some(false),
-        _ => None,
-    }
+    nvf_settings_layout::parse_switch(v)
 }
 
 /// `text` (an INI, or empty) with every row's state, as kept there, in `[Settings]`.

@@ -17,10 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::clock::{self, Calendar};
 use crate::form::{FormId, FormMap};
-use crate::forms::{BaseData, BaseForm, FormStore, ItemKind, LeveledEntry, SPECIAL};
+use crate::forms::{BaseData, FormStore, ItemKind, LeveledEntry, SPECIAL};
 use crate::inventory::{unequipped, Extra, Inventory, Pick};
 use crate::leveled::{self, LeveledError};
-use crate::refs::{PlacedRef, RefTable};
+use crate::refs::{EnableParent, PlacedHot, PlacedRef, RefTable};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SimConfig {
@@ -50,8 +50,17 @@ pub const DEFAULT_RESPAWN_HOURS: f32 = 72.0;
 /// game answers `GetGameSetting iHoursToRespawnCell`].
 pub const RESPAWN_SETTING: &str = "iHoursToRespawnCell";
 
-/// Whether merchant containers restock at the midnight that starts GameDaysPassed `day`:
-/// days that are 0 or 3 modulo 7, i.e. twice a week, 3 and 4 days apart.
+/// The game settings naming the two weekdays merchants restock on (GetDayOfWeek's
+/// numbering, 0 Sunday): `iMerchantRespawnDay1` and `iMerchantRespawnDay2`, by default 0
+/// and 3; "setting both of these values below 0 or above 6 will prevent merchants from
+/// ever restocking" [documented: GECK wiki Merchant Restocking; no master defines them
+/// [observed], so the built-in defaults hold, `crate::settings::builtin_default`] (#7070).
+pub const MERCHANT_RESTOCK_SETTINGS: [&str; 2] = ["iMerchantRespawnDay1", "iMerchantRespawnDay2"];
+
+/// Whether merchant containers restock at the midnight that starts GameDaysPassed `day`,
+/// given the two restock weekdays (`days`, [`MERCHANT_RESTOCK_SETTINGS`]; one outside
+/// 0..=6 is never a restock day): by default days that are 0 or 3 modulo 7, i.e. twice a
+/// week, 3 and 4 days apart.
 /// [observed in game, Ringo's cash box 0x001629C0 in two saves
 /// (docs/spec-notes/simulation.md §3): refills only ever came just after midnights 7, 10,
 /// 14, 17, 21, 24 and 28, and an emptied box was passed over at midnights 8, 9, 13, 15,
@@ -59,8 +68,9 @@ pub const RESPAWN_SETTING: &str = "iHoursToRespawnCell";
 /// emptied and whatever its last restock. That the schedule is global (GameDaysPassed
 /// modulo 7, the same for every merchant) rather than per container is hypothesis: both
 /// saves agree, other merchants are not captured]
-pub fn is_merchant_restock_day(day: i64) -> bool {
-    matches!(day.rem_euclid(7), 0 | 3)
+pub fn is_merchant_restock_day(day: i64, days: [i64; 2]) -> bool {
+    let weekday = day.rem_euclid(7);
+    days.iter().any(|&d| (0..=6).contains(&d) && d == weekday)
 }
 
 impl Default for SimConfig {
@@ -221,7 +231,8 @@ pub struct RefState {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub dropped_by: Option<FormId>,
     /// A created item reference the player dropped (by hand, a script's drop, a weapon
-    /// lost from the player's hand): in co-op every player sees it and any one can take
+    /// lost from the player's hand), or a co-op host's NPC dropped as it died
+    /// ([`World::drop_death_weapon`]): in co-op every player sees it and any one can take
     /// it [design]. Saved with the reference.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub player_drop: bool,
@@ -246,6 +257,13 @@ pub struct RefState {
     /// given collision as a dropped item (#2186).
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub shot: bool,
+    /// A dropped item still at the place the drop put it: the point it was dropped from,
+    /// its holder's position at the item's height. The engine checks the way from there to
+    /// the item before it gives the item collision, so an item put [`DROP_AHEAD`] in front
+    /// of a holder facing a wall is not left in or behind the wall (#6804); it is cleared
+    /// once the item moves. Saved with the reference.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub dropped_from: Option<[f32; 3]>,
 }
 
 impl RefState {
@@ -358,6 +376,18 @@ pub struct Activation {
     /// The base form's script, which would receive OnActivate (Layer 5).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub script: Option<FormId>,
+}
+
+/// How [`World::activate_with`] activates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActivateOpts {
+    /// The scripted `Activate` function ([`World::activate_scripted`]) rather than the
+    /// actor's own activation ([`World::activate`]).
+    pub scripted: bool,
+    /// A load door reports where it leads ([`Outcome::Teleported`]) but leaves the actor
+    /// where it is: the engine moves it itself when it crosses (seamless doors,
+    /// docs/design/seamless-doors.md) [design, #5771].
+    pub defer_teleport: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -475,8 +505,10 @@ pub struct Snapshot {
 /// bit 2 "Match PC Below Minimum Level") and zone assignment overrides
 /// (`SetRefEncounterZone`, `SetCellEncounterZone`, `SetWorldspaceEncounterZone`).
 /// Carried across same-run loads in [`WorldSession`], not saved in [`Snapshot`].
+/// Public so a cache of levels can tell whether any override changed
+/// ([`World::zone_overrides`]); its fields stay private to the crate.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct ZoneSession {
+pub struct ZoneSession {
     pub(crate) min_levels: BTreeMap<FormId, i8>,
     pub(crate) match_levels: BTreeMap<FormId, bool>,
     pub(crate) ref_zones: BTreeMap<FormId, Option<FormId>>,
@@ -492,6 +524,12 @@ impl ZoneSession {
             && self.cell_zones.is_empty()
             && self.world_zones.is_empty()
     }
+}
+
+/// The next [`World::settings_generation`]: run-wide, so no two changes share one.
+fn next_settings_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -687,12 +725,19 @@ pub struct World<'a> {
     /// Editor ID; they replace the record's value for [`World::setting_value`] readers.
     /// Kept for the session, not saved ([`WorldSession`]).
     setting_changes: BTreeMap<String, crate::settings::Setting>,
+    /// Which state of the run-time setting changes this is ([`World::settings_generation`]).
+    settings_generation: u64,
     /// The player may wear power armour (SetPCCanUsePowerArmor; the game layer keeps the
     /// flag and sets it here, [`World::set_power_armor_training`]).
     power_armor_training: bool,
     /// The player may equip a broken weapon (the player's Equip Broken Items tweak, set by
     /// the game layer, [`World::set_player_equips_broken`]) [design: docs/design/tweaks.md].
     player_equips_broken: bool,
+    /// The names scripts gave forms (SetName and its family) and those a save baked in,
+    /// over the records' FULL: the game layer keeps them and copies them here
+    /// ([`World::set_renamed`]) so the menus, which see only the world, show them (#7305).
+    /// Not saved; the stamp is the game layer's count of rename changes.
+    renamed: (u64, std::sync::Arc<BTreeMap<FormId, String>>),
     /// The player's key is not used on a lock: the engine sets it while the player's
     /// Pick Locks Even With Key tweak and Shift are on (NVForever's tweaks,
     /// docs/design/tweaks.md); not saved.
@@ -715,6 +760,9 @@ pub struct World<'a> {
     /// answers [`SimError::Deleted`]; their FormIDs are never given again
     /// (`next_dynamic` only goes up).
     deleted_created: BTreeMap<FormId, FormId>,
+    /// Created references whose state is persisted by an owning subsystem instead.
+    /// Retired IDs stay here until this world is dropped, so tombstones are excluded too.
+    transient_refs: BTreeSet<FormId>,
     /// Counts lock changes ([`World::lock`], [`World::unlock`]) so the AI can bring its
     /// nav graph's door locks in line when one changed ([`World::lock_serial`]). Not
     /// saved: every world made (a new or a restored one) starts from a number no other
@@ -811,8 +859,10 @@ impl<'a> World<'a> {
             clone_items: BTreeMap::new(),
             item_overrides: BTreeMap::new(),
             setting_changes: BTreeMap::new(),
+            settings_generation: 0,
             power_armor_training: false,
             player_equips_broken: false,
+            renamed: (0, std::sync::Arc::default()),
             player_ignores_keys: false,
             no_lock_encounter_zone_levels: false,
             zone_levels: BTreeMap::new(),
@@ -820,6 +870,7 @@ impl<'a> World<'a> {
             ref_levels: BTreeMap::new(),
             death_items: BTreeMap::new(),
             deleted_created: BTreeMap::new(),
+            transient_refs: BTreeSet::new(),
             lock_serial: serial,
             presence_serial: serial,
             presence_epoch: serial,
@@ -990,6 +1041,29 @@ impl<'a> World<'a> {
         self.player_equips_broken = on;
     }
 
+    /// The names set at run time ([`World::renamed`]), stamped with the game layer's
+    /// count of rename changes ([`World::renamed_stamp`]).
+    pub fn set_renamed(&mut self, stamp: u64, names: std::sync::Arc<BTreeMap<FormId, String>>) {
+        self.renamed = (stamp, names);
+    }
+
+    /// The stamp of the names [`World::set_renamed`] gave last: 0 for none.
+    pub fn renamed_stamp(&self) -> u64 {
+        self.renamed.0
+    }
+
+    /// The name a script gave `form` at run time, or a save baked in (SetName and its
+    /// family; the game layer's GetName reads the same), over its record's FULL.
+    pub fn renamed(&self, form: FormId) -> Option<&str> {
+        self.renamed.1.get(&form).map(String::as_str)
+    }
+
+    /// All of [`World::renamed`]'s names, shared: for a reader that names items while it
+    /// holds the world mutably.
+    pub fn renames(&self) -> std::sync::Arc<BTreeMap<FormId, String>> {
+        self.renamed.1.clone()
+    }
+
     /// Whether the player's carried key is left unused on a lock ([`World::activate`]).
     pub fn set_player_ignores_keys(&mut self, on: bool) {
         self.player_ignores_keys = on;
@@ -1035,6 +1109,17 @@ impl<'a> World<'a> {
     /// or its placed XLOC at `World::lock_read_level`, without materialising it.
     pub fn lock_of(&self, id: FormId) -> Option<LockState> {
         self.own_lock_of(self.lock_source(id))
+    }
+
+    /// Whether `target`'s lock stops `actor` now ([`World::lock_of`]), as [`World::activate`]
+    /// decides: locked, and `actor` not carrying the key that opens it (a player who ignores
+    /// keys, [`World::set_player_ignores_keys`], carries none). Read from the state `actor`
+    /// has: one never read yet carries nothing.
+    pub fn locked_against(&self, actor: FormId, target: FormId) -> bool {
+        let Some(l) = self.lock_of(target).filter(|l| l.locked) else { return false };
+        let skip_key = actor == FormId::PLAYER_REF && self.player_ignores_keys;
+        let carried = |k| self.peek(actor).and_then(|s| s.inventory.as_ref()).is_some_and(|inv| inv.count(k) > 0);
+        !l.key.is_some_and(|k| !skip_key && carried(k))
     }
 
     /// The reference holding the applicable lock. A load door without its own lock
@@ -1167,6 +1252,7 @@ impl<'a> World<'a> {
             made_at: None,
             made_rot: None,
             shot: false,
+            dropped_from: None,
             outfitted: false,
         })
     }
@@ -1252,7 +1338,7 @@ impl<'a> World<'a> {
     /// The items [`World::equip_default`] equips from `inv` (armour, then the weapon);
     /// `None` when `inventory_source` is no actor base.
     fn default_choice(&self, inventory_source: FormId, inv: &Inventory) -> Option<Vec<FormId>> {
-        if !matches!(self.forms.get(inventory_source).map(|b| &b.data), Some(BaseData::Actor(_))) {
+        if !matches!(self.forms.get(inventory_source).as_deref().map(|b| &b.data), Some(BaseData::Actor(_))) {
             return None;
         }
         // Carried order is the inventory's order (FormID order here; the engine uses the
@@ -1286,9 +1372,20 @@ impl<'a> World<'a> {
             }
         }
         // A weapon held in the hands before one thrown or laid, then the highest damage.
+        // One that can hurt nothing (the binoculars, `Item::can_hurt`) is never taken: an
+        // actor carrying only such leaves its hands empty and fights unarmed (#7803).
+        // A 0%-condition broken weapon is skipped as broken armour is (#7054): outfitting
+        // sets it equipped without `World::equip`'s broken check, and a review would pick
+        // it, have `equip` refuse it and try nothing else [design: the owner's rule,
+        // 2026-10-11, at `World::equip`: NPCs never equip a broken weapon]. The unit in use
+        // is judged (the one held, else the one `set_equipped` takes, sound units first),
+        // so a stack with a sound unit stays a choice and one with no condition is whole.
         let mut weapon: Option<((bool, f32), FormId)> = None;
         for &i in &carried {
-            let Some(it) = self.forms.item(i).filter(|it| it.kind == ItemKind::Weapon && it.drawable && !it.not_for_npcs) else { continue };
+            let Some(it) = self.forms.item(i).filter(|it| it.kind == ItemKind::Weapon && it.drawable && !it.not_for_npcs && it.can_hurt()) else { continue };
+            if inv.condition_in_use(i).is_none_or(|c| c <= 0.0) {
+                continue;
+            }
             let key = (!it.thrown, it.weapon_damage.unwrap_or(0.0));
             if weapon.is_none_or(|(best, _)| (key.0 && !best.0) || (key.0 == best.0 && key.1 > best.1)) {
                 weapon = Some((key, i));
@@ -1317,7 +1414,8 @@ impl<'a> World<'a> {
     /// cause them to review their inventory and equip the best armor and weapon they
     /// have" [documented: GECK wiki AddItem notes]. Best is the outfitting's own choice
     /// ([`World::equip_default`]); each chosen item not yet equipped is equipped, taking
-    /// off what shares its slot (a weapon replaces the weapon held). A broken weapon or a
+    /// off what shares its slot (a weapon replaces the weapon held). A broken weapon is
+    /// never the choice, so a sound one replaces one that broke in the hands (#7054); a
     /// locked slot keeps what is there. Before the actor's first outfitting nothing happens
     /// (that outfitting chooses from everything it then carries). Returns each item put
     /// on with what came off for it (the caller runs OnEquip and OnUnequip).
@@ -1399,7 +1497,10 @@ impl<'a> World<'a> {
     /// session `SetContainerRespawns` overrides before the authored `CONT` record; `false`
     /// for non-containers.
     pub fn container_respawns(&self, base: FormId) -> bool {
-        let Some(BaseData::Container(c)) = self.forms.get(base).map(|b| &b.data) else {
+        let Some(form) = self.forms.get(base) else {
+            return false;
+        };
+        let BaseData::Container(c) = &form.data else {
             return false;
         };
         self.container_respawns.get(&base).copied().unwrap_or(c.respawns)
@@ -1408,7 +1509,7 @@ impl<'a> World<'a> {
     /// `SetContainerRespawns flag [container]`: override `base`'s Respawns flag for the
     /// current session when `base` is a `CONT` record; ignored for non-containers.
     pub fn set_container_respawns(&mut self, base: FormId, respawns: bool) {
-        if matches!(self.forms.get(base).map(|b| &b.data), Some(BaseData::Container(_))) {
+        if matches!(self.forms.get(base).as_deref().map(|b| &b.data), Some(BaseData::Container(_))) {
             self.container_respawns.insert(base, respawns);
         }
     }
@@ -1436,7 +1537,8 @@ impl<'a> World<'a> {
     /// and GameHour (12) disagree by half a day, while saves keep them together]
     fn restock_merchants(&mut self, from: f64, to: f64) -> Result<(), SimError> {
         let (first, last) = (from.floor() as i64 + 1, to.floor() as i64);
-        let Some(day) = (first..=last).rev().take(7).find(|&d| is_merchant_restock_day(d)) else {
+        let days = self.merchant_restock_days();
+        let Some(day) = (first..=last).rev().take(7).find(|&d| is_merchant_restock_day(d, days)) else {
             return Ok(());
         };
         let due: Vec<(FormId, FormId)> = self
@@ -1479,7 +1581,7 @@ impl<'a> World<'a> {
 
     /// Resolve `item` to its authored [`crate::forms::Item`] record, following
     /// `TempCloneForm` item aliases registered with [`World::add_clone_item`].
-    pub fn resolve_item(&self, item: FormId) -> Option<&crate::forms::Item> {
+    pub fn resolve_item(&self, item: FormId) -> Option<crate::forms::ItemRef<'_>> {
         self.forms.item(item).or_else(|| self.clone_items.get(&item).and_then(|o| self.forms.item(*o)))
     }
 
@@ -1814,7 +1916,7 @@ impl<'a> World<'a> {
     pub fn base_entries(&self, base: FormId) -> Option<Vec<crate::forms::Entry>> {
         match self.base_edits.get(&base) {
             Some(e) => Some(e.clone()),
-            None => self.forms.entries(base).map(<[_]>::to_vec),
+            None => self.forms.entries(base).as_deref().map(<[_]>::to_vec),
         }
     }
 
@@ -1880,6 +1982,39 @@ impl<'a> World<'a> {
         self.drop_groups(from, item, groups, Placing::Ahead)
     }
 
+    /// The weapon an actor drops as it dies: its equipped unit as [`World::drop_equipped`],
+    /// or one carried unit as [`World::drop_item`] when none is equipped. Each new
+    /// reference is listed beside the body ([`RefState::dropped_by`]). With `shared` (a
+    /// co-op host's world: the one world every player sees) it is also marked
+    /// [`RefState::player_drop`], so replication sends it to the guests and a pickup by
+    /// any player takes it for all [design: the host makes the drop, the guests' games
+    /// make none].
+    pub fn drop_death_weapon(&mut self, actor: FormId, item: FormId, shared: bool) -> Result<Vec<FormId>, SimError> {
+        let refs = match self.drop_equipped(actor, item) {
+            Ok(refs) if !refs.is_empty() => refs,
+            _ => self.drop_item(actor, item, 1)?,
+        };
+        for r in &refs {
+            if let Ok(s) = self.get(*r) {
+                s.dropped_by = Some(actor);
+                s.player_drop |= shared;
+            }
+        }
+        Ok(refs)
+    }
+
+    /// A co-op guest's side of a death drop: the unit [`World::drop_death_weapon`] would
+    /// drop (the equipped one, or one carried unit when none is equipped) leaves the
+    /// actor's inventory and no reference is placed. The host's world made the drop and
+    /// its reference is sent to the guest, so the guest's copy of the body must not keep a
+    /// second copy of the weapon [design]. Returns whether a unit was taken.
+    pub fn take_death_weapon(&mut self, actor: FormId, item: FormId) -> Result<bool, SimError> {
+        let equipped: i32 = self.inventory(actor)?.take_equipped(item).iter().map(|g| g.1).sum();
+        let taken = if equipped > 0 { equipped } else { self.inventory(actor)?.remove(item, 1) };
+        self.prune_equip_locks(actor);
+        Ok(taken > 0)
+    }
+
     fn drop_groups(&mut self, from: FormId, item: FormId, groups: Vec<(Extra, i32)>, placing: Placing) -> Result<Vec<FormId>, SimError> {
         let holder = self.get(from)?.clone();
         // A z rotation turns clockwise seen from above and 0 faces +Y (world.md §4), so
@@ -1923,6 +2058,7 @@ impl<'a> World<'a> {
                     made_at: None,
                     made_rot: None,
                     shot: false,
+                    dropped_from: Some([holder.pos[0], holder.pos[1], pos[2]]),
                 },
             );
             self.note_dynamic_touch(id, Some(item));
@@ -2035,6 +2171,11 @@ impl<'a> World<'a> {
     /// Only a materialised actor is read ([`World::peek`]); `equip_at` materialises it.
     pub fn equip_check(&self, actor: FormId, item: FormId, at: Pick) -> Result<bool, SimError> {
         self.equip_check_inner(actor, item, at, false)
+    }
+
+    /// The preflight used by scripted EquipItem, including its broken-weapon rule.
+    pub fn equip_scripted_check(&self, actor: FormId, item: FormId) -> Result<bool, SimError> {
+        self.equip_check_inner(actor, item, Pick::ANY, true)
     }
 
     fn equip_check_inner(&self, actor: FormId, item: FormId, at: Pick, allow_broken: bool) -> Result<bool, SimError> {
@@ -2157,7 +2298,7 @@ impl<'a> World<'a> {
             }
             None => self.initial_base(actor)?,
         };
-        match self.forms.get(base).map(|b| &b.data) {
+        match self.forms.get(base).as_deref().map(|b| &b.data) {
             Some(BaseData::Actor(a)) => a.attributes.map(|a| a[idx] as f32).ok_or(SimError::NoActorValues(actor)),
             _ => Err(SimError::NoActorValues(actor)),
         }
@@ -2207,7 +2348,25 @@ impl<'a> World<'a> {
             return Err(SimError::SettingKind(edid.into()));
         }
         self.setting_changes.insert(k, value);
+        self.settings_generation = next_settings_generation();
         Ok(())
+    }
+
+    /// A number that changes whenever a game setting does at run time
+    /// ([`World::change_setting`], [`World::put_session`]): a cache of values read from
+    /// the settings stays good while it reads the same. 0 while no setting was changed
+    /// (the load order's values); any other value is never handed out twice in the run,
+    /// so a cache kept across a load does not mistake one world's changes for another's
+    /// [design, #7365].
+    pub fn settings_generation(&self) -> u64 {
+        self.settings_generation
+    }
+
+    /// The session's encounter-zone overrides (`SetZoneMinLevel`, `SetZoneFlag`,
+    /// `SetRef/Cell/WorldspaceEncounterZone`): a cache of zones or levels built from them
+    /// stays good while a copy of these compares equal [design, #2866].
+    pub fn zone_overrides(&self) -> &ZoneSession {
+        &self.zone_session
     }
 
     /// Carried weight against capacity. Capacity = fAVDCarryWeightsBase +
@@ -2224,9 +2383,13 @@ impl<'a> World<'a> {
     /// The capacity also holds the game layer's bonus ([`World::set_carry_bonus`]).
     fn inventory_totals(&mut self, actor: FormId) -> Result<crate::inventory::Totals, SimError> {
         self.inventory(actor)?;
+        self.inspect_inventory_totals(actor)
+    }
+
+    fn inspect_inventory_totals(&self, actor: FormId) -> Result<crate::inventory::Totals, SimError> {
         let (forms, hardcore) = (self.forms, self.cfg.hardcore);
         let rules = self.weight_rules(actor);
-        let inv = self.refs.get(&actor).and_then(|s| s.inventory.as_ref()).ok_or(SimError::NoInventory(actor))?;
+        let inv = self.inspect_inventory(actor)?;
         Ok(inv.totals_with_overrides(forms, hardcore, &rules, |id| {
             let it = self.resolve_item(id)?;
             Some((it, self.item_override(id).and_then(|o| o.weight), self.effective_power_armor(id)))
@@ -2266,6 +2429,23 @@ impl<'a> World<'a> {
         Ok(self.inventory_totals(actor)?.weight)
     }
 
+    /// An existing inventory, without materializing its reference or exposing a deleted one.
+    pub fn inspect_inventory(&self, holder: FormId) -> Result<&Inventory, SimError> {
+        if self.deleted_created.contains_key(&holder) {
+            return Err(SimError::Deleted(holder));
+        }
+        let state = self.peek(holder).ok_or(SimError::NoInventory(holder))?;
+        if state.deleted() {
+            return Err(SimError::Deleted(holder));
+        }
+        state.inventory.as_ref().ok_or(SimError::NoInventory(holder))
+    }
+
+    /// The weight already present in memory, without initializing an inventory.
+    pub fn inspect_carried_weight(&self, actor: FormId) -> Result<f64, SimError> {
+        Ok(self.inspect_inventory_totals(actor)?.weight)
+    }
+
     /// What a carrier's perks do to the weight it carries (none: every item its own weight).
     pub fn set_weight_rules(&mut self, actor: FormId, rules: crate::inventory::WeightRules) {
         if rules.is_none() {
@@ -2300,49 +2480,93 @@ impl<'a> World<'a> {
     /// [hypothesis: GECK wiki "Enable Parent"; to be captured] Does not materialise
     /// anything, so it never consumes randomness.
     pub fn is_enabled(&self, id: FormId) -> Result<bool, SimError> {
-        let own = |w: &World, id: FormId| -> Option<bool> {
-            match w.refs.get(&id) {
-                Some(s) => Some(s.enabled()),
-                None => w.placed.get(id).map(|p| !p.initially_disabled()),
-            }
-        };
-        let start = own(self, id).ok_or(SimError::UnknownRef(id))?;
-        let first_parent = if !self.own_enable.is_empty() && self.own_enable.contains(&id) {
-            None
+        self.enabled_inner(id, false)
+    }
+
+    /// Whether the reference exists, has not been deleted, and is effectively enabled.
+    pub fn present(&self, id: FormId) -> bool {
+        self.present_or(id, false)
+    }
+
+    /// Use the caller's presence policy for reference kinds absent from the simulation.
+    pub fn present_or(&self, id: FormId, untracked: bool) -> bool {
+        self.enabled_inner(id, true).unwrap_or(untracked)
+    }
+
+    fn enabled_inner(&self, id: FormId, require_present: bool) -> Result<bool, SimError> {
+        let state = self.refs.get(&id);
+        if require_present && state.is_some_and(RefState::deleted) {
+            return Ok(false);
+        }
+        let own_override = !self.own_enable.is_empty() && self.own_enable.contains(&id);
+        let edit = self.enable_parent_edits.get(&id);
+        let placed = if state.is_none() || (!own_override && edit.is_none()) {
+            self.placed.hot(id).map(|(_, row)| row)
         } else {
-            self.enable_parent(id)
+            None
         };
-        let Some(mut ep) = first_parent else {
+        let start = state
+            .map(RefState::enabled)
+            .or_else(|| placed.map(|p| p.flags & PlacedHot::DISABLED == 0))
+            .ok_or(SimError::UnknownRef(id))?;
+        let Some(mut parent) = Self::effective_parent(placed, own_override, edit) else {
             return Ok(start);
         };
         let mut invert = false;
         let mut seen_inline = [FormId(0); 8];
         seen_inline[0] = id;
-        let mut seen_len = 1usize;
-        let mut seen_overflow: Vec<FormId> = Vec::new();
+        let mut seen_len = 1;
+        let mut seen_overflow = Vec::new();
         loop {
-            let already_seen = seen_inline[..seen_len].contains(&ep.reference)
-                || (!seen_overflow.is_empty() && seen_overflow.contains(&ep.reference));
-            if already_seen || own(self, ep.reference).is_none() {
+            let (cur, slot, opposite) = parent;
+            if seen_inline[..seen_len].contains(&cur) || seen_overflow.contains(&cur) {
                 return Ok(start);
             }
-            invert ^= ep.opposite;
             if seen_len < seen_inline.len() {
-                seen_inline[seen_len] = ep.reference;
+                seen_inline[seen_len] = cur;
                 seen_len += 1;
             } else {
-                seen_overflow.push(ep.reference);
+                seen_overflow.push(cur);
             }
-            let cur = ep.reference;
-            let parent = if !self.own_enable.is_empty() && self.own_enable.contains(&cur) {
-                None
+
+            let state = self.refs.get(&cur);
+            let own_override = !self.own_enable.is_empty() && self.own_enable.contains(&cur);
+            let edit = self.enable_parent_edits.get(&cur);
+            let placed = if state.is_none() || (!own_override && edit.is_none()) {
+                if slot != PlacedHot::NO_SLOT {
+                    Some(self.placed.hot_at(slot))
+                } else {
+                    self.placed.hot(cur).map(|(_, row)| row)
+                }
             } else {
-                self.enable_parent(cur)
+                None
             };
-            match parent {
-                Some(next) => ep = next,
-                None => return Ok(own(self, cur).unwrap_or(start) ^ invert),
+            let Some(enabled) = state
+                .map(RefState::enabled)
+                .or_else(|| placed.map(|p| p.flags & PlacedHot::DISABLED == 0))
+            else {
+                return Ok(start);
+            };
+            invert ^= opposite;
+            match Self::effective_parent(placed, own_override, edit) {
+                Some(next) => parent = next,
+                None => return Ok(enabled ^ invert),
             }
+        }
+    }
+
+    fn effective_parent(
+        placed: Option<PlacedHot>,
+        own_override: bool,
+        edit: Option<&Option<EnableParent>>,
+    ) -> Option<(FormId, u32, bool)> {
+        if own_override {
+            None
+        } else if let Some(edit) = edit {
+            edit.map(|p| (p.reference, PlacedHot::NO_SLOT, p.opposite))
+        } else {
+            let row = placed.filter(|row| row.flags & PlacedHot::HAS_PARENT != 0)?;
+            Some((row.parent_id, row.parent_slot, row.flags & PlacedHot::OPPOSITE != 0))
         }
     }
 
@@ -2354,7 +2578,12 @@ impl<'a> World<'a> {
                 return *e;
             }
         }
-        self.placed.get(id).and_then(|p| p.enable_parent)
+        let (_, row) = self.placed.hot(id)?;
+        (row.flags & PlacedHot::HAS_PARENT != 0).then_some(EnableParent {
+            reference: row.parent_id,
+            opposite: row.flags & PlacedHot::OPPOSITE != 0,
+            pop_in: row.flags & PlacedHot::POP_IN != 0,
+        })
     }
 
     /// SetEnableParent: `parent` (none: no parent) in place of the record's, not
@@ -2486,6 +2715,12 @@ impl<'a> World<'a> {
     pub fn advance_real_seconds(&mut self, seconds: f64) -> Result<Calendar, SimError> {
         let scale = self.time_global(clock::TIME_SCALE)?.1 as f64;
         self.advance_hours(seconds * scale / 3600.0)
+    }
+
+    /// The two weekdays merchants restock on ([`MERCHANT_RESTOCK_SETTINGS`]), as the
+    /// settings hold them now (a plugin's or a run-time change, else the built-in 0 and 3).
+    pub fn merchant_restock_days(&self) -> [i64; 2] {
+        MERCHANT_RESTOCK_SETTINGS.map(|s| self.setting_f32(s).map_or(-1, |v| v as i64))
     }
 
     /// The respawn delay in game hours: the config's, else the `iHoursToRespawnCell`
@@ -2785,6 +3020,20 @@ impl<'a> World<'a> {
         self.put_new(id, base, cell, pos, rot, count)
     }
 
+    /// Exclude a created reference from generic snapshots when its owner saves it separately.
+    pub fn mark_transient_reference(&mut self, id: FormId) -> Result<(), SimError> {
+        if !id.is_dynamic() || !self.refs.contains_key(&id) {
+            return Err(SimError::UnknownRef(id));
+        }
+        self.transient_refs.insert(id);
+        Ok(())
+    }
+
+    /// Whether this world owns the marked transient reference.
+    pub fn is_transient_reference(&self, id: FormId) -> bool {
+        self.transient_refs.contains(&id)
+    }
+
     /// [`World::place`] under a dynamic FormID the caller chooses, which no reference
     /// has: a co-op guest's copy of a reference the host's game created, under the host's
     /// number, so the two games name it alike [design]. The dynamic counter is left as it
@@ -2839,6 +3088,7 @@ impl<'a> World<'a> {
                 made_at: Some((cell, pos)),
                 made_rot: Some(rot),
                 shot: false,
+                dropped_from: None,
             },
         );
         self.note_dynamic_touch(id, Some(base));
@@ -2866,7 +3116,7 @@ impl<'a> World<'a> {
 
     /// Definition used for activation and targeting. An admitted MISC alias borrows
     /// its original's item metadata while the reference keeps the alias as its base.
-    pub fn activation_base(&self, base: FormId) -> Option<&BaseForm> {
+    pub fn activation_base(&self, base: FormId) -> Option<crate::forms::FormRef<'_>> {
         self.forms.get(self.activation_base_id(base))
     }
 
@@ -3026,7 +3276,7 @@ impl<'a> World<'a> {
     /// references out of reach is the engine's job, not this function's. Otherwise the
     /// same as [`World::activate_scripted`].
     pub fn activate(&mut self, actor: FormId, target: FormId) -> Result<Activation, SimError> {
-        self.activate_as(actor, target, false)
+        self.activate_with(actor, target, ActivateOpts::default())
     }
 
     /// `target` is activated by the scripted `Activate` function with `actor` as the
@@ -3037,14 +3287,16 @@ impl<'a> World<'a> {
     /// activation gave 1 more; dropped stacks of 2 and 3 stimpaks gave 1 each;
     /// documented: GECK wiki Activate notes the loss of a stack]
     pub fn activate_scripted(&mut self, actor: FormId, target: FormId) -> Result<Activation, SimError> {
-        self.activate_as(actor, target, true)
+        self.activate_with(actor, target, ActivateOpts { scripted: true, ..ActivateOpts::default() })
     }
 
-    fn activate_as(&mut self, actor: FormId, target: FormId, scripted: bool) -> Result<Activation, SimError> {
+    /// [`World::activate`] or [`World::activate_scripted`], as `opts` say.
+    pub fn activate_with(&mut self, actor: FormId, target: FormId, opts: ActivateOpts) -> Result<Activation, SimError> {
+        let scripted = opts.scripted;
         self.get(actor)?;
         let t = self.get(target)?.clone();
         let base = self.forms.get(self.activation_base_id(t.base));
-        let script = base.and_then(|b| b.script);
+        let script = base.as_ref().and_then(|b| b.script);
         let done = |outcome, unlocked_with| Activation { outcome, unlocked_with, script };
         // Scripted activation of an item gives its stack on every call, whether the
         // reference was already taken or is disabled, and leaves the reference's enabled
@@ -3052,12 +3304,12 @@ impl<'a> World<'a> {
         // reference activated three times gave 1, 2, 3 stimpaks; a hand-taken one gave
         // another; a never-taken cap disabled with `Disable` still gave a cap and stayed
         // disabled; GetDisabled and GetParentCell do not change after a pick-up]
-        if let Some(BaseData::Item(it)) = base.map(|b| &b.data) {
+        if let Some(BaseData::Item(it)) = base.as_deref().map(|b| &b.data) {
             // A non-playable weapon or ammo lying in the world cannot be picked up
             // [documented: GECK wiki "Unplayable Items"; scripted activation is not
             // covered there and still gives it, hypothesis].
             if !scripted && self.effective_non_playable(t.base) && matches!(it.kind, ItemKind::Weapon | ItemKind::Ammo) {
-                return Ok(done(Outcome::NoDefault { sig: base.map(|b| String::from_utf8_lossy(&b.sig).into_owned()).unwrap_or_default() }, None));
+                return Ok(done(Outcome::NoDefault { sig: base.as_ref().map(|b| String::from_utf8_lossy(&b.sig).into_owned()).unwrap_or_default() }, None));
             }
             // A placed book flagged "Can't be Taken" stays where it is (skill-books.md
             // §4) [hypothesis: by the flag's name; the GECK wiki Book page calls the flag
@@ -3120,10 +3372,12 @@ impl<'a> World<'a> {
                     // [observed in game: leaving Doc Mitchell's house puts the player in
                     // Goodsprings, WastelandNV grid -18,0]
                     let cell = door_cell.map(|c| self.placed.exterior_cell_at(c, tp.pos).unwrap_or(c));
-                    let a = self.get(actor)?;
-                    a.cell = cell;
-                    a.pos = tp.pos;
-                    a.rot = tp.rot;
+                    if !opts.defer_teleport {
+                        let a = self.get(actor)?;
+                        a.cell = cell;
+                        a.pos = tp.pos;
+                        a.rot = tp.rot;
+                    }
                     Outcome::Teleported { to_door: tp.door, cell, pos: tp.pos, rot: tp.rot }
                 }
                 None => {
@@ -3156,7 +3410,10 @@ impl<'a> World<'a> {
                 let s = self.get(target)?;
                 let (cell, pos, rot, owner) = (s.cell, s.pos, s.rot, s.extra.owner.or(owner).filter(|&o| o != FormId::PLAYER_REF));
                 let placed = self.place(*item, cell, pos, rot, 1)?;
-                self.get(placed)?.extra.owner = owner;
+                let left = self.get(placed)?;
+                left.extra.owner = owner;
+                // As a dropped item is: in co-op the one copy every player sees and takes.
+                left.player_drop = true;
                 Outcome::Disarmed { item: *item, placed: Some(placed) }
             }
             BaseData::Projectile { item: None, .. } => Outcome::NoDefault { sig: "PROJ".into() },
@@ -3170,6 +3427,11 @@ impl<'a> World<'a> {
         self.deleted_created.get(&id).copied()
     }
 
+    /// Seed, stream and word position of the simulation RNG, without drawing from it.
+    pub fn simulation_rng_state(&self) -> ([u8; 32], u64, u128) {
+        (self.rng.get_seed(), self.rng.get_stream(), self.rng.get_word_pos())
+    }
+
     /// The world's state for a save. A created reference that was deleted (picked up, a
     /// shot that is over) is kept as its FormID and base form only, not its whole state,
     /// so saves do not grow with every item dropped and picked up (#1002) [hypothesis: the
@@ -3178,15 +3440,16 @@ impl<'a> World<'a> {
     pub fn snapshot(&self) -> Snapshot {
         let gone = |id: &FormId, s: &RefState| id.is_dynamic() && s.deleted();
         let mut deleted_created = self.deleted_created.clone();
-        deleted_created.extend(self.created().filter(|(id, s)| gone(id, s)).map(|(id, s)| (id, s.base)));
-        let kept = |id: &FormId| !deleted_created.contains_key(id);
+        deleted_created.retain(|id, _| !self.transient_refs.contains(id));
+        deleted_created.extend(self.created().filter(|(id, s)| !self.transient_refs.contains(id) && gone(id, s)).map(|(id, s)| (id, s.base)));
+        let kept = |id: &FormId| !self.transient_refs.contains(id) && !deleted_created.contains_key(id);
         let (clock_hour, clock_days_passed) = self.fine_clock.saved();
         Snapshot {
             format: SNAPSHOT_FORMAT.into(),
             config: self.cfg,
             rng_word_pos: self.rng.get_word_pos().to_string(),
             next_dynamic: self.next_dynamic,
-            refs: self.refs.iter().filter(|(id, s)| !gone(id, s)).map(|(&k, v)| (k, v.clone())).collect(),
+            refs: self.refs.iter().filter(|(id, s)| !self.transient_refs.contains(id) && !gone(id, s)).map(|(&k, v)| (k, v.clone())).collect(),
             globals: self.globals.clone(),
             clock_hour,
             clock_days_passed,
@@ -3200,8 +3463,8 @@ impl<'a> World<'a> {
             // The same `kept` set as the references: a pruned one keeps no source.
             created_inventory_sources: self.created_inventory_sources.iter().filter(|(id, _)| kept(id) && self.refs.contains_key(id)).map(|(&k, &v)| (k, v)).collect(),
             power_armor_training: self.power_armor_training,
-            carry_bonus: self.carry_bonus.clone(),
-            weight_rules: self.weight_rules.clone(),
+            carry_bonus: self.carry_bonus.iter().filter(|(id, _)| !self.transient_refs.contains(id)).map(|(&k, &v)| (k, v)).collect(),
+            weight_rules: self.weight_rules.iter().filter(|(id, _)| !self.transient_refs.contains(id)).map(|(&k, &v)| (k, v)).collect(),
             default_open: self.default_open.iter().filter(|(id, _)| kept(id)).map(|(&k, &v)| (k, v)).collect(),
             deleted_created,
         }
@@ -3222,6 +3485,7 @@ impl<'a> World<'a> {
     /// Take over what lasts for the session ([`World::take_session`]).
     pub fn put_session(&mut self, s: WorldSession) {
         self.setting_changes = s.setting_changes;
+        self.settings_generation = if self.setting_changes.is_empty() { 0 } else { next_settings_generation() };
         self.leveled_edits = s.leveled_edits;
         self.base_edits = s.base_edits;
         self.container_respawns = s.container_respawns;
@@ -3291,3 +3555,11 @@ impl<'a> World<'a> {
 #[cfg(test)]
 #[path = "non_actor_created_tests.rs"]
 mod non_actor_created_tests;
+
+#[cfg(test)]
+#[path = "placed_hot_tests.rs"]
+mod placed_hot_tests;
+
+#[cfg(test)]
+#[path = "activate_tests.rs"]
+mod activate_tests;

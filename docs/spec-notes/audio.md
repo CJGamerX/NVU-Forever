@@ -338,6 +338,11 @@ were not read.
   route, which has no script playback ID. `GetSoundPlayers` and `StopSoundLooping` ignore
   these animation-key entries, preserving stock script behavior and avoiding a false
   report that an engine one-shot was stopped.
+- `SoundPath:` keys (kNVSE, [ext-knvse.md §8](ext-knvse.md#8-kf-soundpath-text-keys-7948),
+  #7948) play a `.wav`/`.ogg` file or a random file from a folder relative to
+  `Data\Sound\` through `nvf_play::sfx::PlaySoundPath`: 2D at the listener in player first
+  person, 3D at the actor's position in player third person and for NPCs within
+  `ACTOR_RANGE`.
 - `Enum: Left`/`Right`: a ray down from the feet; on the landscape, the texture showing
   most there (the default texture where none shows on more than half) gives the
   material, on a placed object the triangle's code; the family by
@@ -995,7 +1000,9 @@ creature_sound_survey` (FalloutNV.esm alone; `--show <CREA edid>`, `--near x,y,r
   within the sound's reach, Play At Random rolls its chance once a second, hours apply).
   Sounds with neither flag are not played.
 - **Load doors** [hypothesis]: activating a door that leads elsewhere plays its open sound
-  (DOOR `SNAM`) at the listener as the player goes through.
+  (DOOR `SNAM`) at the listener as the player goes through. A locked door the player
+  cannot open (no key, before a lockpick) plays only the lock's sound, not its open
+  sound [design, #6980: a player report heard both].
 
 ### 14.4 Shell casings
 
@@ -1142,6 +1149,48 @@ sound with `RUST_LOG=info,nvforever::anim_sounds=debug,nvf_play::ambient=debug`.
 Foot` (12 in 25 s), their conscious sound now and then, 4 hits and a death of
 00109A39 with its Hit and Death sounds, the player's jump and landing on dirt, 10
 casing knocks of 5 10mm casings. Smoke test in CLAUDE.md.
+
+### 14.8 Occlusion (#6028)
+
+[design] NVForever's own feature, off by default; nothing here is a claim about the
+original game. How, or whether, the original muffles a sound behind a wall is not known
+and is not used to explain any difference. Sound tab switch `sound-occlusion` (Sound
+occlusion, kept in the INI) or `nvforever --sound-occlusion`.
+As built (`nvf_play::occlusion`, the decoders in `nvf_play::sfx`):
+
+- **Which sounds**: every panned sound whose place is known (§14.5's list: effects at a
+  place, objects' and creatures' sources, radios in the world, placed loops and random
+  markers) and lines said at a place, not those said through a talking activator (they
+  are heard from the activator's speaker). Sounds at the listener, interface sounds,
+  background loops, music and 2D lines have no place and are untouched.
+- **Rays**: from the eye of the nearer listener (the player, or split screen's second
+  one) to 3 points: the sound's place, and that place moved 40 units to either side,
+  level and across the line from the eye. Each ray stops 48 units short of its point, so
+  the sound's own door, the wall a shot hit, the floor under a footstep or the ceiling a
+  fan hangs from does not hide it. No point is moved up or down: a first build aimed 16
+  units above each sound and one ray higher still, and a ceiling fan in Doc Mitchell's
+  house read as wholly blocked from inside its own room, the rays grazing the ceiling
+  [observed: smoke run, 2026-12-05]. The share of the rays stopped (0, ⅓, ⅔, 1) is the
+  sound's muffle. They meet walls, floors, terrain, doors and the other static and
+  animated-static layers, props and glass (Transparent); not actors, bodies physics
+  moves, clutter, weapons, projectiles, debris, shell casings, trees, small transparent
+  objects, water, triggers or invisible walls (`occlusion::sound_filter`).
+- **How often**: a place is cast again when its last check is 0.1 s old; places within
+  16 units share one check, and a check unused for 1 s is dropped. The rays are cast after
+  every sound of the frame has started and been panned, before the output takes them, so
+  a shot behind a wall is muffled from its first sample.
+- **The sound**: the decoder eases its muffle `k` toward the target by at most a whole
+  unit in 150 ms (slower than the pan's 20 ms: the rays' steps of a third glide, a door
+  frame passing fades); its first frame takes the target as it is. The mono sample `x`,
+  after the voice filter and before the pan gains, plays as
+  `(x + k (low(x) − x)) (1 − 0.7 k)`, `low` a one-pole low-pass at 1 kHz: a wholly muffled
+  sound is the low-passed sound 10.5 dB down. At `k` = 0 the sample is untouched, bit for
+  bit, so with the switch off nothing changes. The reverb takes the muffled sound.
+- **Not built**: sound around corners through interior portals (`rooms.rs`'s room and
+  portal graph), reverb shaped by the space around the listener, HRTF.
+- **Check**: the `sound occlusion summary` line at the end of a run with the switch on
+  (checks, rays, checks at least half and wholly blocked, frames that cast and their mean
+  time); smoke scenario `sound-occlusion-doc-mitchell`.
 
 ## 15. Sounds the records name that were not played (ESM audit group 5)
 
@@ -1313,7 +1362,15 @@ From the ESM audit (docs/handoff/esm-full-audit-2026-10-24.md, gaps 7, 15, 17). 
   two with it are radios (`TopsBruceIsaacRadio`, `TopsLonesomeDrifterRadio`); Dead
   Money, Honest Hearts and Old World Blues set it on none of their 45 [observed]. The
   filter's sound is NVForever's [hypothesis]: a 350–3,200 Hz band, a mild saturation
-  and a 3.5 ms ring, at about the same level (`voice_filter.rs`).
+  and a 3.5 ms ring, at about the same level (`voice_filter.rs`). The flag is one bit
+  and the record holds no strength, so a cloth surgical mask is filtered as a power
+  armour helmet is: Fallout 3's `CG00Dad` (Tale of Two Wastelands) wears ARMO 0x0007CFF0
+  `CG00SurgicalMask`, flagged in FalloutNV.esm and TaleOfTwoWastelands.esm, so all 7 of
+  his birth-scene lines are filtered, as the data asks [observed: #6148, the player
+  report's log]. Whether the original filters a mask more lightly than a helmet (by
+  something outside the record) is open [hypothesis: no evidence either way];
+  observer check `docs/handoff/observer-checks/6148-birth-scene-idle-fade-mask.md`,
+  question 4.
 - **Talking activators are not filtered** (issue #992, observer batch o28, 2026-11-06)
   [observed]:
   - *The files are processed.* The lines said only through an activator (condition

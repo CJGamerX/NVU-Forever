@@ -257,7 +257,7 @@ fn a_placeholder_brought_back_by_a_cell_reset_is_killed_by_its_on_load() {
     let spawn = FormId(SPAWN_REF);
     assert!(g.starts_dead(spawn), "Health 0 through the pick");
     assert!(g.respawns(spawn), "Respawn through the pick (Base Data)");
-    assert!(g.is_ghost(spawn), "Is Ghost through the pick (Base Data)");
+    assert!(g.is_ghost(spawn), "Is Ghost through the list's pick");
     g.new_game();
     g.player_entered(Some(FormId(CELL_A)));
     assert!(g.is_dead(spawn));
@@ -439,15 +439,7 @@ fn a_reset_that_keeps_the_pick_keeps_the_script_instance() {
 }
 
 fn data_dir() -> Option<PathBuf> {
-    let Some(dir) = std::env::var_os("FNVLAB_DATA_DIR").map(PathBuf::from) else {
-        eprintln!("skipped: FNVLAB_DATA_DIR is not set (no game data)");
-        return None;
-    };
-    if !dir.join("FalloutNV.esm").is_file() {
-        eprintln!("skipped: FalloutNV.esm is not in {}", dir.display());
-        return None;
-    }
-    Some(dir)
+    nvf_test_data::data_dir()
 }
 
 /// The masters: the Camp Golf herd of #3228 (0x00168D44–0x00168D51, bighorner and

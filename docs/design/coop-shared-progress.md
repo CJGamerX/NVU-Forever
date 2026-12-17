@@ -28,8 +28,8 @@ Code: `fnv_game::coop` (the host's story as a guest reads it, story gate, checkp
 | XP and level | Character: quest XP, script XP and a share of kill XP (§4.2). |
 | Perks, skills, S.P.E.C.I.A.L. | Character. Perks the host's story gives a guest are taken back when it leaves, unless they are a unique reward of a claimed stage (§4.1). |
 | Karma | Character: a kill moves the killer's karma. |
-| Reputation | The host's applies in the host's world. A guest's own changes through the stages it claims and through its own acts inside those quests (§3.6). |
-| Caps, inventory | Character. Unique rewards go only to claimers (§4.1); other story items are taken back when it leaves. |
+| Reputation | The host's applies in the host's world. A guest's own changes through the stages it claims and through its own acts inside those quests (§3.6). With the host's lobby row "Shared faction standing" on, a guest's talk and Pip-Boy read the host's reputations and each player's own disguises count (`fnv_game::coop_standing`); the guest's own save keeps its own. |
+| Caps, inventory | Character. Unique rewards go only to claimers (§4.1); other story items are taken back when it leaves, hand-outs included unless the character claimed the stage that handed them out (§4.1). |
 | Map markers found | Host world, and also written into the guest's own save. |
 | Challenges, achievements | Each player's own acts only; a claimed stage gives no achievement. |
 | Clock, weather | Host world. |
@@ -64,7 +64,9 @@ Joining late fills in nothing already set.
 
 ### 3.3 Prerequisites, from the data
 
-A side quest starts from a dialogue line or a script. The conditions on the line or the script
+A side quest starts from a dialogue line or a script. A second way in is another quest's stage whose
+result script starts it; that way asks the other quest's stage (`coop_prereqs`). A stage the character
+claimed with the host counts as done for these checks, since its own world replays it first (§3.5). The conditions on the line or the script
 branch that starts it are the original's own prerequisites; `coop_prereqs` reads them from the
 load order at first use, and `fnvtool coop prereqs` prints them for review. They are checked
 against the guest's own world at its first claimed stage of a quest.
@@ -89,8 +91,8 @@ Each claimed stage goes at once into the character's claim ledger
 loads (solo or hosting), `Game::replay_claims` applies the ledger before the first frame: each
 stage in order, through the dialogue line that set it on the host when one did (its result
 script carries choices no stage records), else `SetStage`, so the stages' own scripts make the
-world match. Rewards given live are muted while it runs (`Game::coop_replaying`): RewardXP,
-items and caps to the player, AddAchievement, ShowMessage, StartConversation. A SayTo says
+world match (the engine runs it on the played world, `script::with_world`). Rewards given live are muted while it runs (`Game::coop_replaying`): RewardXP,
+items and caps to the player (AddItem, AddItemHealthPercent), AddAchievement, ShowMessage, StartConversation. A SayTo says
 nothing, but the line the speaker would say (chosen as a SayTo chooses it, its conditions read
 in the guest's world) has its result scripts run at once, and so on through the SayTos they make,
 at most `coop_joint::REPLAY_SAY_DEPTH` deep. That is how a companion a stage hands over is hired
@@ -98,7 +100,8 @@ in the guest's world: the King's line sets Nothin' But a Hound Dog's stage 10 an
 and the line said then marks Rex available and has him SayTo the player the followers' hire
 topic, whose line for Rex hires him [observed: FalloutNV.esm INFO result scripts and
 conditions, `fnvtool script decode` and `dialogue lines`]. No list of lines is kept. One
-line per quest shows ("From co-op: <quest>"). A ledger is never applied in another host's world.
+line per quest shows ("From co-op: <quest>"). The stages replay in the order they were claimed across quests (`ClaimLedger::order`), so a quest another
+quest's stage starts is replayed after that stage [design]. A ledger is never applied in another host's world.
 
 ### 3.6 Reputation and karma inside claimed quests
 
@@ -117,6 +120,13 @@ in the ledger and replayed with the stages. Karma moves for the killer at the ki
   and mods are covered; `fnvtool coop uniques` prints it. A unique goes live only to guests that
   claimed the stage that gives it.
 
+A hand-out the host's quests gave (an item, a note, a Caravan card) is live for the guest in the
+host's world, and recorded with the quest and stage that gave it (`coop_story::HandOut`). When the guest leaves,
+its own save keeps it only if the character claimed that stage (waiting in the ledger or replayed);
+otherwise it is taken back with the rest of the host's story, so the own save never holds the item of a
+stage its own story has not reached. XP and caps are not hand-outs: they stay (experience is never
+lost on leaving) [design].
+
 ### 4.2 Kill credit
 
 The killer keeps the kill's whole XP, as for the player's own kill in the original. Each other
@@ -128,13 +138,53 @@ own hits [design; the share and the window are numbers to tune in play].
 
 | Case | What happens |
 |---|---|
-| A guest leaves, or the host ends the lobby | The guest's own game is saved with its character as it is now; the host's story grants are taken back except the uniques of claimed stages. The ledger and found markers are in that save. |
+| A guest leaves (the lobby screen's Leave, or the main menu), or the host ends the lobby | The guest's own game is saved with its character as it is now (experience, level, perks and what it carries; the autosave is not held up by an open menu or conversation); Leave then loads that save, so the guest is back in its own game; the host's story grants are taken back except the uniques of claimed stages. The ledger and found markers are in that save. |
 | The same guest rejoins | It is asked again; the host's presence record says which stages it was there for. |
 | A guest joins another host | Only the character carries over; the ledger waits. |
 | A guest plays solo later | Its own world loads and the ledger replays (§3.5). |
+| The host saves its game | With shared progression on, the save also keeps where each guest's character was (§5.1). |
+| The same character joins a session started from that save | It spawns at that place instead of beside the host (§5.1). |
 
 A guest's save never makes the host write a save of its own (`Progress::Save`, host checks in
 `nvf_coop::guard`).
+
+### 5.1 A guest's place [design]
+
+With a guest's shared progression on, the host's save keeps where that guest's character was
+(`coop_joint::SavedPlaces`, an optional field of the save like the presence record, absent in
+a solo save and in a save of a host that never had such a guest): a worldspace or an interior
+cell, the feet and the heading, by the character's ID (§3.2).
+
+- **Who writes it.** The host, from the place it sees on that guest's own connection
+  (`nvforever` `coop/places.rs`). A guest sends no place. The only thing it names is its
+  character, in the join choice, which the host already holds to one character per
+  connection. A character that another heard connection holds is answered with
+  "no place" and not followed.
+- **What is kept.** A place whose cell (an interior cell, for an interior place) or worldspace is a record of the host's load order
+  and whose numbers are finite and within `SavedPlace::LIMIT`; nothing else. Recording starts
+  once the guest has arrived where the host sent it (within 1500 units of its saved place, or
+  of the host when it had none), or 30 s after the join choice, so the place a guest's own
+  save left it at is never kept. At most 64 characters are kept.
+- **The answer.** To each join choice that shares progress, the host answers that guest
+  alone (`Progress::Spawn`, required feature 5942 revision 1): its saved place if it still exists in the
+  load order, else "none".
+- **The guest.** The joining trip (`rejoin.rs`) waits up to 5 s for the answer when the guest
+  shares progress, then goes to the saved place; with no place, no answer, sharing off, or
+  after everyone was down (the party goes back beside the host), it goes beside the host as
+  before. A guest already within 1000 units of its saved place stays.
+  Only the first trip into a lobby can use the saved place, and later trips in the same
+  session go beside the host, including after the host loads a save.
+- **Edge cases.**
+
+| Case | Result |
+|---|---|
+| The saved cell or worldspace is not in the load order | Beside the host; the old place is replaced by the next real one. |
+| The character is new to this host's save | Beside the host; kept from when it has arrived. |
+| Saved inside an interior the host is not in | It spawns in that interior; guests roam on their own. |
+| Shared progression off | Nothing is answered or kept; beside the host, as today. |
+| A guest names a character another connection holds | No place given, none kept. |
+
+Single player is unchanged.
 
 ## 6. Story guards and the story gate
 

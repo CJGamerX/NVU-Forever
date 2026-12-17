@@ -68,6 +68,9 @@ pub const FADE_OUT_HOLD: f64 = 2.0;
 /// `ScriptLooks::disabled_after_fade`). A plain Disable during the hold disables at once.
 pub fn disable(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
+    if g.spend_perk_trigger(r) {
+        return none();
+    }
     if has_enable_parent(g, r) {
         return none();
     }
@@ -120,10 +123,22 @@ pub fn disable_ref(g: &mut Game, r: FormId, fade: bool) -> Result<Value, String>
     }
     let still_enabled = g.world.get(r).map_err(|e| e.to_string())?.enabled();
     g.world.set_enabled(r, false).map_err(|e| e.to_string())?;
+    drop_orders(g, r);
     if still_enabled {
         g.emit(EventKind::RefDisabled { reference: r, fade });
     }
     none()
+}
+
+/// What scripts had a disabled, dead or deleted actor `r` do is over: its weapon use (as
+/// ResetAI lets it go, `Game::drop_weapon_use`), the script's Look it was turning to, and a
+/// StartConversation walk-up it still owed. Enabled again or resurrected, it does none of
+/// them [design, #7043]. Only `r`'s own Look goes: another actor's Look at `r` is a matter
+/// of its target not being present (#7056).
+pub(crate) fn drop_orders(g: &mut Game, r: FormId) {
+    g.drop_weapon_use(r);
+    g.senses.looks.remove(&r);
+    g.walk_up_greets.remove(&r);
 }
 
 /// A reference whose enable state is its enable parent's: Enable and Disable called on
@@ -212,6 +227,11 @@ pub(crate) fn put_ref(g: &mut Game, r: FormId, cell: Option<FormId>, pos: [f32; 
     s.pos = pos;
     if let Some(a) = angles {
         s.rot = a;
+    }
+    if r == FormId::PLAYER_REF {
+        if let Some(a) = angles {
+            g.player_heading = Some(a[2]);
+        }
     }
     if g.ref_script(r).is_some() {
         g.moved.insert(r);
@@ -385,7 +405,8 @@ pub fn is_in_interior(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Strin
 /// interior cell or the same worldspace; otherwise a large number [hypothesis].
 pub fn get_distance(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
-    let t = a.form(0)?;
+    // [hypothesis/design] Empty/null target reference returns 0 without CallFailed.
+    let Some(t) = a.opt_form(0) else { return Ok(Value::ZERO) };
     // A co-op random encounter's `player.GetDistance X` and `GetDistance player`: the
     // nearest player's (`crate::coop`, the encounter notes).
     if (r == FormId::PLAYER_REF || t == FormId::PLAYER_REF) && ctx.self_ref.is_some_and(|s| g.coop_encounter(s)) {
@@ -416,14 +437,22 @@ pub fn set_pos(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let i = a.axis(0)?;
     let v = a.num(1)? as f32;
-    let s = g.world.get(r).map_err(|e| e.to_string())?;
-    s.pos[i] = v;
-    let (cell, pos) = (s.cell, s.pos);
-    let cell = cell.map(|c| g.world.placed.exterior_cell_at(c, pos).unwrap_or(c));
-    g.world.get(r).map_err(|e| e.to_string())?.cell = cell;
-    placed_by_script(g, r, true);
-    g.projectile_placed_by_script(r, pos);
+    let mut pos = g.world.get(r).map_err(|e| e.to_string())?.pos;
+    pos[i] = v;
+    g.set_ref_position_by_script(r, pos)?;
     none()
+}
+
+impl Game<'_> {
+    pub fn set_ref_position_by_script(&mut self, r: FormId, pos: [f32; 3]) -> Result<(), String> {
+        let s = self.world.get(r).map_err(|e| e.to_string())?;
+        s.pos = pos;
+        let cell = s.cell.map(|c| self.world.placed.exterior_cell_at(c, pos).unwrap_or(c));
+        self.world.get(r).map_err(|e| e.to_string())?.cell = cell;
+        placed_by_script(self, r, true);
+        self.projectile_placed_by_script(r, pos);
+        Ok(())
+    }
 }
 
 /// A script put `r` somewhere new (SetPos, SetAngle): an actor other than the player
@@ -474,6 +503,9 @@ pub fn set_angle(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     }
     let v = a.num(1)?.to_radians() as f32;
     g.world.get(r).map_err(|e| e.to_string())?.rot[i] = v;
+    if r == FormId::PLAYER_REF && i == 2 {
+        g.player_heading = Some(v);
+    }
     placed_by_script(g, r, false);
     none()
 }
@@ -536,9 +568,14 @@ pub fn get_parent_ref(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Strin
 /// The reference is removed (the engine removes it a few frames later; here at once
 /// [hypothesis]).
 pub fn mark_for_delete(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+    if ctx.subject().is_ok_and(|r| g.spend_perk_trigger(r)) {
+        return none();
+    }
     let r = ctx.subject()?;
     g.extra.entry(r).or_default().marked_for_delete = true;
     g.world.set_deleted(r, true).map_err(|e| e.to_string())?;
+    // Gone for good: what scripts had it do ends, as on Disable (#7043).
+    drop_orders(g, r);
     none()
 }
 
@@ -619,7 +656,9 @@ pub fn get_is_lock_broken(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, S
 }
 
 /// `Ref.Activate [actor] [flag]`: with no actor the calling reference's action reference
-/// (inside OnActivate: whoever activated it) is used, and without one nothing happens;
+/// (inside OnActivate: whoever activated it) is used, and without one nothing happens
+/// (returns silently rather than failing the call) [documented: GECK wiki Activate;
+/// hypothesis / design: silent no-op matches the disabled-actor guard below];
 /// flag 0 runs the default action, bypassing OnActivate; flag 1 runs the OnActivate block
 /// instead [documented: GECK wiki Activate].
 ///
@@ -632,7 +671,9 @@ pub fn get_is_lock_broken(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, S
 pub fn activate(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let target = ctx.subject()?;
     let kept = || g.action_refs.get(&target).copied();
-    let actor = a.opt_form(0).or(ctx.action_ref).or_else(kept).ok_or("no action reference")?;
+    let Some(actor) = a.opt_form(0).or(ctx.action_ref).or_else(kept) else {
+        return none();
+    };
     // "Disabled actors cannot be forced to activate objects via Activate" [documented:
     // GECK wiki Disable notes].
     if matches!(base_sig(g, actor).as_ref(), Some(b"NPC_") | Some(b"CREA")) && !g.world.is_enabled(actor).unwrap_or(true) {
@@ -697,7 +738,8 @@ pub fn repair_list(g: &Game, item: FormId) -> Vec<FormId> {
 /// 1 when the caller's base form is in the list.
 pub fn is_in_list(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
-    let list = a.form(0)?;
+    // [hypothesis/design] Empty/null form-list argument returns 0 without CallFailed.
+    let Some(list) = a.opt_form(0) else { return Ok(Value::ZERO) };
     let b = base_of(g, r);
     // The base form only: a list holding the reference itself reads 0 [documented: GECK
     // wiki IsInList, "Will return False (0) if the form list contains the object's
@@ -832,12 +874,22 @@ pub fn rotate(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 }
 
 impl Game<'_> {
+    /// Take and clear the player reference Z heading written by scripts (`SetAngle`,
+    /// `SetAngleEx`, `RotateAroundPoint`, `Rotate`) since the last call, in radians.
+    pub fn take_player_heading(&mut self) -> Option<f32> {
+        self.player_heading.take()
+    }
+
     /// Apply this frame's Rotate calls ([`rotate`]), angles kept within ±π.
     pub(crate) fn apply_rotations(&mut self, dt: f64) {
         for (r, (axis, speed)) in std::mem::take(&mut self.rotations) {
             let Ok(s) = self.world.get(r) else { continue };
             let a = s.rot[axis] as f64 + (speed * dt).to_radians();
-            s.rot[axis] = (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) as f32 - std::f32::consts::PI;
+            let v = (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) as f32 - std::f32::consts::PI;
+            s.rot[axis] = v;
+            if r == FormId::PLAYER_REF && axis == 2 {
+                self.player_heading = Some(v);
+            }
             self.turned.insert(r);
         }
     }

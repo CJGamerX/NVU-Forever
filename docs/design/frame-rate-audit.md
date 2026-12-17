@@ -18,8 +18,8 @@ added (`engine/nvforever/src/profile.rs`):
 - `NVF_PLAY_TEST_PROFILE=<seconds>`: every window logs `profile: <s> s, <n> frames, frame
   mean <m> ms, cpu <c> ms a frame; per frame ms: <span> <ms>, …`: the 40 costliest
   tracing spans, summed over all threads and divided by the frames (each Bevy system by
-  name, the schedules, the render graph's nodes, and the spans of the libraries, rapier's
-  character controller among them). The spans exist only in a build with Bevy's `trace`
+  name, the schedules, the render graph's nodes, the engine's own `info_span!`s such as
+  `phys::*`, and the spans of other libraries). The spans exist only in a build with Bevy's `trace`
   feature: `cargo build --release -p nvforever --features nvforever/profile` (keep it in
   its own target folder; it rebuilds Bevy). The `cpu` figure is the process's processor
   time over all threads (`GetProcessTimes`), which other programs on a busy machine do not
@@ -27,6 +27,23 @@ added (`engine/nvforever/src/profile.rs`):
 - The same windows log `profile scene: <n> mesh entities (<v> visible, <c> moved this
   frame), <m> distinct meshes, <u> distinct materials in use (<a> material assets)`: what
   the renderer batches by.
+
+- **rapier's own spans are left out** (#2871). [documented in source:
+  `profiling-1.0.18/src/tracing_impl.rs`] Bevy's `trace` feature turns on `bevy_render`'s
+  `profiling/profile-with-tracing`, which makes every `#[profiling::function]` an INFO
+  span; rapier marks its solver's inner functions so, and in a battle they run tens of
+  thousands of times a frame. [observed, #2871: `battle-50`, 118 actors] the profile
+  build took 36-37 ms a frame against 18-19 ms in release, and 26.4 ms with rapier's and
+  parry's spans filtered out. So the profile build adds `rapier3d=warn,parry3d=warn` to
+  the log filter (`profile::log_filter`; their warnings and errors stay):
+  `phys::world_step` and the other `phys::*` spans still time the step as a whole, and the
+  `solver ms` stage timers (`fnv-phys/solver-timers`, not spans) are unchanged.
+  `NVF_PLAY_TEST_PROFILE_SOLVER_SPANS=1` keeps rapier's spans, for profiling the solver
+  itself (in Tracy too); a `RUST_LOG` variable replaces the whole filter. Profiles taken
+  before this change read physics and the frame high in battles; compare like with like.
+  The span layer also takes one lock per span exit now instead of two, and allocates a
+  span's key only the first time it is seen. [hypothesis] the remaining gap to release
+  is the other spans' cost; not yet re-measured in game.
 
 A span is entered and left on one thread; spans nested in one another all count (the
 `update` span holds `main app`, which holds `Update`, …), so the list is read from the
@@ -217,7 +234,8 @@ against the lockers.
 `NVF_PLAY_TEST_SCRIPT=10:call:0x0010AC54:DamageObject:5`]: frames of 0.8–1.3 s for as long
 as the nymphs lived, 1 % low 1,162 ms (0.9 fps). Per frame: `player::step` 943 ms, of
 which rapier's `move_shape` 853 ms (`detect_grounded_status_and_apply_friction` 618,
-`cast_shape` 243, `handle_stairs` 112). Each nymph's character started on or in the egg,
+`cast_shape` 243, `handle_stairs` 112; rapier's own spans, which the profile build now leaves
+out unless `NVF_PLAY_TEST_PROFILE_SOLVER_SPANS=1`, §1). Each nymph's character started on or in the egg,
 hemmed in by the lockers; every move hit something at once, and the controller ran out
 its 20 iterations, each with a ground test against every collider around, for every
 nymph and every one of the up to 15 physics steps a slow frame catches up on. Placing
@@ -495,6 +513,15 @@ Measured on the bench machine (i9-14900K), `battle-50`, profile builds; logs pri
   3. Results stay bit-identical (the same steps in the same order); only when they are
      read changes. Worth building only if the ragdolls' share is still large after the
      owner rules on item 51.
+  4. **Built as an experimental Debug row, not measured yet** (`phys-step-off-chain`,
+     `engine/nvf-play/src/phys/deferred.rs`) [design]. Instead of moving the world into a
+     task and back, `PhysState::world` is a wrapper that waits for a step under way on
+     every way in (read, change, drop), so point 1 holds without ordering any system and
+     a reader in the wrong place costs a wait, never a wrong result. The step thread is one
+     persistent thread. In today's chain `settle_created` follows `player::step` and reads
+     the world at once, so the step is waited for almost straight away; the row logs, every
+     10 s of steps, the step's time, the time the frame went on beside it, the wait and
+     the code that waited first, which is the next reader to move (point 2).
 - **Re-shot corpses move for 1 s (2026-11-08)** [observed, battle-50, profile builds,
   quiet CPU, 2 runs each]. A corpse at rest roused by a hit's shove is held again after
   1 s instead of 3 s (`MAX_AWAKE_SHOVED`, owner-review item 51). Seconds corpses spent
@@ -929,6 +956,13 @@ about 0.1 ms.
    - A first try without the sample mask (depth equality with the old prepass) lost the
      soft edges: grass thinned out and fence wires broke up. That is why the prepass writes
      them.
+   - The equality alone let a cut-out's clear texels through where another surface lies
+     in its plane (its depth in the prepass equals the cut-out's): the Tops' grime drips
+     drew as a black panel (#5823). The main pass now drops a fragment the prepass's mask
+     gives no sample; that fragment's depth test could only pass on such a surface, so the
+     early depth test (no depth is written) still rejects the rest before shading
+     [hypothesis: not measured; observed 2026-12-10: the Tops at night drawn whole, the
+     Prospector Saloon at noon the same to the pixel with and without the drop].
    - On Vulkan it needs the vendored naga's fix (engine/vendor/README.md, "naga"; #2413):
      upstream naga declares the sample mask output as a scalar, which Vulkan forbids, and
      Intel's shader compiler crashed on it.
@@ -1397,7 +1431,12 @@ said. The bench made an INI from the owner's with those values and kept the game
   Novac measured 6.25 ms a frame whatever changed. The GPU's own time (the `gpu time` line:
   the sum of the top-level passes' timestamps) and processor time show a change instead:
   `--log-frame-times` now also logs `cpu time: main thread <m> ms a frame, process <p> ms a
-  frame` (graphics.rs; `profile::thread_cpu_secs`).
+  frame` (graphics.rs; `profile::thread_cpu_secs`), and beside it `cpu time by thread:
+  main <ms>, render <ms>, read pool <ms>, compute <ms>, async compute <ms>, io <ms>,
+  pipelines <ms>, …, other <ms> ms a frame (<n> threads)`: every thread's processor time
+  over the same period, summed by the thread's name (the table is `profile::THREAD_PREFIXES`;
+  Windows through a Toolhelp snapshot, `GetThreadTimes` and `GetThreadDescription`, Linux
+  and Android through `/proc/self/task/*/stat`).
 - **Novac at noon is the one view that is not held**: 7.1-7.7 ms a frame with the GPU at
   5.0-5.5 ms and the main thread at 4.4-4.9 ms of processor time a frame. A `profile` build
   (spans summed over threads, slower than release) put the render thread's
@@ -1685,3 +1724,50 @@ access violation before the first frame (#4951); with it all 29 ran. Frames a se
   on Low at 720p without MSAA, and a loading screen that waits for the world's own pipelines
   longer than 15 s on a slow GPU, would decide whether the game looks broken there.
 - **The GPU device lost above** (once in two launches).
+
+## 15. Blended fragments that draw nothing (#6502, 2026-12-07)
+
+The transparent pass lit, fogged and blended every fragment of a particle, mist, smoke or
+fire quad, its empty corners too (the Strip's fountain spray `ul_fountainnewfx.nif`,
+Gomorrah's roof fires `nvfiregomorrah01.nif`): full lighting, the post-lighting step twice
+for an added shape, a read of the frame behind and the display sum's `pow`s, for nothing.
+Two changes, each the same picture [design, #6502; nvf-assets nif_material.rs, "Blended
+fragments that draw nothing"]:
+
+- **The drop.** The main pass of a blended, added or multiplied shape that writes nothing but
+  its colour (no depth: hair, which writes it, is left out; no alpha to coverage, no stencil)
+  gets the shader def `NVF_BLENDED`, told by the key's blend bits and the pipeline as built
+  (no key bit, no view binding). Only that pipeline variant can drop a fragment: a runtime
+  test in every variant had cost the opaque pass 0.4-0.9 ms on an Intel N150 (its early depth
+  test) [observed, #6502]. The rules are exactly nothing under each blend equation, not
+  thresholds: alpha blend and multiply at alpha exactly 0; an added shape where the alpha it
+  adds by is 0 or below, or an unlit one exactly black outside a holes edge band; again after
+  the lighting, an added fragment whose lit colour came out exactly black. The issue's draft
+  thresholds (alpha 0.001, colour 0.0001) were not exact: a neon colour of 25 at alpha 0.001
+  adds 0.025 of linear light to an HDR frame, and the display-value add turns a colour of
+  0.0001 into about 0.015 of display value, some 4 levels over a mid-grey wall. Texture alpha
+  and colour are 8-bit, so the empty texels of a quad's corners are exactly 0, and so are the
+  falloff and the soft fade where they reach their ends; the fringe where filtering or vertex
+  colours leave a tiny non-zero value is still drawn.
+- **One post-lighting run.** An added shape ran the post-lighting step on its colour and on
+  black and added the difference (nif.md §6 "Fog on added light"). Where black through the
+  step stays exactly black (the shape's fog flag clear, no tonemapping in the shader, no
+  occlusion debug view) the run on black is skipped.
+
+What does not change: blended shapes write no depth and are in no prepass, so no motion
+vector, ambient occlusion or soft intersection reads them; the frame behind (the view
+transmission texture) is copied before they are drawn; the scope's picture is its own view.
+The drop sits after every screen derivative and implicit-level texture read the fragment's
+quad needs.
+
+Measured with the exact rules [observed, #6502, base 1766e394f against head 2e8fccd7f, three
+alternated runs a side]:
+- Intel N150 (24-EU Xe-LP, Vulkan, 1920×1080 borderless, `--msaa 1`, Low preset, 15–30 s steady
+  state): the Strip at 22:00, `main_transparent_pass_3d` 55.94 → 38.97 ms (-16.97 ms, -30.3 %),
+  total GPU 94.18 → 77.74 ms (-17.5 %), frame time 94.94 → 79.98 ms (-15.8 %); Goodsprings at
+  12:00, `main_transparent_pass_3d` 12.59 → 9.19 ms (-3.40 ms, -27.0 %), total GPU 62.82 →
+  59.22 ms (-5.7 %), frame time 65.79 → 61.86 ms (-6.0 %); `main_opaque_pass_3d` unchanged
+  (+0.01 / -0.07 ms).
+- RTX 4080 SUPER (VM, Vulkan, default rows, 75 s medians): `main_transparent_pass_3d` moves
+  0.08 → 0.07 ms at 1920×1080 and 0.11 → 0.10 ms at 3840×2160 on the Strip, and 0.11 → 0.10 ms in
+  Goodsprings; `main_opaque_pass_3d` unchanged.
