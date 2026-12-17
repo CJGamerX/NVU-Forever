@@ -83,7 +83,7 @@ fn manifest_api_version_gates_capability_tokens() {
     }
     assert_eq!(v02.api, "0.2");
 
-    for api in ["0.4", "1.0", "0.2.0", ""] {
+    for api in ["0.5", "1.0", "0.2.0", ""] {
         let error = Manifest::parse(&MANIFEST.replace("api = \"0.1\"", &format!("api = \"{api}\"")))
             .unwrap_err();
         assert!(error.to_string().contains("unsupported code-mod API"), "{api}: {error}");
@@ -104,7 +104,15 @@ function-prefix = "LuaTwo_"
     assert_eq!(Manifest::parse(script).unwrap().api_version().unwrap(), ApiVersion::V02);
     assert!(Manifest::parse(&script.replace("api = \"0.2\"", "api = \"0.1\"")).is_ok());
     assert_eq!(crate::API_VERSION, "0.1");
-    assert_eq!(crate::API_VERSIONS, ["0.1", "0.2", "0.3"]);
+    // Script runtimes support 0.1..=0.4 (0.4 motion-tier tokens still require a compiled component).
+    for spelling in crate::API_VERSIONS {
+        let parsed = Manifest::parse(&script.replace("api = \"0.2\"", &format!("api = {spelling:?}")));
+        assert_eq!(parsed.unwrap().api_version().unwrap().as_str(), *spelling);
+    }
+    let motion_in_luau = script
+        .replace("api = \"0.2\"", "api = \"0.4\"")
+        .replace("permissions = [\"save\"]", "permissions = [\"anim.pose\"]");
+    assert!(Manifest::parse(&motion_in_luau).is_err());
 }
 
 #[test]

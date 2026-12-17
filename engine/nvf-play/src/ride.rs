@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn the_rider_rides_where_put_on_the_mounts_character() {
         let mut phys = crate::phys::PhysState::default();
-        phys.world = fnv_phys::PhysWorld::new(fnv_phys::PhysParams { dt: 1.0 / 60.0, ..Default::default() });
+        phys.world = fnv_phys::PhysWorld::new(fnv_phys::PhysParams { dt: 1.0 / 60.0, ..Default::default() }).into();
         let mount = 0xFF00_00BE;
         let feet = [-69925.0, 3448.0, 8354.0];
         let ch = phys.world.add_character(mount, fnv_phys::CharacterParams::default(), feet);

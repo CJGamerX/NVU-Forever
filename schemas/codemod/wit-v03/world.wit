@@ -184,7 +184,7 @@ interface world-builder {
 }
 
 // Per-member gates: render.rtt for cameras, render.material for materials.
-// Post-shader members retain their ABI but render.shader is reserved/refused.
+// Post-shader members require API 0.3.1 and the separate render.shader grant.
 interface render-fx {
     use nvforever:api/types@0.1.0.{vec3, error};
     use nvforever:api/modifier-types@0.2.0.{owned-handle as mesh-owned-handle};
@@ -764,6 +764,27 @@ interface events-v03 {
     unsubscribe-v03: func(kind: event-kind-v03);
 }
 
+// Gated by `input.bind` (api = "0.3", #8003). The controller beyond
+// input-camera's move and look axes: trigger pressure, both sticks whatever the
+// device, and every reading of a stick since the last frame, so a flick that
+// springs back between two frames is not lost. All zero / empty while mod input
+// is not allowed (a menu, an unfocused window) or the keyboard is in use.
+interface pad-input {
+    enum pad-axis-kind { left-x, left-y, right-x, right-y, left-trigger, right-trigger }
+    enum pad-stick { left, right }
+
+    record stick-sample { x: f32, y: f32 }
+
+    // Whether the controller is the device in use this frame.
+    pad-active: func() -> bool;
+    // The axis as the game reads it: sticks -1..1 with the game's dead zones
+    // (y up), triggers 0..1.
+    pad-axis: func(axis: pad-axis-kind) -> f32;
+    // The stick's raw readings (no dead zone, y up) since the last frame, oldest
+    // first, at most 32 (the newest kept). Empty when it did not move.
+    stick-samples: func(stick: pad-stick) -> list<stick-sample>;
+}
+
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v03 {
     include nvforever:api/code-mod-host-v02@0.2.0;
@@ -774,6 +795,7 @@ world code-mod-host-v03 {
     import anim-ik;
     import ui-menus;
     import world-sim;
+    import pad-input;
     import events-v03;
 }
 
@@ -786,6 +808,7 @@ world code-mod-v03 {
     import anim-ik;
     import ui-menus;
     import world-sim;
+    import pad-input;
     import events-v03;
     use nvforever:api/types@0.1.0.{error};
     use events-v03.{event-v03};

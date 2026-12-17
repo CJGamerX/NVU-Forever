@@ -138,6 +138,42 @@ pub fn commit() -> Option<&'static str> {
     option_env!("NVF_GIT_COMMIT").map(str::trim).filter(|c| !c.is_empty() && c.len() <= 64 && c.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// What marks the commit stamp in the game's executable, [`stamp_of`]: the smoke runner
+/// (tools/smoke/smoke/runner.py `exe_commit`) finds the build's commit by these bytes in the
+/// file, without starting it (#7894).
+pub const STAMP_MARK: &[u8; 17] = b"NVF-BUILD-COMMIT=";
+
+/// The size of a [`stamp_of`] stamp: the mark, up to 64 characters of the commit, and zeros.
+pub const STAMP_LEN: usize = STAMP_MARK.len() + 64 + 1;
+
+/// The commit stamp of `raw`, a file that starts with the commit (a git ref file, `.git/HEAD`
+/// when detached, or the build script's own file): [`STAMP_MARK`], then the file's leading
+/// letters and digits (at most 64: a SHA-1 or SHA-256 commit, or `unknown`), then zeros.
+/// A `const fn`, so the game's binary holds the stamp as one run of bytes (#7894).
+pub const fn stamp_of(raw: &[u8]) -> [u8; STAMP_LEN] {
+    let mut out = [0u8; STAMP_LEN];
+    let mut i = 0;
+    while i < STAMP_MARK.len() {
+        out[i] = STAMP_MARK[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < raw.len() && j < 64 && raw[j].is_ascii_alphanumeric() {
+        out[i + j] = raw[j];
+        j += 1;
+    }
+    out
+}
+
+/// The commit a [`stamp_of`] stamp holds: a hex commit, lowercased by git already; none for
+/// `unknown`, an empty stamp or anything else.
+pub fn stamp_commit(stamp: &[u8]) -> Option<&str> {
+    let rest = stamp.strip_prefix(STAMP_MARK.as_slice())?;
+    let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    let c = std::str::from_utf8(&rest[..end]).ok()?;
+    (c.len() >= 7 && c.bytes().all(|b| b.is_ascii_hexdigit())).then_some(c)
+}
+
 /// [`Build::describe`] of this build: `0.9.2` on a stable build.
 pub fn describe() -> &'static str {
     static S: OnceLock<String> = OnceLock::new();
@@ -154,6 +190,104 @@ pub fn display() -> &'static str {
 /// leaves out, so what it writes stays as it was.
 pub fn nightly_describe() -> Option<&'static str> {
     (channel() == Channel::Nightly).then(describe)
+}
+
+/// Whether a release or nightly workflow made this build (`NVF_OFFICIAL_BUILD` set at build
+/// time by `.github/workflows/release.yml` and `nightly.yml`). The one check every place
+/// that treats official builds apart reads: the player reports' sender, the benchmark
+/// result's `build.official`, the overlays' build tag (#5092).
+pub const OFFICIAL: bool = option_env!("NVF_OFFICIAL_BUILD").is_some();
+
+/// Where this build came from: the GitHub repository whose workflow built it
+/// (`NVF_BUILD_ORIGIN`, which the workflows set to `github.repository`, so a fork's names
+/// the fork), or `source` for a local build. Self-reported: a label, never proof (#4939).
+pub const ORIGIN: &str = match option_env!("NVF_BUILD_ORIGIN") {
+    Some(o) => o,
+    None => "source",
+};
+
+/// The project's own repository, as [`ORIGIN`] names it lowercased (the co-op service's
+/// `nvf_signal::wire::OFFICIAL_ORIGIN` is the same; a test in nvf-coop keeps them equal).
+pub const MAIN_ORIGIN: &str = "lootjunkieazza/nvforever";
+
+/// What made a build: the project's release or nightly workflow, a fork's copy of them, or
+/// anything else (a local build, which may hold changes of its own) [design: #5092].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Provenance {
+    /// The project's release workflow.
+    Release,
+    /// The project's nightly workflow.
+    Nightly,
+    /// A workflow of another repository, named as it said (letters, digits and `._/-`,
+    /// at most 64; else empty).
+    Fork(String),
+    /// Not a workflow's build: a local or modified build.
+    Local,
+}
+
+impl Provenance {
+    /// The provenance of a build that `official` (`NVF_OFFICIAL_BUILD` set), `origin`
+    /// (`NVF_BUILD_ORIGIN`) and `channel` say. An official build that names no origin (from
+    /// before the variable) counts as the project's, as the co-op service counts it.
+    pub fn of(official: bool, origin: Option<&str>, channel: Channel) -> Provenance {
+        if !official {
+            return Provenance::Local;
+        }
+        match origin.map(str::trim) {
+            Some(o) if !o.eq_ignore_ascii_case(MAIN_ORIGIN) => {
+                let safe = !o.is_empty() && o.len() <= 64 && o.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b));
+                Provenance::Fork(if safe { o.to_string() } else { String::new() })
+            }
+            _ if channel == Channel::Nightly => Provenance::Nightly,
+            _ => Provenance::Release,
+        }
+    }
+
+    /// The player's words for it: `official release`, `official nightly`, `fork build`,
+    /// `local build`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Provenance::Release => "official release",
+            Provenance::Nightly => "official nightly",
+            Provenance::Fork(_) => "fork build",
+            Provenance::Local => "local build",
+        }
+    }
+
+    /// Whether the project's own workflows made it.
+    pub fn is_official(&self) -> bool {
+        matches!(self, Provenance::Release | Provenance::Nightly)
+    }
+}
+
+/// The overlays' build tag of `build` made as `provenance` from `commit`: `NVForever 0.9.2
+/// (official release)`, `NVForever 0.9.2+nightly.20261210.1 (official nightly, 3aa1dff)`,
+/// `NVForever 0.9.2 (fork build: someone/nvforever)`, `NVForever 0.9.2 (local build)`. The
+/// commit, when the build says it, as its first 7 digits [design: #5092].
+pub fn tag_of(build: &Build, provenance: &Provenance, commit: Option<&str>) -> String {
+    let mut s = format!("NVForever {} ({}", build.describe(), provenance.label());
+    if let Provenance::Fork(o) = provenance {
+        if !o.is_empty() {
+            s += &format!(": {o}");
+        }
+    }
+    if let Some(c) = commit.filter(|c| !c.is_empty()) {
+        s += &format!(", {}", &c[..c.len().min(7)]);
+    }
+    s.push(')');
+    s
+}
+
+/// This build's provenance.
+pub fn provenance() -> &'static Provenance {
+    static P: OnceLock<Provenance> = OnceLock::new();
+    P.get_or_init(|| Provenance::of(OFFICIAL, option_env!("NVF_BUILD_ORIGIN"), channel()))
+}
+
+/// [`tag_of`] this build: `NVForever 0.9.2 (local build)` for a build made here.
+pub fn tag() -> &'static str {
+    static S: OnceLock<String> = OnceLock::new();
+    S.get_or_init(|| tag_of(this(), provenance(), commit()))
 }
 
 #[cfg(test)]
@@ -208,11 +342,54 @@ mod tests {
         assert!(!p("0.9.2").plays_with(&p("0.9.2+nightly.20261210.1")));
     }
 
+    #[test]
+    fn provenance_reads_the_workflow_variables() {
+        use Provenance::*;
+        assert_eq!(Provenance::of(false, None, Channel::Stable), Local);
+        assert_eq!(Provenance::of(false, Some(MAIN_ORIGIN), Channel::Nightly), Local, "the origin alone makes nothing official");
+        assert_eq!(Provenance::of(true, Some("LootJunkieAzza/NVForever"), Channel::Stable), Release);
+        assert_eq!(Provenance::of(true, None, Channel::Stable), Release, "from before NVF_BUILD_ORIGIN");
+        assert_eq!(Provenance::of(true, Some(MAIN_ORIGIN), Channel::Nightly), Nightly);
+        assert_eq!(Provenance::of(true, Some("someone/nvforever"), Channel::Nightly), Fork("someone/nvforever".into()));
+        assert_eq!(Provenance::of(true, Some("a b\"c"), Channel::Stable), Fork(String::new()), "an unsafe name is left out");
+        assert!(Release.is_official() && Nightly.is_official() && !Local.is_official() && !Fork(String::new()).is_official());
+    }
+
+    #[test]
+    fn the_tag_says_version_provenance_and_commit() {
+        let stable = Build::from_vars("0.9.2", None, None);
+        let nightly = Build::from_vars("0.9.2", Some("nightly"), Some("20261210.1"));
+        assert_eq!(tag_of(&stable, &Provenance::Release, None), "NVForever 0.9.2 (official release)");
+        assert_eq!(tag_of(&stable, &Provenance::Local, None), "NVForever 0.9.2 (local build)");
+        assert_eq!(tag_of(&nightly, &Provenance::Nightly, Some("3aa1dff56abcdef")), "NVForever 0.9.2+nightly.20261210.1 (official nightly, 3aa1dff)");
+        assert_eq!(tag_of(&stable, &Provenance::Fork("someone/nvforever".into()), Some("abc")), "NVForever 0.9.2 (fork build: someone/nvforever, abc)");
+        assert_eq!(tag_of(&stable, &Provenance::Fork(String::new()), None), "NVForever 0.9.2 (fork build)");
+    }
+
+    #[test]
+    fn a_stamp_holds_the_commit_after_its_mark() {
+        let sha = "3aa1dff56abcdef0123456789abcdef012345678";
+        let s = stamp_of(format!("{sha}\n").as_bytes());
+        assert!(s.starts_with(b"NVF-BUILD-COMMIT=3aa1dff"));
+        assert_eq!(stamp_commit(&s), Some(sha));
+        assert_eq!(stamp_commit(&stamp_of(b"unknown\n")), None);
+        assert_eq!(stamp_commit(&stamp_of(b"")), None);
+        assert_eq!(stamp_commit(&stamp_of(b"ref: refs/heads/main\n")), None, "a symbolic ref is no commit");
+        let long = "a".repeat(80);
+        assert_eq!(stamp_commit(&stamp_of(long.as_bytes())).map(str::len), Some(64), "at most 64 digits");
+        const AT_COMPILE_TIME: [u8; STAMP_LEN] = stamp_of(b"0123456789abcdef0123456789abcdef01234567\n");
+        assert_eq!(stamp_commit(&AT_COMPILE_TIME), Some("0123456789abcdef0123456789abcdef01234567"));
+    }
+
     /// A test build sets none of the variables, so it is what a stable release is.
     #[test]
     fn this_build_is_stable_in_tests() {
         if option_env!("NVF_CHANNEL").is_none() {
             assert_eq!((describe(), display(), channel(), build_id(), nightly_describe()), (VERSION, VERSION, Channel::Stable, None, None));
+        }
+        if option_env!("NVF_OFFICIAL_BUILD").is_none() {
+            assert_eq!((provenance(), ORIGIN), (&Provenance::Local, "source"));
+            assert!(tag().starts_with(&format!("NVForever {} (local build", describe())), "{}", tag());
         }
     }
 }

@@ -4,9 +4,10 @@
 //! `--pos` and the other world arguments without `--play`, open the free-camera explorer:
 //! terrain and objects of a worldspace from the user's own game data, streamed around the
 //! camera (docs/design/layer3.md). Read-only: plugins and archives are only read.
-//! Without `--esm-schema`, `--nif-schema` and NVF_PLAY_SCRIPT_FUNCTIONS the schemas are
-//! looked for in `schemas/` beside the program (the release archive's layout,
-//! tools/release/README-release.md), else in the build's checkout.
+//! Without `--esm-schema` and `--nif-schema` the schemas are looked for in `schemas/`
+//! beside the program (the release archive's layout, tools/release/README-release.md),
+//! else in the build's checkout. The script function catalogue is built into the program;
+//! NVF_PLAY_SCRIPT_FUNCTIONS overrides it (#7897).
 //!
 //! Keys: W/A/S/D move, Q/E down/up, Shift faster, right mouse drag look, wheel speed,
 //! F12 screenshot, Esc quit. With `--play` the camera is the player instead (Layer 4,
@@ -38,15 +39,20 @@ mod android_render_diagnostics;
 mod android_render_admission;
 mod mobile_performance;
 mod quality_governor;
+mod gpu_choice;
 mod gpu_occlusion;
-// Physical keyboard and mouse on iPad (UIKit through ios_input.m, built by build.rs).
-#[cfg(target_os = "ios")]
-mod ios_input;
+mod texture_size;
+// What macOS and iPadOS share (MetalFX) and iPad's UIKit input (apple/).
+#[cfg(apple_metal)]
+mod apple;
 mod fos_start;
 mod reports;
 mod native_crash;
 mod exit_watch;
 mod log_queue;
+// Android ends a lost device through its own GPU stop (crash.rs `stop_android_gpu`).
+#[cfg_attr(target_os = "android", allow(dead_code))]
+mod lost_exit;
 mod run_end;
 mod stall_watch;
 #[cfg(target_os = "linux")]
@@ -55,12 +61,19 @@ mod camera_overlay;
 mod nif_mirror;
 mod codemod_anim;
 mod codemod_anim_ik;
+mod codemod_motion;
+mod codemod_motion_debug;
+mod codemod_destruct;
+mod codemod_rig;
 mod codemod_ui_menus;
 mod codemod_devtools;
 mod codemod_world_sim;
 mod codemod_gltf;
+mod codemod_gltf_pbr;
+mod codemod_gltf_prep;
 mod codemod_content;
 mod codemod_hud;
+mod codemod_probe;
 mod codemod_projectiles;
 mod codemod_vfx;
 mod codemod_vehicles;
@@ -131,6 +144,7 @@ mod knockouts;
 mod coop;
 mod emote_play;
 mod puppet_pipboy;
+mod puppet_use;
 mod mate_heads;
 mod split;
 mod player_knockdown;
@@ -161,6 +175,7 @@ mod dlss;
 mod dlss_download;
 mod nv_low_latency;
 mod frame_pace;
+mod menu_pace;
 mod frame_telemetry;
 mod blit_warm;
 mod benchmark;
@@ -176,6 +191,8 @@ mod head_look;
 mod rigid_head_probe;
 mod idles;
 mod light_shadow_casters;
+mod anim_probe;
+mod lamp_probe;
 mod light_shadow_detail;
 mod light_shadows;
 mod lights;
@@ -221,6 +238,12 @@ mod darts_arm;
 mod darts_world;
 mod pool_world;
 mod slots_seat;
+mod armwrestle_arm;
+mod armwrestle_end;
+mod armwrestle_free_arm;
+mod armwrestle_view;
+// The drinking contest's win shot: one camera on the dancing winner, lit (drink_stage.rs).
+mod drink_stage;
 mod lod;
 mod locomotion;
 mod combat_face;
@@ -303,30 +326,35 @@ mod weather_fx;
 #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
 mod weather_preview;
 mod limping;
+mod nav_bodies;
 mod sneaking;
 mod swimming;
 mod ssao;
 mod ssao_lighting;
 mod sss;
 mod ssgi;
+// The thin surface buffer (#6151), slice S1: plumbing behind a developer aid.
+mod surface_buffer;
 mod taa;
 mod fg_presenter;
 mod ffx_api;
 mod fg_ui_layer;
 mod frame_gen;
 mod fsr;
-#[cfg(target_os = "macos")]
-mod metalfx;
 mod upscaler;
 mod speech_look;
 mod stream_pace;
 mod stress_sample;
+mod texture_swap_aid;
+mod texture_streaming;
 mod profile;
 mod perf_overlay;
 mod place_layers;
 mod occlusion;
 #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
 mod room_beam_census;
+#[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+mod env_light_log;
 mod rooms;
 mod terrain;
 mod terrain_surface;
@@ -417,10 +445,14 @@ struct Args {
     #[arg(long, value_name = "NAME")]
     profile: Option<String>,
     /// An enabled mod folder, lowest priority first. Repeat for each folder. The launcher
-    /// passes these. The game does not read `mod-order.txt`. With none, every mod folder
-    /// is a layer in name order, and folder on/off is not applied.
+    /// passes these. The game does not read `mod-order.txt`. With neither this nor
+    /// `--no-mod-layers`, every mod folder is a layer in name order, and folder on/off is
+    /// not applied.
     #[arg(long = "mod-layer")]
     mod_layers: Vec<PathBuf>,
+    /// Layer none of the launcher's mod folders (used when the launcher has all folders off).
+    #[arg(long)]
+    no_mod_layers: bool,
     /// Disable all code mods for this run.
     #[arg(long)]
     no_codemods: bool,
@@ -728,8 +760,9 @@ struct Args {
     /// --upscaler, both must say the same. Off when neither is given.
     #[arg(long, value_enum)]
     fsr: Option<graphics::FsrMode>,
-    /// The temporal upscaler: off, fsr (FSR 3.1), sgsr2 (SGSR 2) or dlss (NVIDIA DLSS through Streamline, with
-    /// NVIDIA's files in the dlss folder beside the program; upscaler.rs, dlss/), at
+    /// The upscaler: off, fsr (FSR 3.1), sgsr2 (SGSR 2), dlss (NVIDIA DLSS through Streamline, with
+    /// NVIDIA's files in the dlss folder beside the program; upscaler.rs, dlss/), bilinear (the
+    /// scene drawn smaller and stretched, any GPU; upscaler/scale.rs) or metalfx, at
     /// --upscaler-quality. Saved Graphics settings take precedence in normal play, as for other
     /// switches. Streamline is loaded when the start chooses DLSS or the files are in the dlss
     /// folder; then every switch takes effect at once.
@@ -747,7 +780,7 @@ struct Args {
     /// Instead of --graphics: exactly these improvements on, by the settings page's keys
     /// (ambient-occlusion, fine-shadows, bloom, sharpen, anisotropic, light-shafts,
     /// water-reflections, water-effects, terrain-height-blend, terrain-anti-tiling, terrain-parallax, cloud-shadows, terrain-shadows, heat-haze, desert-haze, volumetric-clouds, volumetric-light, aerial-perspective, night-sky-detail, distant-lights, physical-pbr,
-    /// subsurface-scattering, ssgi, rt-bounce-light, rt-bounce-light-outdoors, rt-lamp-shadows, and mesh-terrain-blend, which no look turns on) and choices (fxaa, smaa or taa instead of --msaa;
+    /// subsurface-scattering, ssgi, screen-space-reflections, rt-bounce-light, rt-bounce-light-outdoors, rt-lamp-shadows, and mesh-terrain-blend, which no look turns on) and choices (fxaa, smaa or taa instead of --msaa;
     /// shadow-filter-hardware or shadow-filter-temporal; full-detail-7x7 or full-detail-9x9;
     /// distant-objects-8 or distant-objects-12; volumetric-clouds-performance or
     /// volumetric-clouds-high instead of volumetric-clouds, which is Normal; authored-reflections-scene,
@@ -1101,6 +1134,12 @@ struct Args {
     /// this file is written for the old run to end.
     #[arg(long, requires = "play", hide = true)]
     handoff: Option<PathBuf>,
+    /// With --handoff: the old run's window, `<windowed|borderless|exclusive>,X,Y,WxH`,
+    /// the area it covers on the desktop in physical pixels (its display's in full
+    /// screen), for the cover over the change of program and this run's window's place
+    /// before the cover goes (handoff.rs, #8040).
+    #[arg(long, requires = "handoff", hide = true, value_parser = |s: &str| handoff::OldWindow::parse(s).ok_or("expected <windowed|borderless|exclusive>,X,Y,WxH"))]
+    handoff_window: Option<handoff::OldWindow>,
     /// With --play: close message boxes that ask nothing (an OK button only, such as the
     /// add-on packs' start-up boxes) as soon as a script shows them; boxes with a choice
     /// stay open. For testing; the box's text is still logged.
@@ -1110,6 +1149,14 @@ struct Args {
     /// the log still names each file).
     #[arg(long)]
     no_voice: bool,
+    /// With --play: no talk subtitles: the dialogue menu leaves out the response being
+    /// said (the settings page's row `dialogue-subtitles`, #7519).
+    #[arg(long)]
+    no_dialogue_subtitles: bool,
+    /// With --play: no overheard subtitles: lines said outside the player's conversation
+    /// are heard, not drawn (the row `general-subtitles`, on by default, #7519, #7527).
+    #[arg(long)]
+    no_general_subtitles: bool,
     /// With --play: do not play sound effects (weapons, impacts, explosions, placed
     /// sounds and the cells' background loops).
     #[arg(long)]
@@ -1278,6 +1325,12 @@ struct Args {
     /// what is behind them (docs/design/dialogue-play.md §8.8).
     #[arg(long)]
     no_dialogue_zoom: bool,
+    /// With --play: in a conversation's close-up the player may circle the speaker and pull
+    /// back (the right mouse button with the mouse and the wheel, the right stick, Page Up /
+    /// Page Down); the camera comes back onto the close-up when it ends. Off by default
+    /// (#6623, docs/design/dialogue-play.md §8.9).
+    #[arg(long)]
+    dialogue_free_camera: bool,
 }
 
 impl Args {
@@ -1361,6 +1414,47 @@ fn lodgen_job(args: &Args, world: &WorldData, game: &GameData) -> Result<lodgen:
     })
 }
 
+/// Read the NVSD string files of the mounted data (loose or in an archive) for the plugins
+/// of the load order and replace their records' text (`fnv_esm::nvsd`). Files are read in
+/// path order, a later file's text for a field winning; a file that is not valid JSON is
+/// skipped with a line. One line says what was applied.
+fn apply_nvsd_strings(vfs: &fnv_vfs::Vfs, plugins: &mut [fnv_esm::Plugin]) {
+    use fnv_esm::nvsd;
+    let loaded: std::collections::HashSet<String> = plugins.iter().map(|p| p.name.to_ascii_lowercase()).collect();
+    let files = vfs.paths(|p| nvsd::plugin_of_path(p).is_some_and(|pl| loaded.contains(pl)));
+    if files.is_empty() {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let mut tr = nvsd::Translations::default();
+    let mut bad = 0;
+    for path in &files {
+        let Some(plugin) = nvsd::plugin_of_path(path) else { continue };
+        let read = match vfs.read(path) {
+            Some(Ok(bytes)) => String::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_owned()),
+            Some(Err(e)) => Err(e.to_string()),
+            None => continue,
+        };
+        if let Err(e) = read.and_then(|text| tr.add_file(plugin, &text)) {
+            eprintln!("warning: NVSD strings {path} skipped: {e}");
+            bad += 1;
+        }
+    }
+    let r = nvsd::apply(plugins, &tr);
+    eprintln!(
+        "NVSD strings: {} files ({bad} skipped), {} records, {} fields replaced, {} built-in settings added, {} not in their record, {} with no record, {} entries unread, {} with letters the code page lacks ({:.2} s)",
+        files.len(),
+        r.records,
+        r.fields,
+        r.added_settings,
+        r.missing,
+        r.no_record,
+        tr.skipped_entries,
+        r.unencodable,
+        t0.elapsed().as_secs_f64()
+    );
+}
+
 /// The archives that stop the start ([`fnv_vfs::Vfs::broken_archives`]): the run log's
 /// one-line reason and the message box's text. None when every archive reads.
 fn damaged_archives(broken: &[(String, String)]) -> Option<(String, String)> {
@@ -1397,6 +1491,9 @@ fn forget_missing_mod_models(data: Res<GameData>, world: Option<ResMut<actors::A
 
 fn report_archives(data: Res<GameData>, world: Res<WorldData>) {
     info!("archives: {}", data.vfs.archives().collect::<Vec<_>>().join(", "));
+    // How many files each base archive lists, so a log shows a rewritten one (#7951).
+    let counts: Vec<String> = fnv_vfs::archive_list().iter().filter_map(|n| Some(format!("{n} {}", data.vfs.archive_file_count(n)?))).collect();
+    info!("base archive files: {}", counts.join(", "));
     // Read before the log was up: said now. A broken mod's files are skipped, not fatal.
     for (name, why) in data.vfs.skipped() {
         warn!("skipped {name}: cannot be read: {why}");
@@ -1446,6 +1543,26 @@ fn with_schemas_beside(mut args: Vec<String>, dir: &std::path::Path) -> Vec<Stri
         }
     }
     args
+}
+
+/// The commit the `nvforever` executable was built from, as its stamp says (#7894); unset
+/// when another entry point (Android) starts the engine.
+static BUILT_FROM: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+
+/// Tell the engine which commit its executable was built from (the `nvforever` bin's stamp,
+/// build.rs `commit_file`), before [`run`]: the first log line says it.
+pub fn built_from(commit: Option<&'static str>) {
+    let _ = BUILT_FROM.set(commit);
+}
+
+/// The first log line: `nvforever: built from commit <sha>`, which the smoke runner and a
+/// reader of the log match with the checkout (#7894).
+fn built_from_line(commit: Option<Option<&str>>) -> String {
+    match commit {
+        Some(Some(c)) => format!("nvforever: built from commit {c}"),
+        Some(None) => "nvforever: built from an unknown commit".into(),
+        None => "nvforever: build commit not recorded by this entry point".into(),
+    }
 }
 
 /// The command line this run acts on (`with_default_mode`, `with_schemas_beside`); a run
@@ -1511,7 +1628,7 @@ pub fn run() -> AppExit {
     crash::tune_allocator();
     // [design] iOS has no desktop folder picker. The user's own game files are copied
     // into Documents/Game; settings and saves stay outside that read-only input tree.
-    #[cfg(target_os = "ios")]
+    #[cfg(uikit)]
     if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
         if std::env::var_os("NVFOREVER_DATA").is_none() {
             std::env::set_var("NVFOREVER_DATA", home.join("Documents/Game/Data"));
@@ -1539,6 +1656,33 @@ pub fn run_android() {
     }
 }
 
+fn register_codemod_asset_consumers(app: &mut App) {
+    app.add_systems(
+        Update,
+        codemod_vfx::drive_vfx
+            .after(nvf_play::PlaySet::Scripts)
+            .after(codemod_devtools::CodemodHotReloadEvictSet)
+            .before(imagespace::update_grade)
+            .run_if(nvf_play::codemods::host_active),
+    )
+    .add_systems(
+        Update,
+        (
+            codemod_hud::drive_codemod_hud,
+            (
+                codemod_projectiles::drive_codemod_projectiles,
+                codemod_projectiles::attach_form_models.run_if(resource_exists::<GameData>),
+            )
+                .chain()
+                .after(codemod_devtools::CodemodHotReloadEvictSet),
+            codemod_content::drive_codemod_content.after(codemod_devtools::CodemodHotReloadEvictSet),
+            codemod_vehicles::drive_vehicles.after(codemod_devtools::CodemodHotReloadEvictSet),
+        )
+            .after(nvf_play::PlaySet::Scripts)
+            .run_if(nvf_play::codemods::host_active),
+    );
+}
+
 fn register_codemod_devtools(app: &mut App, dev_cfg: codemod_devtools::CodemodDevToolsConfig) {
     let bridge3g = app
         .world()
@@ -1556,18 +1700,18 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     let launched = std::time::Instant::now();
     let mut line = with_default_mode(line);
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)) {
+        // The function catalogue is built into the program (fnv_script::table::FUNCTIONS_JSON):
+        // a `schemas/script/functions.json` beside it is not taken, as it may be another
+        // build's (#7897); NVF_PLAY_SCRIPT_FUNCTIONS still names one explicitly.
         line = with_schemas_beside(line, &dir);
-        let functions = dir.join("schemas").join("script").join("functions.json");
-        if std::env::var_os("NVF_PLAY_SCRIPT_FUNCTIONS").is_none() && functions.is_file() {
-            // Before any thread starts; read by the script engines (nvf_play::script, residents.rs).
-            std::env::set_var("NVF_PLAY_SCRIPT_FUNCTIONS", &functions);
-        }
     }
     let parsed = Args::try_parse_from(&line);
     // Even help, version and parse errors need their standard streams before printing.
     #[cfg(windows)]
     launch_console::init(parsed.as_ref().is_ok_and(|args| args.console));
     let mut args = parsed.unwrap_or_else(|error| error.exit());
+    // The first line of the log (help, version and parse errors have exited above).
+    eprintln!("{}", built_from_line(BUILT_FROM.get().copied()));
     let pilot_batch = match args.pilot_batch.as_deref().map(|path| pilot::batch::Manifest::read(path, args.pilot_known.as_deref())).transpose() {
         Ok(manifest) => manifest,
         Err(why) => {
@@ -1809,19 +1953,12 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // turned-off folder's plugin is not opened and the list order picks between two copies.
     let t0 = std::time::Instant::now();
     let mods_dir = mods.first().cloned().unwrap_or_default();
-    let launcher_layers: Vec<PathBuf> = if mo2.is_some() {
-        Vec::new()
-    } else if !args.mod_layers.is_empty() {
-        args.mod_layers.clone()
-    } else if mods_dir.is_dir() {
-        fnv_install::plugins::mod_folder_layers(&mods_dir)
-    } else {
-        Vec::new()
-    };
+    let launcher_layers = setup::resolve_launcher_layers(mo2.is_some(), &args.mod_layers, args.no_mod_layers, &mods_dir);
     if mo2.is_none() && !stock_benchmark {
-        eprintln!("{}", setup::launcher_mods_line(launcher_mods, mo2_start, !args.mod_layers.is_empty(), launcher_layers.len()));
+        let mod_layers_given = !args.mod_layers.is_empty() || args.no_mod_layers;
+        eprintln!("{}", setup::launcher_mods_line(launcher_mods, mo2_start, mod_layers_given, launcher_layers.len()));
     }
-    let opened = if stock_benchmark {
+    let mut opened = if stock_benchmark {
         world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &[], n))
     } else if mo2.is_some() {
         world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &mods, n))
@@ -1835,8 +1972,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if let Some(exit) = benchmark.as_ref().and_then(|job| job.skip_if_missing_ttw(&args.plugins)) {
         return exit;
     }
-    // Co-op's lobbies compare load orders by their hash (coop/connect.rs).
-    coop::set_load_order(&args.plugins);
+    // Co-op's lobbies compare load orders by their hash (coop/connect.rs), without a store
+    // edition's own record-less files (coop/edition.rs, #8026): a plugin holds no records
+    // when it has nothing but its header.
+    coop::set_load_order(&opened.plugins.iter().map(|p| coop::LoadOrderEntry { name: p.name.clone(), record_less: p.nodes.len() <= 1 }).collect::<Vec<_>>());
     // No setting names the code page: the plugins' own text says it, else the language
     // Steam installed the game in (a translation mod on an English install keeps its
     // Cyrillic text) (#1443).
@@ -1983,6 +2122,15 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         Ok(g) => g,
         Err(e) => return fail(e),
     };
+    // What a mod manager (Vortex) left in Data that changes what loads, in plain words
+    // (#7951): a base archive replaced by a mod's copy, a linked one, plugins Vortex
+    // deployed that NVForever's own load order has off. Read only.
+    if !stock_benchmark {
+        let setup = fnv_vfs::data_setup::DataSetup::inspect(args.data(), &fnv_vfs::archive_list(), &args.plugins);
+        for (warning, line) in setup.report() {
+            eprintln!("vfs: {}{line}", if warning { "warning: " } else { "" });
+        }
+    }
     // A damaged archive stops the start (owner 2026-10-25): the player is told which one
     // and why, and no save or world loads with its assets missing. A file inside a
     // readable archive that fails later is only that file's error.
@@ -1999,6 +2147,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         },
         None => None,
     };
+    // NVSD string files (`Strings/<plugin>.<TYPE>.json`, a translation made for the String
+    // Distributor plugin): their text replaces the records' own before the world is built,
+    // in the code page chosen above (fnv_esm::nvsd, docs/spec-notes/nvsd-strings.md).
+    apply_nvsd_strings(&game.vfs, &mut opened.plugins);
     let bos_sources: Vec<(String, String)> = game
         .vfs
         .paths(|p| p.starts_with("baseobjectswapper\\") && p.ends_with(".ini"))
@@ -2365,7 +2517,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // A handoff's new run: the old run ends before this one's GPU device opens
     // (handoff.rs).
     if let Some(file) = args.handoff.as_deref() {
-        handoff::before_gpu(file);
+        handoff::before_gpu(file, args.handoff_window);
     }
     let pilot_speed = args.pilot_speed.filter(|speed| *speed > 1.0);
     let pace_pilot = pilot_speed.is_some() || args.pilot_low_render;
@@ -2436,14 +2588,27 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     nvf_assets::authored::set_enabled(authored);
     // Physical PBR lighting (graphics-enhanced.md §3.25): the run's state by the same rule,
     // fixed before the first shader hook and material; the page's row changes the next start's.
-    let physical_pbr = settings::physical_pbr_after_ini(graphics.physical_pbr, start_given.as_ref());
+    // With or without a material pack (settings.rs `physical_pbr_start`); the start line says
+    // which, the pack looked for only when the run asks for Physical lighting.
+    let (physical_pbr, physical_words) = settings::physical_pbr_start(settings::physical_pbr_asked(graphics.physical_pbr, start_given.as_ref()), || game.has_material_pack());
     nvf_assets::authored::set_physical_pbr(physical_pbr);
     let sss = settings::sss_after_ini(graphics.subsurface_scattering, start_given.as_ref());
     nvf_assets::authored::set_sss_enabled(sss);
+    // The Texture size row (#3780), before any texture is loaded: read once at the start.
+    let mip_skip = texture_size::wanted(start_given.is_some());
+    nvf_assets::texture::set_mip_skip(mip_skip);
+    app.add_systems(Startup, move || info!("texture size: {}", texture_size::describe(mip_skip)));
     // The screen-space skin pass's developer aid (`NVF_SSSS=0`, only in a build with the aids).
     nvf_assets::authored::set_screen_sss_off(nvf_assets::authored::screen_sss_env_off(dev_aids::var(nvf_assets::authored::SCREEN_SSS_ENV).as_deref()));
+    // The additive shapes' check of the frame copy they read (`NVF_ADD_DISPLAY=copy|linear`,
+    // #6248; only in a build with the aids), fixed before the first pipeline.
+    let add_display_aid = nvf_assets::nif_material::AddDisplayAid::parse(dev_aids::var(nvf_assets::nif_material::ADD_DISPLAY_ENV).as_deref());
+    nvf_assets::nif_material::set_add_display_aid(add_display_aid);
+    if add_display_aid != nvf_assets::nif_material::AddDisplayAid::Off {
+        app.add_systems(Startup, move || info!("additive shapes: developer aid {}={add_display_aid:?}", nvf_assets::nif_material::ADD_DISPLAY_ENV));
+    }
     app.add_systems(Startup, move || info!("subsurface scattering: {}", if !sss { "off" } else if nvf_assets::authored::sss_enabled() { "on" } else { "off (needs Physical lighting)" }));
-    app.add_systems(Startup, move || info!("physical PBR: {}", if physical_pbr { "on" } else { "off" }));
+    app.add_systems(Startup, move || info!("physical PBR: {physical_words}"));
     // The ray-traced lighting rows (rt_settings.rs, #3009): the run's choice by the same rule,
     // fixed before the bounce light and the RT effects are added (in play only) and
     // before the lighting hooks are installed; the page's rows change the next start's.
@@ -2470,6 +2635,14 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         nvf_assets::authored::mount_has_reflecting_sets(&game)
     });
     nvf_assets::reflection_cube::set_enabled(reflection_run);
+    // Screen-space reflections (#6151, surface_buffer/reflect.rs): the run's row by the same rule,
+    // fixed before the surface buffer's plugin is added; they run only where the world camera gets
+    // a cube (the reflections above on and an authored set with an `_orm` in the mount: without
+    // one the NIF main pass marks nothing to reflect).
+    let ssr_row = settings::screen_space_reflections_after_ini(graphics.screen_space_reflections, start_given.as_ref());
+    let ssr_cube = ssr_row && reflection_run && nvf_assets::authored::mount_has_reflecting_sets(&game);
+    surface_buffer::reflect::set_run(ssr_row, ssr_cube);
+    app.add_systems(Startup, move || info!("{}", surface_buffer::reflect::start_line(ssr_row, ssr_cube)));
     if let Some(line) = index_line {
         app.add_systems(Startup, move || info!("{line}"));
     }
@@ -2509,6 +2682,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_systems(Startup, move || info!("scene cube: off ({why})"));
     }
     scene_cube::install(&mut app, scene_mode, &scene_source);
+    // The developer aid NVF_PLAY_DEBUG_ENV_LIGHT_LOG=1 (env_light_log.rs, #6467): one line per
+    // change of the world camera's environment sources, each source's light up, toward the
+    // horizon and down in one unit; only in a build with the aids, and nothing is added without it.
+    #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+    env_light_log::install(&mut app, scene_mode.is_some());
     let start_upscaler = {
         let ini = start_given.as_ref().and_then(|_| settings::settings_text_at_start()).map(|text| settings::UpscalerIni::read(&text));
         settings::upscaler_after_ini(graphics.upscaler, ini.as_ref(), start_given.as_ref())
@@ -2529,6 +2707,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         settings::frame_generation_after_ini(args.frame_generation.unwrap_or_default(), ini.as_deref(), given.as_ref())
     };
     dlss::set_frame_generation_at_start(start_frame_generation == frame_gen::FrameGenKind::Dlss);
+    // The GPU row (#6636): decided before the DLSS loader (which pins no GPU over the
+    // player's) and the renderer (which is asked for it, gpu_choice.rs).
+    gpu_choice::at_start(play_settings || benchmark_reads_ini);
+    // The player's override of the ray-traced rows' known-crash rule (#8069), read the same way
+    // (rtgi_volume.rs `known_crash_key_at_start`), before the renderer asks the rule; a value it
+    // does not understand is warned of once the log is up.
+    let known_crash_warning = rtgi_volume::known_crash_key_at_start(play_settings || benchmark_reads_ini);
     if startup.loads_streamline() {
         app.add_plugins(dlss::DlssInitPlugin);
     }
@@ -2574,7 +2759,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         .add_before::<bevy::pbr::PbrPlugin>(mesh_asset_sync::MeshAssetSyncPlugin)
         .disable::<bevy::input_focus::pointer_focus::PointerFocusPlugin>()
         // The console's lines go to the run log too (crash.rs).
-        .set(bevy::log::LogPlugin { custom_layer: crash::file_layer, fmt_layer: crash::console_layer, filter: reports::log_filter(), ..default() })
+        .set(bevy::log::LogPlugin { custom_layer: crash::file_layer, fmt_layer: crash::console_layer, filter: profile::log_filter(reports::log_filter()), ..default() })
         // A handoff's wait before the GPU device, logged before the renderer opens it.
         .add_after::<bevy::log::LogPlugin>(handoff::BeforeGpuLogPlugin)
         .set(WindowPlugin {
@@ -2582,12 +2767,12 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             // density (iPad: its native Retina scale for the full drawable).
             primary_window: Some(Window {
                 title: "NVForever".into(),
-                mode: if cfg!(target_os = "ios") {
+                mode: if cfg!(uikit) {
                     bevy::window::WindowMode::BorderlessFullscreen(bevy::window::MonitorSelection::Primary)
                 } else {
                     args.window.mode()
                 },
-                resolution: if cfg!(any(target_os = "android", target_os = "ios")) {
+                resolution: if cfg!(any(target_os = "android", uikit)) {
                     bevy::window::WindowResolution::new(w, h)
                 } else {
                     bevy::window::WindowResolution::new(w, h).with_scale_factor_override(1.0)
@@ -2617,6 +2802,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Android handles controllers natively via ControllerDevices.java; gilrs does not support Android.
     #[cfg(target_os = "android")]
     let default_plugins = default_plugins.disable::<bevy::gilrs::GilrsPlugin>();
+    // UIKit: gilrs has no iOS backend either; controllers come through GameController
+    // (apple/gamepad.rs).
+    #[cfg(uikit)]
+    let default_plugins = default_plugins.disable::<bevy::gilrs::GilrsPlugin>();
     pre_window.total = pre_window_start.elapsed().as_secs_f64();
     eprintln!("{}", pre_window.line());
     app.add_plugins(default_plugins)
@@ -2640,6 +2829,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_plugins(ssao_lighting::SsaoLightingPlugin)
     // Subsurface scattering (the row, part 6 of #3828's split): skin, eyes, hair, outfits.
     .add_plugins(sss::SssPlugin)
+    // The thin surface buffer (#6151): one start line unless its developer aid asks for it.
+    .add_plugins(surface_buffer::SurfaceBufferPlugin)
     // The bounce light volume: its shader for the lighting (imported only under its def), its bindings (only on request).
     .add_plugins(rtgi_volume::RtgiVolumePlugin)
     // Shadows of placed lights, the ALC shadows row (off by default).
@@ -2773,24 +2964,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .before(sky::update_sky)
             .run_if(nvf_play::codemods::host_active),
     )
-    .add_systems(
-        Update,
-        codemod_vfx::drive_vfx
-            .after(nvf_play::PlaySet::Scripts)
-            .before(imagespace::update_grade)
-            .run_if(nvf_play::codemods::host_active),
-    )
-    .add_systems(
-        Update,
-        (
-            codemod_hud::drive_codemod_hud,
-            (codemod_projectiles::drive_codemod_projectiles, codemod_projectiles::attach_form_models.run_if(resource_exists::<GameData>)).chain(),
-            codemod_content::drive_codemod_content,
-            codemod_vehicles::drive_vehicles,
-        )
-            .after(nvf_play::PlaySet::Scripts)
-            .run_if(nvf_play::codemods::host_active),
-    )
+    .add_plugins(register_codemod_asset_consumers)
     .add_systems(
         PostUpdate,
         (
@@ -2839,7 +3013,14 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .run_if(nvf_play::photo_mode::view_live),
     )
     // [design, #2685] Manager morphs follow the active rig, including restored groups.
-    .add_systems(Update, nvf_assets::morph::play_sequence_morphs.after(advance_animations))
+    // [design, #5231] Like the free morphs: only shapes visible this frame, and only when
+    // their weights moved, after visibility propagation and before the asset events.
+    .add_systems(
+        PostUpdate,
+        nvf_assets::morph::play_sequence_morphs
+            .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
+            .before(bevy::asset::AssetEventSystems),
+    )
     .init_resource::<activators::ActivatorStats>()
     .add_systems(
         Update,
@@ -2864,6 +3045,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .init_resource::<locomotion::ActorAnimCost>()
     .add_systems(PreUpdate, actors::take_background_work)
     .init_resource::<world::LateMeshes>()
+    .init_resource::<world::AndroidLoadDrain>()
     .add_systems(PreUpdate, (world::take_cell_work, world::respecialize_late_meshes).chain())
     .add_systems(Last, world::report)
     .add_systems(Update, (locomotion::walk_test, locomotion::script_turns, locomotion::turn_to, locomotion::drive, weapons::reparent).chain())
@@ -2882,6 +3064,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_systems(PostUpdate, sky::log_sun_cascades.after(bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades).before(shadow_anchor::anchor_cascades))
     .add_systems(Startup, (crash::report_start, report_archives, forget_missing_mod_models))
     .add_systems(Startup, move || cpu_placed.report())
+    .add_systems(Startup, move || {
+        if let Some(w) = &known_crash_warning {
+            warn!("{w}");
+        }
+    })
     .add_plugins(start_times::StartTimesPlugin);
     // Android keeps local crash logs but exposes neither player-report collection nor its form.
     if !cfg!(target_os = "android") {
@@ -2908,6 +3095,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if args.no_messages {
         app.insert_resource(nvf_play::script::NoMessages);
     }
+    nvf_play::voice::set_dialogue_subtitles(!args.no_dialogue_subtitles);
+    nvf_play::voice::set_general_subtitles(!args.no_general_subtitles);
     app.insert_resource(nvf_play::voice::VoiceSettings { play: !args.no_voice, volume: args.voice_volume, fast_silent: args.pilot_fast_voice, ..Default::default() });
     app.insert_resource(nvf_play::sfx::SfxSettings { play: !args.no_sound, reverb: !args.no_reverb, occlusion: args.sound_occlusion, ..Default::default() });
     app.insert_resource(nvf_play::combat::HitMarks { show: args.hit_markers });
@@ -2918,6 +3107,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     app.insert_resource(if args.menu_pause == "original" { nvf_play::pause::MenuPause::Original } else { nvf_play::pause::MenuPause::Living });
     app.insert_resource(args.dialogue_look_settings());
     app.insert_resource(nvf_play::dialogue_zoom::ZoomSettings { enabled: !args.no_dialogue_zoom });
+    app.insert_resource(nvf_play::dialogue_orbit::OrbitSettings { enabled: args.dialogue_free_camera });
     if let Some(hz) = args.physics_hz {
         app.insert_resource(nvf_play::phys_rate::ForcedRate(hz));
     }
@@ -2956,6 +3146,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             install_code_mods(&mut app, &args, fnv_install::EngineHome::user);
         }
         app.add_plugins(nvf_play::PlayPlugin(data))
+            .init_resource::<world::ZeroEspClimateBackup>()
             .add_systems(Update, (worldspace::switch, world::travel, world::cell_image_space, world::cell_lighting).chain().after(nvf_play::PlaySet::Input).before(world::stream).before(sky::weather_region))
             // Seamless doors' render side: the staged place, its swap (#5771).
             .add_plugins(world::SeamlessWorldPlugin)
@@ -2963,11 +3154,12 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .add_plugins(backend_note::BackendNotePlugin)
             // Meshes drawn unculled under the loading screen (pipeline_prewarm.rs).
             .add_plugins(pipeline_prewarm::PipelinePrewarmPlugin)
-            .add_systems(Update, world::loading_gate.after(world::stream))
+            .add_systems(Update, world::loading_gate.after(world::draw_waiting_actors))
             .configure_sets(Update, nvf_play::PlaySet::Physics.before(world::stream));
         // Animation groups scripts play on objects (object_anims.rs).
         app.add_plugins(object_anims::ObjectAnimsPlugin);
         // Owned Code Mods 0.2 Phase 2B animation clip layers, bone-attached props, and weather-tick observer.
+        app.add_plugins(codemod_gltf_pbr::CodemodPbrPlugin);
         app.add_plugins(codemod_anim::CodemodAnimPlugin);
         // The flashlight's light on the front of the player's body (flashlight.rs).
         app.add_plugins(flashlight::FlashlightPlugin);
@@ -3062,11 +3254,20 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(emote_play::EmotePlayPlugin);
             // The other players' raised Pip-Boy arm on their puppets (puppet_pipboy.rs).
             app.add_plugins(puppet_pipboy::PuppetPipboyPlugin);
+            // The other players' eating, drinking and injecting on their puppets (puppet_use.rs).
+            app.add_plugins(puppet_use::PuppetUsePlugin);
             // The other players' name tags over their drawn heads, seated or not (mate_heads.rs).
             app.add_plugins(mate_heads::MateHeadsPlugin);
             app.add_plugins(split::SplitPlugin(split::SplitArgs { start: args.split, p2: args.split_p2.clone() }));
             // The stress tests' samples (NVF_PLAY_TEST_SAMPLE; nothing without it).
             app.add_plugins(stress_sample::StressSamplePlugin);
+            // Textures changed in resolution in place and back, with what it cost
+            // (NVF_PLAY_TEST_TEXTURE_SWAP; nothing without it; texture_swap_aid.rs).
+            app.add_plugins(texture_swap_aid::TextureSwapAidPlugin);
+            // World textures start low and reload sharper where seen big: the Graphics row
+            // Texture streaming, read once at the start, a `--play` run's only (the test aid
+            // NVF_TEXTURE_STREAMING overrides it; nothing while off; texture_streaming.rs).
+            app.add_plugins(texture_streaming::TextureStreamingPlugin { read_ini: play_settings });
             // The span profile (NVF_PLAY_TEST_PROFILE; nothing without it; profile.rs).
             app.add_plugins(profile::ProfilePlugin);
             app.add_plugins(frame_telemetry::FrameTelemetryPlugin(args.data().to_path_buf()));
@@ -3114,6 +3315,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(swimming::SwimmingPlugin);
             // Actors limping on a crippled leg (limping.rs).
             app.add_plugins(limping::LimpingPlugin);
+            // Actors' sizes and slope limits for their paths (nav_bodies.rs, #5547).
+            app.add_plugins(nav_bodies::NavBodiesPlugin);
             // Actors drawn at a script's scale (actor_scale.rs).
             app.add_plugins(actor_scale::ActorScalePlugin);
             // Creatures' own speeds and alert stance (creature_pace.rs).
@@ -3135,6 +3338,18 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             // A slot machine played in the world: the body's idles and win celebration
             // (slots_seat.rs).
             app.add_plugins(slots_seat::SlotsSeatPlugin);
+            // The drinking contest's win shot: the stage camera and its fill light (drink_stage.rs).
+            app.add_plugins(drink_stage::DrinkStagePlugin);
+            // Arm wrestling: the wrestlers' right arms posed from the bout (armwrestle_arm.rs).
+            app.add_systems(PostUpdate, armwrestle_arm::arms.before(bevy::transform::TransformSystems::Propagate));
+            // Seated at the arm-wrestling table: forearms rested on the top, under the match's
+            // pose (armwrestle_free_arm.rs).
+            app.add_systems(PostUpdate, armwrestle_free_arm::rest.before(armwrestle_arm::arms));
+            // The match's camera, close over the shoulder onto the clasp (armwrestle_view.rs).
+            app.add_systems(PostUpdate, armwrestle_view::camera.before(bevy::transform::TransformSystems::Propagate));
+            // The end of a bout: the winner cheers, the loser looks beaten, the camera in front of the
+            // pair, then a fade back (armwrestle_end.rs).
+            app.add_plugins(armwrestle_end::ArmEndPlugin);
             // Creatures fight with their body weapons and switch between them (body_weapons.rs).
             app.add_plugins(body_weapons::BodyWeaponsPlugin);
             // Scripted weapon use: UseWeapon, Use Weapon packages (use_weapon.rs).
@@ -3246,7 +3461,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         if let Some(r) = residents {
             app.insert_resource(r)
                 .add_systems(Startup, residents::log_startup)
-                .add_systems(Update, residents::drive.after(world::stream).after(readahead::read_ahead).after(nvf_play::PlaySet::Scripts).before(nav::drive))
+                .add_systems(Update, residents::drive.after(cell_buffer::remember).after(readahead::read_ahead).after(nvf_play::PlaySet::Scripts).before(nav::drive))
                 .add_systems(Update, residents::melee_knockback::arrange.after(residents::drive).run_if(resource_exists::<nvf_play::MeleeKnockbackAid>))
                 .add_systems(Last, residents::report.after(bevy::window::ExitSystems));
             // Patrols and sandboxes go on after a load where the save had them.
@@ -3400,6 +3615,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         );
         register_codemod_devtools(&mut app, dev_cfg);
     }
+
     if play_settings {
         settings::register(&mut app);
         dlss_download::add(&mut app);
@@ -3421,7 +3637,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
                 Some(Err(e)) => warn!("handoff: started as the new run, but cannot tell the old run so ({}: {e}); it ends after {} s", handoff::started_marker(&file).display(), handoff::JOIN_WAIT_SECS),
                 _ => info!("handoff: started as the new run (ready file {})", file.display()),
             }
-            app.insert_resource(handoff::Hidden::new(file, args.window_maximized)).add_systems(First, handoff::watch_old_run);
+            app.insert_resource(handoff::Hidden::new(file, args.window_maximized).with_old(args.handoff_window)).add_systems(First, handoff::watch_old_run);
             // The save waits from the first frame, not only once `hold_restore` has run:
             // the first frame's Update takes seconds (7.2 s observed), long enough for the
             // script data to come in during it, and `run_scripts` took it, putting the
@@ -3465,14 +3681,27 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Test aid `NVF_PLAY_TEST_UPDATE_EXECUTOR`: `multi` puts Bevy's default back everywhere;
     // `update-only` keeps only `Update` single-threaded (#2059 baseline) for A/B checks.
     // Measurements: docs/design/frame-rate-audit.md, section 9.
+    // Android unified-RAM mesh slab cap (#7981): keep MeshAllocator slabs <= 64 MiB so
+    // exterior loads never trigger 86.5 MiB / 129.8 MiB dedicated slab reallocations and
+    // synchronous GPU copy stalls under mobile memory pressure. Desktop defaults stay untouched.
+    if cfg!(target_os = "android") {
+        if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
+            render_app.insert_resource(android_mesh_allocator_settings());
+            info!(
+                "mesh allocator: Android slab cap {} MiB (large threshold {} MiB)",
+                ANDROID_MAX_MESH_SLAB_BYTES >> 20,
+                ANDROID_LARGE_MESH_THRESHOLD_BYTES >> 20,
+            );
+        }
+    }
     app.add_plugins(SingleThreadedSchedulesPlugin(ScheduleExecutorMode::from_env()));
     if let Some(job) = benchmark {
         benchmark::install(&mut app, job, launched);
     }
     #[cfg(not(target_os = "android"))]
     deferred_present::install(&mut app);
-    #[cfg(target_os = "ios")]
-    app.add_plugins(ios_input::IosInputPlugin);
+    #[cfg(uikit)]
+    app.add_plugins((apple::ios_input::IosInputPlugin, apple::gamepad::GamepadPlugin));
     let exit = app.run();
     // The device-polling thread ended and waited for before anything else (gpu_poll.rs, #1825):
     // on Linux a thread still polling while `main` returns faults inside the GPU driver's
@@ -3566,7 +3795,7 @@ impl Plugin for SingleThreadedSchedulesPlugin {
                     // default executor honours, so `Render` keeps the default there. It is the
                     // only system pinned to the main thread in the render sub-app's schedules.
                     use bevy::ecs::schedule::ScheduleLabel;
-                    let keep_default = cfg!(any(target_os = "macos", target_os = "ios")).then(|| bevy::render::Render.intern());
+                    let keep_default = cfg!(apple_metal).then(|| bevy::render::Render.intern());
                     set_all_schedules_single_threaded(render.world_mut(), keep_default);
                 }
             }
@@ -3684,6 +3913,13 @@ fn install_code_mods(
             .unwrap_or_default();
         launch.set_phase2d_bridge(bridge2d.clone());
         app.insert_resource(bridge2d);
+        let bridge3a = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3a::Phase3aBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3a_bridge(bridge3a.clone());
+        app.insert_resource(bridge3a);
         let bridge3b = app
             .world()
             .get_resource::<nvf_play::codemod_p3b::Phase3bBridge>()
@@ -3699,6 +3935,14 @@ fn install_code_mods(
             }
         }
         app.insert_resource(bridge3b);
+        let bridge3_1_assets = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3_1_assets::Phase3_1AssetsBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3_1_assets_bridge(bridge3_1_assets.clone());
+        app.insert_resource(bridge3_1_assets);
+        app.add_plugins(codemod_gltf_prep::CodemodAssetPrepPlugin);
         app.add_plugins(codemod_world_builder::WorldBuilderPlugin);
         let bridge3c = app
             .world()
@@ -3741,7 +3985,30 @@ fn install_code_mods(
             .unwrap_or_default();
         launch.set_phase3h_bridge(bridge3h.clone());
         app.insert_resource(bridge3h);
+        let bridge_audio_live = app
+            .world()
+            .get_resource::<nvf_play::codemod_audio_live::AudioLiveBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_audio_live_bridge(bridge_audio_live.clone());
+        app.insert_resource(bridge_audio_live);
         app.add_plugins(codemod_world_sim::CodemodWorldSimPlugin);
+        let bridge4a = app
+            .world()
+            .get_resource::<nvf_play::codemod_p4a::Phase4aBridge>()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(home) = fnv_install::EngineHome::user() {
+            bridge4a.set_cache_root(home.cache_root.join("codemods").join("mods"));
+        }
+        launch.set_phase4a_bridge(bridge4a.clone());
+        app.insert_resource(bridge4a);
+        app.add_plugins(codemod_motion::CodemodMotionPlugin);
+        app.add_plugins(codemod_rig::CodemodRigPlugin);
+        let bridge4b = nvf_play::codemod_p4b::Phase4bBridge::new();
+        launch.set_phase4b_bridge(bridge4b.clone());
+        app.insert_resource(bridge4b);
+        app.add_plugins(codemod_destruct::CodemodDestructPlugin);
         codemod_visual::install(app, &mut launch);
         app.insert_resource(launch);
     }
@@ -3763,7 +4030,7 @@ fn restart_args(args: &[String]) -> Vec<String> {
         "--load", "--load-refused", "--cell", "--pos", "--heading", "--pitch", "--hour", "--weather",
         #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
         "--preview-weather",
-        "--world", "--eye-height", "--size", "--window-at", "--handoff", "--host", "--join",
+        "--world", "--eye-height", "--size", "--window-at", "--handoff", "--handoff-window", "--host", "--join",
     ];
     let follower = args.iter().any(|arg| arg == "--pilot-follow");
     let mut out = Vec::new();
@@ -3846,6 +4113,10 @@ fn setup(mut commands: Commands, start: Res<StartPose>) {
         // On the current seamless doors place's slot (place_layers.rs).
         place_layers::SlotAware,
     )).id();
+    // Android's main path uses the prepass depth snapshot and resolved color after
+    // transparency. Terrain wireframe is an opaque material, not a late attachment pass.
+    #[cfg(target_os = "android")]
+    commands.entity(cam).insert(bevy::core_pipeline::core_3d::DiscardUnusedMainPassAttachments);
     if start.play {
         commands.entity(cam).insert(nvf_play::PlayerCamera);
     }
@@ -3873,6 +4144,7 @@ fn overlay(
     mut buf: Local<String>,
     play_state: Option<Res<State<nvf_play::PlayState>>>,
     args: Res<Args>,
+    counter: Option<Res<perf_overlay::FpsCounter>>,
 ) {
     if args.no_overlay {
         return;
@@ -3882,6 +4154,7 @@ fn overlay(
     let c = fnv_world::cell_of(g.x, g.y);
     let s = &streamer.stats;
     buf.clear();
+    buf.push_str(overlay_build_line(counter.is_none_or(|c| c.rows.version)));
     let _ = std::fmt::Write::write_fmt(
         &mut *buf,
         format_args!(
@@ -3897,6 +4170,19 @@ fn overlay(
     if t.0 != *buf {
         t.0.clear();
         t.0.push_str(&buf);
+    }
+}
+
+/// The text overlay's first line: the build's tag (`NVForever 0.9.2 (local build)`,
+/// `nvf_build::tag`, the version and provenance the frame rate counter's version row shows)
+/// while the settings page's Counter: version row is on, nothing while it is off [design:
+/// #5092].
+fn overlay_build_line(shown: bool) -> &'static str {
+    static LINE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if shown {
+        LINE.get_or_init(|| format!("{}\n", nvf_build::tag()))
+    } else {
+        ""
     }
 }
 
@@ -4043,8 +4329,16 @@ pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky
                 warn!("game clock: {e}");
             }
         }
-    } else if let Ok(c) = sim.world.calendar() {
-        sky.follow_game_clock(c.hour, c.days_passed);
+    }
+    // The clouds' time jumps and the climate's hour read the date, which turns at midnight
+    // (#7797, #7924): noted on the frames the sky follows or sets the game clock (not while the
+    // time-lapse, a still sky or an hour preview holds the sky), the hand-set first frame of a
+    // run included, and before the sky follows it, so a roll the step makes reads this frame's.
+    if let Ok(c) = sim.world.calendar() {
+        sky.note_calendar(&c, sim.world.instance_id());
+        if !set_by_hand {
+            sky.follow_game_clock(c.hour, c.days_passed);
+        }
     }
     *shown = Some(sky.hour);
 }
@@ -4218,6 +4512,21 @@ mod tests {
     fn parse(a: &[&str]) -> Args {
         let line: Vec<String> = std::iter::once("nvforever").chain(a.iter().copied()).map(String::from).collect();
         Args::try_parse_from(with_default_mode(line)).unwrap()
+    }
+
+    /// #5092: the text overlay starts with the build's tag while the version row is on.
+    #[test]
+    fn the_first_log_line_names_the_commit() {
+        assert_eq!(super::built_from_line(Some(Some("3aa1dff5"))), "nvforever: built from commit 3aa1dff5");
+        assert_eq!(super::built_from_line(Some(None)), "nvforever: built from an unknown commit");
+        assert!(super::built_from_line(None).starts_with("nvforever: "));
+    }
+
+    #[test]
+    fn the_text_overlay_names_the_build_while_the_version_row_is_on() {
+        assert_eq!(super::overlay_build_line(true), format!("{}\n", nvf_build::tag()));
+        assert!(super::overlay_build_line(true).starts_with(&format!("NVForever {} (", nvf_build::describe())));
+        assert_eq!(super::overlay_build_line(false), "");
     }
 
     /// #5135: `--graphics-only`'s help names every key it takes (graphics.rs `KEYS`).
@@ -4420,7 +4729,7 @@ End)"#, Default::default()).unwrap();
 
     #[test]
     fn a_restart_for_a_load_drops_what_the_save_decides() {
-        let a: Vec<String> = ["--data", "D", "--cell", "Goodsprings", "--play", "--menu", "--pos=-1,2,3", "--new-game", "--hour", "9", "--preview-weather=Rain", "--no-music", "--load", "old", "--load-refused=old: why", "--size", "1600x900", "--window-at=-8,0", "--window-maximized", "--handoff", "f"].map(String::from).to_vec();
+        let a: Vec<String> = ["--data", "D", "--cell", "Goodsprings", "--play", "--menu", "--pos=-1,2,3", "--new-game", "--hour", "9", "--preview-weather=Rain", "--no-music", "--load", "old", "--load-refused=old: why", "--size", "1600x900", "--window-at=-8,0", "--window-maximized", "--handoff", "f", "--handoff-window=borderless,-1920,0,1920x1080"].map(String::from).to_vec();
         assert_eq!(restart_args(&a), ["--data", "D", "--play", "--no-music"]);
     }
 
@@ -4550,7 +4859,7 @@ End)"#, Default::default()).unwrap();
         // On macOS and iOS `Render` keeps Bevy's default (its own test below), so it is left
         // out of this one there.
         pool_has_workers();
-        let render_labels = if cfg!(any(target_os = "macos", target_os = "ios")) { vec![RenderGraph.intern()] } else { vec![Render.intern(), RenderGraph.intern()] };
+        let render_labels = if cfg!(apple_metal) { vec![RenderGraph.intern()] } else { vec![Render.intern(), RenderGraph.intern()] };
         let caller = std::thread::current().id();
         let seen = Arc::new(Mutex::new(Vec::new()));
 
@@ -4630,6 +4939,26 @@ End)"#, Default::default()).unwrap();
             assert!(!ran_on(&kept, caller), "Render, named to keep the default, must keep the multi-threaded executor");
         }
     }
+
+    #[test]
+    fn android_mesh_allocator_caps_slab_size_at_64_mib() {
+        let s = super::android_mesh_allocator_settings();
+        assert!(s.slab_allocator_settings.max_slab_size <= 64 * 1024 * 1024);
+        assert_eq!(s.slab_allocator_settings.max_slab_size, 64 * 1024 * 1024);
+        assert!(s.slab_allocator_settings.large_threshold <= s.slab_allocator_settings.max_slab_size);
+    }
+}
+
+/// Android MeshAllocator slab caps (#7981): prevents `1.5^11` (86.5 MiB) and `1.5^12`
+/// (129.8 MiB) dedicated vertex-slab reallocations and synchronous `vkCmdCopyBuffer` stalls.
+const ANDROID_MAX_MESH_SLAB_BYTES: u64 = 64 * 1024 * 1024;
+const ANDROID_LARGE_MESH_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+
+fn android_mesh_allocator_settings() -> bevy::render::mesh::allocator::MeshAllocatorSettings {
+    let mut settings = bevy::render::mesh::allocator::MeshAllocatorSettings::default();
+    settings.slab_allocator_settings.max_slab_size = ANDROID_MAX_MESH_SLAB_BYTES;
+    settings.slab_allocator_settings.large_threshold = ANDROID_LARGE_MESH_THRESHOLD_BYTES;
+    settings
 }
 
 #[cfg(test)]
