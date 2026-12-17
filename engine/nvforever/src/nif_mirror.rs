@@ -36,6 +36,13 @@ impl Plugin for NifMirrorPlugin {
         nvf_play::visual_root_cache::install(app);
         app.configure_sets(PostUpdate, MirrorSystems.before(BoneOverrideSystems::Record));
         app.add_systems(
+            Update,
+            enable_separate_player_models
+                .in_set(nvf_play::PlaySet::Scripts)
+                .after(nvf_play::ScriptStep::Keys)
+                .before(nvf_play::ScriptStep::Run),
+        );
+        app.add_systems(
             PostUpdate,
             (
                 crate::camera_overlay::sync,
@@ -47,6 +54,16 @@ impl Plugin for NifMirrorPlugin {
                 .in_set(MirrorSystems)
                 .before(TransformSystems::Propagate),
         );
+    }
+}
+
+/// Enable separate 1st/3rd-person player scene trees before `ScriptStep::Run` on every
+/// frame (including while `ScriptState::rt` is still `None` during startup / `--load` so
+/// `run_scripts` applies it to the newly created `Runtime` before `restore_save`,
+/// `Moment::Restart`, `files_wait` (#7900), and `Moment::Load` run) [design].
+fn enable_separate_player_models(script: Option<ResMut<ScriptState>>) {
+    if let Some(mut script) = script {
+        script.set_separate_player_models();
     }
 }
 
@@ -2689,5 +2706,21 @@ mod tests {
                 assert_eq!(index.root_of(0x4200_0000 + i, ModelView::Reference), None);
             }
         }).unwrap();
+    }
+
+    #[test]
+    fn enable_separate_player_models_system_sets_host_flag_before_runtime_init() {
+        let mut state = ScriptState::over_plugins(&[]);
+        state.rt = None;
+        assert!(!state.separate_player_models_enabled());
+
+        let mut world = World::new();
+        world.insert_resource(state);
+        world.run_system_once(enable_separate_player_models).unwrap();
+
+        assert!(
+            world.resource::<ScriptState>().separate_player_models_enabled(),
+            "NifMirrorPlugin::enable_separate_player_models must record separate player models even while ScriptState::rt is None"
+        );
     }
 }
