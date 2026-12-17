@@ -123,6 +123,13 @@ impl PipelineGate {
         self.0.busy.store(busy, Relaxed);
         self.0.frames.fetch_add(1, Release);
     }
+
+    /// Tests: publish `asked` (pipelines ever asked for) as a render frame's count would.
+    #[cfg(test)]
+    pub(crate) fn set_asked_for_test(&self, asked: u32) {
+        self.0.asked.store(asked, Relaxed);
+        self.0.frames.fetch_add(1, Release);
+    }
 }
 
 pub struct PipelineGatePlugin;

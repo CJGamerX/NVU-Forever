@@ -58,15 +58,27 @@
 //!   clear colour, and a player standing still kept that flat cube: metals reflected one
 //!   flat colour until a move of [`MOVE_REFRESH`] [observed: first starts after an update,
 //!   2026-12-17, a door handle in the Prospector Saloon grey; a second start in the same
-//!   home and `always` were right]. Whether one was compiling is read from the pipeline
-//!   gate's count (pipeline_gate.rs `PipelineGate::busy`, every pipeline in the cache, a
-//!   frame or two old) on each frame a capture draws its faces or waits for its filter: the
-//!   filter's frames cover the count's lag; the fade's are left out, as the faces are drawn
-//!   by then and the fade's own pipeline (the run's first fade) would mark every run's
-//!   first capture [design]. A retake that again met a compiling pipeline is marked again;
-//!   one drawn with none ends it, so a camera standing still in a room whose pipelines are
-//!   all built gets one clean retake and then nothing; no timer and no cap [design]. Without
-//!   the gate (tests) nothing is marked. A refill of the synthetic cube alone starts nothing (it refills on steps of 1/128,
+//!   home and `always` were right]. A capture is marked when the pipeline gate
+//!   (pipeline_gate.rs, every pipeline in the cache, as the render world last counted them,
+//!   so a frame or two old) counted any still compiling (`PipelineGate::busy`) on a frame it
+//!   drew its faces or waited for its filter, or when the count of pipelines ever asked for
+//!   (`PipelineGate::asked`, which only grows) grew between its start and its filter's end
+//!   [design]. The second catches a pipeline asked for and ready between two counts the
+//!   main world read: `busy` keeps only the newest count, and rendering runs alongside the
+//!   next main frame. Both read the count in the main world, so a pipeline asked for in the
+//!   render frame just before the capture's first face can mark it too. One asked for in the
+//!   last face's render frame is in the count once that frame is drawn; the filter is seen
+//!   done two or more main frames after the last face, so it is in by then as the frames
+//!   usually run, not by a guarantee [design]. The fade's frames are left
+//!   out: the faces are drawn by then, and the fade's own pipeline (the run's first fade)
+//!   would mark every run's first capture. A retake that again met a compiling or new
+//!   pipeline is marked again; one with none ends it, so a camera standing still in a room
+//!   whose pipelines are all built gets one clean retake and then nothing; no timer and no
+//!   cap [design]. On a warm cache, a capture made while walking that meets meshes asking
+//!   for new pipelines is taken once more: intended, and a walk's captures come no faster
+//!   for it, as a retake waits for the capture's fade, which lasts [`MIN_GAP_SECS`]
+//!   [design]. Without the gate (tests) nothing is marked. A refill of the synthetic cube
+//!   alone starts nothing (it refills on steps of 1/128,
 //!   up to four times a second: 111 captures in a standing session before, #6035). A
 //!   capture under way, and its fade, are finished before the next starts; only a change of
 //!   room drops them (they show the place left). Worst case while moving outdoors, at 60
@@ -712,6 +724,11 @@ struct SceneCube {
     /// The most pipelines the gate counted still compiling while the capture under way drew
     /// its faces or waited for its filter (0: none; module notes, "When").
     pending_seen: u32,
+    /// The gate's count of pipelines ever asked for when the capture under way started (none
+    /// without the gate, or once a room change or a fall-back dropped the capture).
+    asked_at: Option<u32>,
+    /// How many more had been asked for by the time its filter was seen done.
+    asked_new: u32,
     /// The last capture finished was drawn while pipelines compiled: it is taken again once
     /// none is ([`retake_due`]).
     retake: bool,
@@ -762,6 +779,8 @@ impl SceneCube {
             told_waiting: false,
             told_filter_wait: false,
             pending_seen: 0,
+            asked_at: None,
+            asked_new: 0,
             retake: false,
             refreshes: [0; 8],
             stale: 0,
@@ -849,6 +868,7 @@ fn abort_in_flight(state: &mut SceneCube, commands: &mut Commands) {
             // Its start consumed what made it due (`room_at`, `eye`, `light_at`, `settle_at`),
             // so a capture of the room is due again, result or not: a Room capture.
             state.room_pending = true;
+            state.asked_at = None;
         }
         Stage::Idle | Stage::Fading => {}
     }
@@ -883,6 +903,8 @@ fn drive(
     let now = time.elapsed_secs_f64();
     // Pipelines still to be ready, by the render world's last count; none without the gate.
     let busy = gate.as_deref().map(crate::pipeline_gate::PipelineGate::busy);
+    // And how many were ever asked for (it only grows).
+    let asked = gate.as_deref().map(crate::pipeline_gate::PipelineGate::asked);
     let fly = world.single().ok();
     // The world camera's synthetic cube and whether its light is the one bound. Not asked to
     // be `ready`: a refill of the synthetic cube makes it not ready for a frame, which must
@@ -1021,6 +1043,8 @@ fn drive(
         // itself.
         state.retake = false;
         state.pending_seen = 0;
+        state.asked_at = None;
+        state.asked_new = 0;
         if !first && state.bound.is_some() {
             commands.entity(fly_entity).insert(cube.light());
             state.bound = None;
@@ -1059,6 +1083,8 @@ fn drive(
                 // for itself (module notes, "When").
                 state.retake = false;
                 state.pending_seen = 0;
+                state.asked_at = asked;
+                state.asked_new = 0;
                 state.started_frame = frame;
                 state.started_at = Some(now);
                 state.light_at = fill.map(|f| f.light);
@@ -1095,8 +1121,8 @@ fn drive(
         }
         Stage::Idle | Stage::Capturing { .. } | Stage::Filtering { .. } | Stage::Fading => {}
     }
-    // Pipelines compiling while the faces are drawn, and while the filter is waited for, which
-    // covers the count's lag of a frame or two; not during the fade (module notes, "When").
+    // Pipelines compiling while the faces are drawn and while the filter is waited for, the
+    // count being a frame or two old; not during the fade (module notes, "When").
     if let (Some(busy), Stage::Capturing { .. } | Stage::Filtering { .. }) = (busy, state.stage) {
         state.pending_seen = state.pending_seen.max(busy);
     }
@@ -1154,6 +1180,11 @@ fn drive(
             camera.is_active = false;
             order.0.filter_refresh = Some(state.refresh);
             if state.shared.filtered.load(Ordering::Acquire) >= state.refresh {
+                // Pipelines first asked for since the capture started (module notes, "When"):
+                // read before this frame's blend order can ask for the fade's own.
+                if let (Some(at), Some(now_asked)) = (state.asked_at, asked) {
+                    state.asked_new = now_asked.saturating_sub(at);
+                }
                 if let Some(filters) = state.filters {
                     commands.entity(filters[into]).remove::<GeneratedEnvironmentMapLight>();
                 }
@@ -1184,12 +1215,13 @@ fn drive(
                 state.fades += u64::from(fade.secs > 0.0);
                 state.room_anchored += u64::from(matches!(state.anchor, Anchor::Room(_)));
                 if busy.is_some() {
-                    let compiling = state.pending_seen;
+                    let compiling = state.pending_seen.max(state.asked_new);
                     state.retake = compiling > 0;
                     state.last_clean = Some(compiling == 0);
+                    state.asked_at = None;
                     if compiling > 0 {
                         state.stale += 1;
-                        info!("scene cube: refresh {} was drawn while {compiling} pipelines were still compiling; it is taken again once none is", state.refresh);
+                        info!("scene cube: refresh {} was drawn while {compiling} pipelines were still compiling (or first asked for); it is taken again once none is", state.refresh);
                     }
                 }
                 debug!(
@@ -2102,6 +2134,78 @@ mod tests {
         assert!(line.starts_with("2 refreshes finished (1 first, "), "{line}");
         assert!(line.contains(", 1 pipelines ready), "), "{line}");
         assert!(line.contains(" fall-backs to the synthetic cube, 1 drawn while pipelines compiled, the last drawn with no pipeline compiling; captures on "), "{line}");
+    }
+
+    /// A pipeline asked for and ready between two of the gate's counts (`busy` 0 on every frame
+    /// read) still marks the capture, through the count of pipelines ever asked for; the
+    /// retake, which asks for none, is not marked.
+    #[test]
+    fn a_pipeline_asked_for_during_a_capture_marks_it_even_if_never_seen_compiling() {
+        let (mut app, _) = sky_app();
+        let gate = crate::pipeline_gate::PipelineGate::default();
+        app.insert_resource(gate.clone());
+        gate.set_busy_for_test(0);
+        gate.set_asked_for_test(100);
+        first_capture_started(&mut app);
+        assert_eq!(app.world().resource::<SceneCube>().asked_at, Some(100));
+        // Asked for and compiled within one render frame: never counted busy.
+        gate.set_asked_for_test(104);
+        finish_capture(&mut app);
+        {
+            let state = app.world().resource::<SceneCube>();
+            assert_eq!(state.pending_seen, 0, "never seen compiling");
+            assert!(state.retake, "4 pipelines first asked for during it");
+            assert_eq!((state.stale, state.last_clean), (1, Some(false)));
+        }
+        step(&mut app, 0.1);
+        {
+            let state = app.world().resource::<SceneCube>();
+            assert_eq!((state.refresh, state.reason), (2, Some(Reason::Ready)), "taken again at once: none is compiling");
+            assert_eq!(state.asked_at, Some(104), "counted from the retake's start");
+        }
+        finish_capture(&mut app);
+        {
+            let state = app.world().resource::<SceneCube>();
+            assert!(!state.retake, "the retake asked for no new pipeline");
+            assert_eq!((state.stale, state.last_clean), (1, Some(true)));
+        }
+        for _ in 0..50 {
+            step(&mut app, 0.1);
+        }
+        let state = app.world().resource::<SceneCube>();
+        assert_eq!((state.refresh, state.stage), (2, Stage::Idle), "a still camera: no third capture");
+    }
+
+    /// An aborted capture and a room change drop the recorded count with the capture: the next
+    /// capture counts from its own start.
+    #[test]
+    fn a_room_change_or_an_aborted_capture_drops_the_recorded_count() {
+        let (mut app, fly) = sky_app();
+        let gate = crate::pipeline_gate::PipelineGate::default();
+        app.insert_resource(gate.clone());
+        gate.set_asked_for_test(10);
+        first_capture_started(&mut app);
+        assert_eq!(app.world().resource::<SceneCube>().asked_at, Some(10));
+        // The world camera lost: the capture is aborted.
+        app.world_mut().despawn(fly);
+        step(&mut app, 0.1);
+        assert_eq!(app.world().resource::<SceneCube>().asked_at, None, "an aborted capture");
+        spawn_fly_cam(app.world_mut());
+        gate.set_asked_for_test(20);
+        step(&mut app, 0.1);
+        assert_eq!(app.world().resource::<SceneCube>().asked_at, Some(20), "the resumed capture counts from its own start");
+        // A room change during it.
+        {
+            let mut state = app.world_mut().resource_mut::<SceneCube>();
+            state.retake = true;
+            state.asked_new = 3;
+            state.room = Some((Some(7), 0));
+        }
+        gate.set_asked_for_test(30);
+        step(&mut app, 0.1);
+        let state = app.world().resource::<SceneCube>();
+        assert_eq!(state.reason, Some(Reason::Room), "the new room's first capture started in the same frame");
+        assert_eq!((state.asked_at, state.asked_new, state.retake), (Some(30), 0, false), "a room change drops the mark and the count; the new capture counts from its own start");
     }
 
     /// With no pipeline compiling, or without the gate, a capture is not taken again: the
