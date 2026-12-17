@@ -81,6 +81,7 @@ fn a_copy_is_found_by_content_in_every_archive_layout() {
                 error.contains("assets/renamed.glb")
                     && error.contains("meshes\\chair.nif")
                     && error.contains("Fallout - Meshes.bsa")
+                    && error.contains("this file is the game's own")
                     && error.contains("replace it with your own, or use a built-in shape"),
                 "compress {compress} embed {embed}: {error}"
             );
@@ -120,6 +121,11 @@ fn every_match_is_listed_across_archives() {
         error
             .to_ascii_lowercase()
             .contains("assets/two: meshes\\b.nif in deadmoney - main.bsa"),
+        "{error}"
+    );
+    assert!(
+        error.contains("these files are the game's own")
+            && error.contains("replace them with your own"),
         "{error}"
     );
 }

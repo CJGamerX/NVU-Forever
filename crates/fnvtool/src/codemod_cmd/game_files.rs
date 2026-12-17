@@ -196,9 +196,14 @@ pub(super) fn compare(
         }
     }
     matches.sort();
+    let (these, them) = if matches.len() == 1 {
+        ("this file is", "it")
+    } else {
+        ("these files are", "them")
+    };
     ensure!(
         matches.is_empty(),
-        "these files are the game's own:\n{}\nreplace it with your own, or use a built-in shape",
+        "{these} the game's own:\n{}\nreplace {them} with your own, or use a built-in shape",
         matches.join("\n")
     );
     Ok(json!({ "data": game.data, "archives_compared": game.archives.len() }))
