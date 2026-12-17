@@ -26,6 +26,11 @@ pub struct Compiled {
     pub raw: usize,
     /// [`ScriptUnit::key`], built once in [`Compiled::new`] (#1389).
     key: Arc<str>,
+    /// Whether this unit is enabled for attached quest/object/effect execution and
+    /// script-inspection queries. Defaults to `true` in [`Compiled::new`] for direct
+    /// synthetic fixtures and runtime-compiled units; [`GameData::build`] sets it from
+    /// `SCHR.flags & 1 != 0` for loaded `SCPT` records.
+    enabled: bool,
 }
 
 impl Compiled {
@@ -39,7 +44,7 @@ impl Compiled {
     /// for #1389]. Such a change would have to build a new `Compiled`.
     pub fn new(unit: ScriptUnit, program: Program, raw: usize) -> Self {
         let key: Arc<str> = Arc::from(unit.key());
-        Compiled { unit, program, raw, key }
+        Compiled { unit, program, raw, key, enabled: true }
     }
 
     /// `<plugin>|<owner label>` ([`ScriptUnit::key`]).
@@ -57,9 +62,11 @@ impl Compiled {
         self.program.blocks.iter().any(|b| b.event == event)
     }
 
-    /// Whether the unit's `SCHR` "Enabled" flag (bit 0) is set.
+    /// Whether this unit is enabled for attached execution and inspection queries
+    /// (`SCHR.flags & 1 != 0` for loaded `SCPT` records; `true` for synthetic/runtime
+    /// units built directly via [`Compiled::new`]).
     pub fn is_enabled(&self) -> bool {
-        self.unit.header.flags & 1 != 0
+        self.enabled
     }
 
     /// Whether the script calls `IsAnimPlaying` anywhere (#5795): Fallout 3's
@@ -2671,17 +2678,18 @@ impl GameData {
         });
         d.table = table;
         d.source_units.extend(crate::source_compile::apply(&mut units, recompiled, &mut d.issues));
-        for (u, c) in units.iter().enumerate() {
+        for (u, c) in units.iter_mut().enumerate() {
             if let UnitOwner::Script { form } = c.unit.owner {
                 // SCHR flag "Enabled" clear: non-UDF scripts do not run [documented: xEdit
                 // SCHR flags; hypothesis: what a disabled script does, logic-fields.md
                 // §2]. One master script has it clear (l38upgradeGunRack01SCRIPT).
                 // Real plugins save `Begin Function` UDFs with `SCHR.flags == 0` (compiled
                 // `SCDA` or source-only `SCTX` with `comp_sz == 0`); admit them to
-                // `d.scripts` so `Call` and event handlers can invoke them, while
-                // `enabled_script` / `script_of_base` / `run_blocks` still require
-                // `flags & 1 != 0` for attached quest/object/effect ticking.
-                if c.is_enabled() || c.has_block(fnv_script::ir::FUNCTION_BLOCK) {
+                // `d.scripts` so `Call` and event handlers can invoke them, while marking
+                // `c.enabled` from `flags & 1 != 0` so `enabled_script` / `script_of_base` /
+                // `run_blocks` still require `flags & 1 != 0` for attached ticking.
+                c.enabled = c.unit.header.flags & 1 != 0;
+                if c.enabled || c.has_block(fnv_script::ir::FUNCTION_BLOCK) {
                     d.scripts.insert(FormId(form), u);
                 }
             }
@@ -4595,6 +4603,13 @@ mod unit_key_tests {
         }
         let c = Compiled::new(unit("FalloutNV.esm", UnitOwner::QuestStage { form: 0x0010_4C1C, stage: 10, entry: 0 }), Program::default(), 0);
         assert_eq!(c.key(), "FalloutNV.esm|QUST 0x00104C1C stage 10 entry 0");
+    }
+
+    #[test]
+    fn compiled_new_defaults_enabled_to_true_for_direct_fixtures() {
+        let c = Compiled::new(unit("Fixture.esm", UnitOwner::Script { form: 0x900 }), Program::default(), 0);
+        assert_eq!(c.unit.header.flags, 0);
+        assert!(c.is_enabled());
     }
 }
 
