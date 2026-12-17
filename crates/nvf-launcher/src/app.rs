@@ -1627,8 +1627,7 @@ impl App {
         let layers = self.home.as_ref().map(|h| plugins::mod_content_layers(&h.mods())).unwrap_or_default();
         let logs = self.home.as_ref().map(EngineHome::logs);
         let repaint = ctx.clone();
-        let shown = code_mods_tab_enabled();
-        let extra = self.home.as_ref().map(|home| crate::codemods::launch_args(home, shown)).unwrap_or_default();
+        let extra = self.home.as_ref().map(crate::codemods::launch_args).unwrap_or_default();
         let started = launch::spawn(&exe, &start, &extra, &layers).and_then(|c| crate::watch::Watch::start(c, logs, crate::watch::DRAIN_GRACE, move || repaint.request_repaint()));
         match started {
             Ok(w) => {

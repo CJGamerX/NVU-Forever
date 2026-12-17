@@ -66,10 +66,10 @@ pub(crate) fn write(home: &EngineHome, options: &Options) -> Result<(), String> 
     install::edit_switches(home, |ini| options.edit(ini))
 }
 
-/// What the launcher's Play adds to the game's arguments. `shown`: the Code Mods page, where
-/// developer mode can be turned off, is there.
-pub(crate) fn launch_args(home: &EngineHome, shown: bool) -> Vec<String> {
-    if shown && read(home).is_ok_and(|options| options.mode) {
+/// What the launcher's Play adds to the game's arguments: developer mode, which the Code Mods
+/// page (shown for everyone since #8194) turns on and off.
+pub(crate) fn launch_args(home: &EngineHome) -> Vec<String> {
+    if read(home).is_ok_and(|options| options.mode) {
         vec!["--codemod-dev".into()]
     } else {
         Vec::new()
@@ -151,7 +151,7 @@ mod tests {
         let (_temp, home) = temp_home();
         assert_eq!(read(&home).unwrap(), Options::default());
         assert!(!Options::default().mode && Options::default().file_reload);
-        assert!(launch_args(&home, true).is_empty());
+        assert!(launch_args(&home).is_empty());
     }
 
     #[test]
@@ -168,9 +168,7 @@ mod tests {
         };
         write(&home, &options).unwrap();
         assert_eq!(read(&home).unwrap(), options);
-        assert_eq!(launch_args(&home, true), ["--codemod-dev"]);
-        // With the Code Mods page hidden there is no box to turn it off with.
-        assert!(launch_args(&home, false).is_empty());
+        assert_eq!(launch_args(&home), ["--codemod-dev"]);
         let text = std::fs::read_to_string(&ini).unwrap();
         assert!(text.contains("test-mod=1\n") && text.contains("test-mod=events\n"), "{text}");
         // None of the rows can be taken for a mod ID.
