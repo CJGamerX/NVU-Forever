@@ -534,6 +534,127 @@ fn remove_item_of_none_is_a_no_op() {
     assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::ItemRemoved { .. })));
 }
 
+/// `[actor.]SkipAnim` resolves via named source dispatch (unnumbered catalogue entry) and
+/// clears active and pending object-animation/idle state, `idle_picks`, and queues
+/// `g.gaps.idle_stops` for the calling reference without disturbing other actors.
+#[test]
+fn skip_anim_clears_active_and_pending_animations() {
+    use fnv_game::idles::{IdleRequest, IdleSource};
+
+    let f = fixture();
+    assert_eq!(f.data.table.by_name("SkipAnim"), None, "native opcode is unmeasured");
+    assert!(f.data.table.unnumbered.contains_key("skipanim"));
+
+    let mut g = game(&f);
+    let adult = FormId(ADULT_REF);
+    let player = FormId(PLAYER);
+    g.anims.driven = true;
+    call(&mut g, 0x1013, Some(ADULT_REF), &[ArgValue::Enum(2), n(1.0)]);
+    call(&mut g, 0x1013, Some(PLAYER), &[ArgValue::Enum(2), n(1.0)]);
+    g.set_idle_playing(adult, Some(FormId(0x9999)));
+    g.set_idle_playing(player, Some(FormId(0x9998)));
+    g.idle_requests.push(IdleRequest { actor: adult, idle: FormId(0x9999), source: IdleSource::Script, pov: None });
+    g.idle_requests.push(IdleRequest { actor: player, idle: FormId(0x9998), source: IdleSource::Script, pov: None });
+    g.idle_picks.push(adult);
+    g.idle_picks.push(player);
+
+    // Calling SkipAnim without a calling reference fails cleanly (both source & console).
+    assert!(
+        g.run_query("Begin Function { }\nSkipAnim\nEnd\n", fnv_game::game::RunCtx::default()).is_err(),
+        "SkipAnim without a calling reference must fail"
+    );
+    assert!(
+        fnv_game::functions::console::skip_anim(&mut g, &fnv_game::functions::console::ConsoleCtx::default(), &[]).is_err(),
+        "console SkipAnim without a calling reference must fail"
+    );
+    assert!(g.gaps.idle_stops.is_empty());
+
+    // Implicit self_ref named source dispatch clears only `adult`'s animation/idle state
+    // and queues `adult` in `g.gaps.idle_stops`.
+    g.run_source("SkipAnim\n", fnv_game::game::RunCtx { self_ref: Some(adult), ..fnv_game::game::RunCtx::default() })
+        .expect("SkipAnim with self_ref must succeed");
+    assert_eq!(g.anims.playing(adult), None);
+    assert!(!g.anims.requests.iter().any(|r| r.on == adult));
+    assert_eq!(g.idle_playing(adult), None);
+    assert!(!g.idle_requests.iter().any(|r| r.actor == adult));
+    assert!(!g.idle_picks.contains(&adult));
+    assert!(g.gaps.idle_stops.contains(&adult));
+
+    // Another actor's queued animation, idle request, and idle pick remain untouched.
+    assert_eq!(g.anims.playing(player), Some(2));
+    assert!(g.anims.requests.iter().any(|r| r.on == player));
+    assert_eq!(g.idle_playing(player), Some(FormId(0x9998)));
+    assert!(g.idle_requests.iter().any(|r| r.actor == player));
+    assert!(g.idle_picks.contains(&player));
+
+    // Explicit `ref.SkipAnim` source-compiled invocation runs through named source dispatch.
+    assert_eq!(
+        g.run_query("Begin Function { }\nplayer.SkipAnim\nSetFunctionValue 7\nEnd\n", fnv_game::game::RunCtx::default()),
+        Ok(fnv_script::vm::XVal::Num(7.0))
+    );
+    assert_eq!(g.anims.playing(player), None);
+    assert!(!g.anims.requests.iter().any(|r| r.on == player));
+    assert_eq!(g.idle_playing(player), None);
+    assert!(!g.idle_requests.iter().any(|r| r.actor == player));
+    assert!(!g.idle_picks.contains(&player));
+    assert!(g.gaps.idle_stops.contains(&player));
+}
+
+/// 0-arg `Activate` (`0x100D`) with no `ActionRef` is a silent no-op (no failed call and
+/// no `Activated` event), while providing an explicit activator still activates normally.
+#[test]
+fn activate_zero_arg_without_action_ref_is_a_silent_no_op() {
+    let f = fixture();
+    let mut g = game(&f);
+    // `call` panics on a failed call.
+    assert_eq!(call(&mut g, 0x100D, Some(ACTI_REF), &[]), 0.0);
+    assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::Activated { .. })));
+    // Explicit activator still activates normally.
+    assert_eq!(call(&mut g, 0x100D, Some(ACTI_REF), &[r(PLAYER)]), 0.0);
+    assert!(g.events.iter().any(|e| matches!(e.kind, EventKind::Activated { reference, by, .. } if reference == FormId(ACTI_REF) && by == FormId(PLAYER))));
+}
+
+/// `AddItem` (`0x1002`) and `AddItemHealthPercent` (`0x11BC`) with `count == 0` add
+/// nothing, emit no `ItemAdded` event, and do not fail the call; negative counts still
+/// fail with `BadCount` unchanged, and positive counts continue to add items normally.
+#[test]
+fn add_item_zero_count_is_a_silent_no_op_and_negative_fails_bad_count() {
+    let f = fixture();
+    let mut g = game(&f);
+    // `call` panics on a failed call.
+    call(&mut g, 0x1002, Some(ADULT_REF), &[r(MISC), n(0.0)]);
+    call(&mut g, 0x11BC, Some(ADULT_REF), &[r(MISC), n(0.0), n(0.5)]);
+    assert_eq!(call(&mut g, 0x102F, Some(ADULT_REF), &[r(MISC)]), 0.0);
+    assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::ItemAdded { .. })));
+
+    // Negative counts keep failing with `SimError::BadCount`.
+    let before = g.events.len();
+    call_as(&mut g, "test", 0x1002, Some(ADULT_REF), &[r(MISC), n(-3.0)]);
+    assert!(
+        g.events[before..].iter().any(|e| matches!(&e.kind, EventKind::CallFailed { error, .. } if error == &fnv_sim::world::SimError::BadCount(-3).to_string())),
+        "expected BadCount(-3) for AddItem -3, got {:?}",
+        &g.events[before..]
+    );
+    let before = g.events.len();
+    call_as(&mut g, "test", 0x11BC, Some(ADULT_REF), &[r(MISC), n(-2.0), n(0.5)]);
+    assert!(
+        g.events[before..].iter().any(|e| matches!(&e.kind, EventKind::CallFailed { error, .. } if error == &fnv_sim::world::SimError::BadCount(-2).to_string())),
+        "expected BadCount(-2) for AddItemHealthPercent -2, got {:?}",
+        &g.events[before..]
+    );
+    assert_eq!(call(&mut g, 0x102F, Some(ADULT_REF), &[r(MISC)]), 0.0);
+    assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::ItemAdded { .. })));
+
+    // Positive counts still work normally for both opcodes.
+    call(&mut g, 0x1002, Some(ADULT_REF), &[r(MISC), n(2.0)]);
+    call(&mut g, 0x11BC, Some(ADULT_REF), &[r(MISC), n(1.0), n(0.5)]);
+    assert_eq!(call(&mut g, 0x102F, Some(ADULT_REF), &[r(MISC)]), 3.0);
+    assert_eq!(
+        g.events.iter().filter(|e| matches!(e.kind, EventKind::ItemAdded { to, item, .. } if to == FormId(ADULT_REF) && item == FormId(MISC))).count(),
+        2
+    );
+}
+
 /// No DATA in the record: its Health is only `max_health`'s stand-in of 1, nothing to run
 /// out of.
 #[test]
@@ -562,8 +683,8 @@ fn resurrect_generates_a_dead_actor_again_where_it_lies() {
     let first = g.take_resurrections();
     assert_eq!((first.len(), first[0].regenerated, first[0].animate), (1, false, false));
     // Killed, one item taken from the corpse, moved by a script, then raised with the
-    // animate flag: its own item list is not rolled again (what is left stays, capture
-    // rs1), and it stands where it was put.
+    // animate flag: it stands up as it was, nothing rolled again (what is left stays,
+    // capture rs1; #7395's captures), where it was put.
     call(&mut g, 0x108B, Some(ADULT_REF), &[r(PLAYER)]);
     call(&mut g, 0x1052, Some(ADULT_REF), &[r(MISC), n(1.0)]);
     let put = [150.0, -20.0, 8.0];
@@ -578,9 +699,33 @@ fn resurrect_generates_a_dead_actor_again_where_it_lies() {
     g.stand_where_the_body_lies(adult, [180.0, -10.0, 9.0]);
     assert_eq!(g.world.peek(adult).unwrap().pos, [180.0, -10.0, 9.0]);
     assert!(g.teleported.contains(&adult));
-    assert_eq!(g.rolls(adult), 1);
-    assert_eq!(g.take_resurrections(), vec![fnv_game::resurrect::Resurrection { actor: adult, animate: true, regenerated: true, rolls: 1, restocked: 0 }]);
+    // That flag 1 rolls a leveled actor's picks not at all is a hypothesis (#7395;
+    // observer check 7395-resurrect-actor-items-and-picks).
+    assert_eq!(g.rolls(adult), 0, "ResurrectActor 1 rolls nothing (#7395)");
+    assert_eq!(g.take_resurrections(), vec![fnv_game::resurrect::Resurrection { actor: adult, animate: true, regenerated: true, rolls: 0, restocked: 0 }]);
     assert!(g.take_resurrections().is_empty());
+}
+
+/// #7395: `ResurrectActor 0` takes back what was given to a placed reference too, not only
+/// to one created at run time [observed: o43, 2026-12-13, #7739, console reads through
+/// nvf_capture: placed Easy Pete given 123 caps, killed, raised with 0: his own 3 caps
+/// made up again as 4, the gift gone]. The engine's own revivals keep what it carries.
+#[test]
+fn resurrect_actor_0_takes_back_what_a_placed_actor_was_given() {
+    let f = fixture();
+    let mut g = game(&f);
+    let adult = FormId(ADULT_REF);
+    assert!(!adult.is_dynamic());
+    call(&mut g, 0x1002, Some(ADULT_REF), &[r(MISC), n(3.0)]);
+    call(&mut g, 0x108B, Some(ADULT_REF), &[r(PLAYER)]);
+    call(&mut g, 0x108C, Some(ADULT_REF), &[n(0.0)]);
+    assert_eq!(call(&mut g, 0x102E, Some(ADULT_REF), &[]), 0.0);
+    assert_eq!(call(&mut g, 0x102F, Some(ADULT_REF), &[r(MISC)]), 0.0, "the given items are gone");
+    // The engine's revival (SetUnconscious on a corpse, ResurrectAll, ...) keeps them.
+    call(&mut g, 0x1002, Some(ADULT_REF), &[r(MISC), n(3.0)]);
+    call(&mut g, 0x108B, Some(ADULT_REF), &[r(PLAYER)]);
+    g.resurrect(adult, false);
+    assert_eq!(call(&mut g, 0x102F, Some(ADULT_REF), &[r(MISC)]), 3.0, "an engine revival keeps them");
 }
 
 #[test]
@@ -1217,6 +1362,30 @@ fn destroyed_activator_refuses_activation() {
     call(&mut g, 0x10CC, Some(ACTI_REF), &[n(0.0)]);
     g.activate(FormId(PLAYER), acti, ActMode::Hand).unwrap();
     assert_eq!(activations(&g), 2);
+}
+
+/// A co-op guest's copy of an activator the host destroyed refuses activation as the host's
+/// does, though its own scripts never destroyed it, and works again when the host's world
+/// has it whole.
+#[test]
+fn a_guest_follows_the_hosts_destroyed_activator() {
+    use fnv_game::game::ActMode;
+    let f = fixture();
+    let mut g = game(&f);
+    let acti = FormId(ACTI_REF);
+    let activations = |g: &Game| g.events.iter().filter(|e| matches!(e.kind, EventKind::Activated { reference, .. } if reference == acti)).count();
+    assert!(g.destroyed_refs().is_empty());
+    assert!(g.follow_host_destroyed(acti, true));
+    assert!(!g.follow_host_destroyed(acti, true), "told twice: nothing changes");
+    assert!(g.activation_refused(acti));
+    assert!(g.destroyed_refs().contains(&acti));
+    let v = g.activate(FormId(PLAYER), acti, ActMode::Hand).unwrap();
+    assert_eq!(v["result"], "destroyed");
+    assert_eq!(activations(&g), 0);
+    assert!(g.follow_host_destroyed(acti, false));
+    assert!(g.destroyed_refs().is_empty());
+    g.activate(FormId(PLAYER), acti, ActMode::Hand).unwrap();
+    assert_eq!(activations(&g), 1);
 }
 
 /// Image space modifiers (docs/spec-notes/image-modifiers.md §3): an animatable one
@@ -1875,6 +2044,27 @@ fn is_weapon_out_answers_for_undrawn_actors() {
     assert_eq!(call(&mut g, 0x1065, Some(ADULT_REF), &[]), 0.0);
 }
 
+/// #7059: GetDisposition starts from the Disposition Base of the actor supplying the
+/// traits (template flag "Traits"), not of the one supplying the base data.
+#[test]
+fn get_disposition_base_follows_the_traits_template() {
+    let cha = fnv_game::actor_values::CHARISMA;
+    // The adult (own base 10) templated on the child (base 35); the child's Charisma 5
+    // adds nothing.
+    for (traits, base_data, want) in [(true, false, 35.0), (false, true, 10.0)] {
+        let mut f = fixture();
+        f.data.actors.get_mut(&FormId(NPC_CHILD)).unwrap().disposition_base = 35;
+        let adult = f.data.actors.get_mut(&FormId(NPC_ADULT)).unwrap();
+        adult.disposition_base = 10;
+        adult.template = Some(FormId(NPC_CHILD));
+        adult.template_traits = traits;
+        adult.template_base = base_data;
+        let mut g = game(&f);
+        call(&mut g, 0x100F, Some(CHILD_REF), &[ArgValue::Enum(cha), n(5.0)]);
+        assert_eq!(call(&mut g, 0x104C, Some(ADULT_REF), &[r(CHILD_REF)]), want, "traits {traits}, base data {base_data}");
+    }
+}
+
 /// The second audit round (docs/design/script-function-coverage.md §4): what the function
 /// probes of 2026-10-17 observed in the original game.
 #[test]
@@ -2008,6 +2198,37 @@ fn the_player_sees_a_body_in_the_cameras_view() {
     assert_eq!(call(&mut g, get_los, Some(PLAYER), &[r(ADULT_REF)]), 0.0);
 }
 
+/// #7056: a script's Look holds "until StopLook or the target leaves the loaded area"
+/// [documented: GECK wiki Look]. A target moved to another loaded cell keeps it; once its
+/// cell is no longer loaded the next frame lets the Look go. A Look on the player holds
+/// wherever the player goes.
+#[test]
+fn a_look_ends_when_its_target_leaves_the_loaded_cells() {
+    use fnv_game::functions::senses::Look;
+    let f = fixture();
+    let mut g = game(&f);
+    let (adult, child, player) = (FormId(ADULT_REF), FormId(CHILD_REF), FormId(PLAYER));
+    call(&mut g, 0x105C, Some(ADULT_REF), &[r(CHILD_REF), n(1.0)]);
+    call(&mut g, 0x105C, Some(CHILD_REF), &[r(PLAYER)]);
+    g.tick();
+    assert_eq!(g.script_look(adult), Some(Look { target: child, rotate_body: true }), "the target is in the loaded cell");
+    assert_eq!(g.script_look(child), Some(Look { target: player, rotate_body: false }));
+    // Moved from one loaded cell to another: the Look holds.
+    g.set_loaded([FormId(CELL), FormId(EXT_CELL)].into_iter().collect());
+    g.set_actor_place(child, Some(FormId(EXT_CELL)), [100.0, 100.0, 0.0], 0.0).unwrap();
+    g.tick();
+    assert_eq!(g.script_look(adult).map(|l| l.target), Some(child), "moved between loaded cells");
+    // Its cell unloaded: the Look ends at the next frame.
+    g.set_loaded([FormId(CELL)].into_iter().collect());
+    g.tick();
+    assert_eq!(g.script_look(adult), None, "the target left the loaded area");
+    assert!(g.body_looks().is_empty());
+    // The player as the target is always in the loaded area, whichever cells are loaded.
+    g.player_entered(Some(FormId(EXT_CELL)));
+    g.tick();
+    assert_eq!(g.script_look(child), Some(Look { target: player, rotate_body: false }));
+}
+
 #[test]
 fn show_repair_menu_opens_the_vendors_repair_services() {
     use fnv_game::repair::{RepairRequest, REPAIR_SERVICES_MENU};
@@ -2082,6 +2303,29 @@ fn animation_state_told_by_the_engine() {
     assert_eq!(call(&mut g, 0x1070, Some(ADULT_REF), &[]), 0.0);
     g.set_furniture_use(adult, Some(FurnitureUse { reference: FormId(CONT_REF), marker_id: 11, state: 3 }));
     assert_eq!(call(&mut g, 0x1070, Some(ADULT_REF), &[]), 1.0);
+    // On a work spot (marker 22), GetSitting reads 4, as Gomorrah's bartenders did on
+    // their BarKeep spots (#5550); getting on still reads 2, and a seat 3.
+    assert_eq!(call(&mut g, 0x109F, Some(ADULT_REF), &[]), 3.0);
+    g.set_furniture_use(adult, Some(FurnitureUse { reference: FormId(CONT_REF), marker_id: 22, state: 2 }));
+    assert_eq!(call(&mut g, 0x109F, Some(ADULT_REF), &[]), 2.0);
+    g.set_furniture_use(adult, Some(FurnitureUse { reference: FormId(CONT_REF), marker_id: 22, state: 3 }));
+    assert_eq!(call(&mut g, 0x109F, Some(ADULT_REF), &[]), 4.0);
+    assert_eq!(call(&mut g, 0x10A0, Some(ADULT_REF), &[]), 22.0);
+    assert_eq!(call(&mut g, 0x1031, Some(ADULT_REF), &[]), 0.0);
+    // An idle the engine reports playing is the SpecialIdle group (#7636: Montgomery's
+    // vent jump in Operation Anchorage); the body's own group still answers for itself.
+    g.set_furniture_use(adult, None);
+    let plays = |g: &mut Game, name: &str| {
+        let arg = group(g, name);
+        call(g, 0x1128, Some(ADULT_REF), &[arg])
+    };
+    g.set_anim_state(adult, AnimState { group: Some("Idle"), ..Default::default() });
+    assert_eq!(plays(&mut g, "SpecialIdle"), 0.0);
+    g.set_idle_playing(adult, Some(FormId(CONT_REF)));
+    assert_eq!(plays(&mut g, "SpecialIdle"), 1.0);
+    assert_eq!(plays(&mut g, "Idle"), 1.0);
+    g.set_idle_playing(adult, None);
+    assert_eq!(plays(&mut g, "SpecialIdle"), 0.0);
 }
 
 /// The miscellaneous statistics the rules count (docs/spec-notes/misc-stats.md), and
@@ -2267,6 +2511,72 @@ fn player_x_angle_is_the_view_pitch() {
     assert!((rot[2] - 90f32.to_radians()).abs() < 1e-6);
 }
 
+/// Script writes to the player's Z heading (`SetAngle`, `Rotate`) record the pending
+/// heading in `Game::take_player_heading` so the engine can apply it to the live view,
+/// while X/Y writes and writes to non-player references leave `player_heading` empty.
+#[test]
+fn player_heading_writes_record_pending_z_and_drain() {
+    const SET_ANGLE: u16 = 0x1009;
+    const ROTATE: u16 = 0x1004;
+    let f = fixture();
+    let mut g = game(&f);
+
+    // Non-player SetAngle must not touch player_heading.
+    call(&mut g, SET_ANGLE, Some(ACTI_REF), &[ArgValue::Axis('Z'), n(45.0)]);
+    assert_eq!(g.take_player_heading(), None);
+
+    // Player SetAngle X must not queue a view write (X axis left untouched pending check #124).
+    call(&mut g, SET_ANGLE, Some(PLAYER), &[ArgValue::Axis('X'), n(-12.5)]);
+    assert_eq!(g.take_player_heading(), None);
+
+    // Player SetAngle Z records the Z heading and drains on take.
+    call(&mut g, SET_ANGLE, Some(PLAYER), &[ArgValue::Axis('Z'), n(275.0)]);
+    let z = g.take_player_heading().unwrap();
+    assert!((z - 275.0f32.to_radians()).abs() < 1e-6);
+    assert_eq!(g.take_player_heading(), None);
+
+    // Player Rotate X must not queue a view write on tick.
+    g.world.get(FormId::PLAYER_REF).unwrap().rot = [0.0; 3];
+    call(&mut g, ROTATE, Some(PLAYER), &[ArgValue::Axis('X'), n(-60.0)]);
+    g.cfg.frame_seconds = 0.5;
+    g.tick();
+    assert_eq!(g.take_player_heading(), None);
+
+    // Player Rotate Z records the rotated Z heading on tick and drains on take.
+    call(&mut g, ROTATE, Some(PLAYER), &[ArgValue::Axis('Z'), n(60.0)]);
+    g.cfg.frame_seconds = 0.5;
+    g.tick();
+    let z = g.take_player_heading().unwrap();
+    assert!((z - 30.0f32.to_radians()).abs() < 1e-5);
+    assert_eq!(g.take_player_heading(), None);
+}
+
+/// #6249: a `Disable 1` hold of a reference whose cell is not loaded ends when its cell
+/// loads, before its OnLoad could read GetDisabled 0 (the Bison Steve elevator's far
+/// destroy trigger); a reference in a cell already loaded keeps its hold.
+#[test]
+fn a_fade_out_hold_ends_when_its_cell_loads() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (disable, get_disabled) = (0x1022, 0x1023);
+    let acti = FormId(ACTI_REF);
+    // Loaded: the hold stands through another cell's load.
+    g.set_loaded([FormId(CELL)].into_iter().collect());
+    call(&mut g, disable, Some(ACTI_REF), &[n(1.0)]);
+    g.set_loaded([FormId(CELL), FormId(EXT_CELL)].into_iter().collect());
+    assert_eq!(call(&mut g, get_disabled, Some(ACTI_REF), &[]), 0.0, "held while its cell stays loaded");
+    assert!(g.script_looks.fading_out.contains_key(&acti));
+    call(&mut g, 0x1021, Some(ACTI_REF), &[n(0.0)]);
+    // Not loaded: GetDisabled 0 until the cell loads, then 1 at once, no frame passing.
+    g.set_loaded(Default::default());
+    call(&mut g, disable, Some(ACTI_REF), &[n(1.0)]);
+    assert_eq!(call(&mut g, get_disabled, Some(ACTI_REF), &[]), 0.0, "the hold starts as before");
+    g.set_loaded([FormId(CELL)].into_iter().collect());
+    assert_eq!(call(&mut g, get_disabled, Some(ACTI_REF), &[]), 1.0, "disabled as its cell loads");
+    assert!(g.script_looks.fading_out.is_empty());
+    assert!(g.script_looks.disabled_after_fade.contains(&acti));
+}
+
 /// MoveToMarkerWithFade: the reference stays while it fades out, then moves and fades in;
 /// a save during the wait moves it on load.
 #[test]
@@ -2393,7 +2703,7 @@ fn kill_challenges_count_the_players_kills() {
 #[test]
 fn forced_reactions_vats_targets_and_water_objects() {
     use fnv_game::anim_state::AnimState;
-    use fnv_game::vats::{VatsShot, MODE_PLAYBACK};
+    use fnv_game::vats::{VatsShot, MODE_PLAYBACK, VATS_ACTION_ATTACK};
     let f = fixture();
     let mut g = game(&f);
     let adult = FormId(ADULT_REF);
@@ -2405,7 +2715,7 @@ fn forced_reactions_vats_targets_and_water_objects() {
     assert_eq!(call(&mut g, 0x1259, Some(ADULT_REF), &[]), 0.0);
     // GetVATSTargetHeight: the leaving shot's height, 0 with none.
     assert_eq!(call(&mut g, 0x10EB, None, &[]), 0.0);
-    g.set_vats(MODE_PLAYBACK, Some(VatsShot { weapon: FormId(WEAP), target: adult, distance: 300.0, condition: None, success: true, height: 42.5 }));
+    g.set_vats(MODE_PLAYBACK, Some(VatsShot { weapon: FormId(WEAP), target: adult, distance: 300.0, condition: None, success: true, height: 42.5, action: VATS_ACTION_ATTACK }));
     assert_eq!(call(&mut g, 0x10EB, None, &[]), 42.5);
     g.set_vats(0, None);
     assert_eq!(call(&mut g, 0x10EB, None, &[]), 0.0);

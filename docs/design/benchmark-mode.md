@@ -355,7 +355,9 @@ and `--graphics enhanced` over every row a look sets (`--benchmark-presets` is n
 | Left out | Why |
 | --- | --- |
 | Quality preset | It reads the rows it covers and sets none at the start; its Steam Deck first start writes the INI |
-| Head tracking, feet follow the ground, sky follows the game clock | Animation and the clock, not the picture; a benchmark's clock stands still |
+| Adaptive quality | A benchmark measures fixed settings, which the governor would lower while it measures |
+| Texture streaming | A benchmark measures fixed settings, and streaming changes the textures loaded while it measures (the test aid `NVF_TEXTURE_STREAMING` still turns it on where a benchmark runs the play mode) |
+| Head tracking, feet follow the ground, NPC diagonal movement, sky follows the game clock | Animation and the clock, not the picture; a benchmark's clock stands still |
 | Head tracking, feet follow the ground with `--benchmark-actors` | They cost processor time there, and keep the command line's state (`--no-head-tracking`, `--no-foot-ik`) |
 | Monitor, resolution, full screen, split layout, HDR output | The window is the benchmark's own (`--size`) |
 | Display sync, frame rate limit | Every benchmark presents its frames uncapped |
@@ -414,9 +416,12 @@ its own name in the report.
 rows: Shadow distance, Sun shadows, Shadow filtering, the actor, object, item and grass
 distances, Mirrored reflections and Light glow from the file's keys, and Smooth terrain
 (Off at Low, Medium and Steam Deck, 4 x 4 at High and Very High), each through the row's own
-setter. Nothing else: the files' other keys stay unused as in the game (multisampling among
+setter. Then the rows of the Look by Quality table (#6473, docs/spec-notes/quality-presets.md)
+above the tier's most in the look each scene process starts in are lowered to it, a row the
+command line gives kept. The table's first slice sets no most (owner decision 2026-12-13),
+so none is lowered yet; its second slice sets Low's, Medium's and Steam Deck's. Nothing else: the files' other keys stay unused as in the game (multisampling among
 them: a preset keeps the look's anti-aliasing, 4x by default, until the maintainer decides
-#1966's question), and so do the upscaler, the effects and every row no preset names. A
+#1966's question), and so do the upscaler, an effect's turning on and the rows the table leaves out. A
 Steam Deck's first start also turns on SMAA (`take_deck_settings`); `--benchmark-quality
 steam-deck` does not, and no command-line switch sets SMAA (`--msaa` sets multisampling, 1 for
 off), so a benchmark run does not reproduce a Deck's anti-aliasing. The
@@ -902,6 +907,10 @@ is the travel time from the preceding key. The first key takes zero seconds. Cub
 smoothstep eases position and angles at every key and yaw follows the shorter arc.
 The camera uses the monotonic real clock. Author paths whose segments clear the
 terrain and structures. The camera has no collision or automatic waypoint correction.
+The key and the pose between keys are `engine/nvf-play/src/camera_path.rs`, one copy for
+these routes and for camera paths made in the game (#6182), which also have a second
+motion: one curve through the keys, eased at the two ends only. Routes here keep the
+motion described above.
 
 [design] Scene IDs start with a lowercase ASCII letter and contain up to 48 lowercase
 ASCII letters, digits or hyphens. A file can have 1–32 unique scenes and 2–128 keys per
@@ -1090,10 +1099,13 @@ p95 and p99 use nearest rank. Each low is the mean of the slowest
 reciprocal FPS. Hitch counts use strict cutoffs of 33.3 ms and 50 ms. Overall statistics
 pool the raw frame intervals for a preset.
 
-[design] Main and render wall times reuse the performance overlay's schedule spans.
-The render span includes surface wait, which is also given separately. A missing
-reading is null. Cell and entity counts are snapshots. GPU memory uses the latest
-engine-tracked VRAM reading in MiB, which can be reused across consecutive frames.
+[design] Main and render wall times reuse the performance overlay's schedule spans. The
+main thread's frame is its own schedule plus what comes between two runs of it: the
+pipelined-rendering handoff, the extraction, the window events, and a frame limit's wait
+where the anti-lag plugin moves it to the handoff; it is given separately as
+`extract_wait_ms`. The render span includes surface wait, which is also given separately.
+A missing reading is null. Cell and entity counts are snapshots. GPU memory uses the
+latest engine-tracked VRAM reading in MiB, which can be reused across consecutive frames.
 GPU samples are asynchronous and carry the encoder recording offset in nanoseconds
 from the measurement start. They include the encoder timestamp envelope and
 individual top-level pass intervals when supported. Benchmark mode enables timestamps

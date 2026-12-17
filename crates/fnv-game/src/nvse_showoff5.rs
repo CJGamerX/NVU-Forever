@@ -134,10 +134,14 @@ impl Game<'_> {
     /// whether the player turned since the last frame.
     pub(crate) fn showoff5_tick(&mut self) {
         let now = self.time;
-        let gone: Vec<FormId> = self.showoff.b5.explosions.iter().filter(|(_, e)| e.until <= now).map(|(r, _)| *r).collect();
-        for r in gone {
-            self.showoff.b5.explosions.remove(&r);
-            let _ = self.world.set_deleted(r, true);
+        // With no live explosions nothing can be past its frame, so the list of those
+        // to remove is only built when there is one to build.
+        if !self.showoff.b5.explosions.is_empty() {
+            let gone: Vec<FormId> = self.showoff.b5.explosions.iter().filter(|(_, e)| e.until <= now).map(|(r, _)| *r).collect();
+            for r in gone {
+                self.showoff.b5.explosions.remove(&r);
+                let _ = self.world.set_deleted(r, true);
+            }
         }
         let rot = self.world.peek(FormId::PLAYER_REF).map(|s| s.rot);
         self.showoff.b5.looking = rot.is_some() && self.showoff.b5.last_rot.is_some() && rot != self.showoff.b5.last_rot;
@@ -627,11 +631,25 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let actor = matches!(g.world.placed.get(r).map(|p| &p.sig), Some(b"ACHR" | b"ACRE"));
             yes(if actor { !g.is_dead(r) && crate::functions::refs::in_loaded_cell(g, r) } else { g.vats_targetable(r) })
         }
-        // A key's character on the user's keyboard layout [documented: ToANSIChar]: the
-        // layout is the operating system's, which no game→engine channel carries, so ""
-        // [decision: the owner's 2026-11-08 rule for the user's language; ext-showoff.md
-        // §8 follow-ups].
-        "toansichar" => XVal::Str(String::new()),
+        // `Scancode:int [ignoreShift:bool]`: the key's character on the user's active OS
+        // keyboard layout [documented: ToANSIChar, ShowOff 1.83]. Headless runs (no host
+        // `ScriptInput::key_layout` channel) and unsupported platforms return `""`
+        // [decision: owner's 2026-11-08 rule and #6412 ruling; no fixed US-QWERTY table].
+        "toansichar" => {
+            let code = num(args, 0, 0.0);
+            let scancode = if code.is_finite() && (1.0..=255.0).contains(&code) {
+                code as u16
+            } else {
+                0
+            };
+            let ignore_shift = num(args, 1, 0.0) != 0.0;
+            let text = (scancode != 0)
+                .then(|| g.input.key_layout.as_ref()?.to_ansi_char(scancode, ignore_shift))
+                .flatten()
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                .unwrap_or_default();
+            XVal::Str(text)
+        }
         // GetHitLocation already keeps the last hit's location until the next hit
         // [documented: GetHitLocationLingering, a location that lingers;
         // `functions::actor::get_hit_location`].
@@ -648,10 +666,13 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // Within [`DRINK_SECONDS`] of a drink from placed water [documented:
         // PlayerIsDrinkingPlacedWater; `Game::drink_from`].
         "playerisdrinkingplacedwater" => yes(g.showoff.b5.last_drink.is_some_and(|t| g.time - t < DRINK_SECONDS)),
-        // A reference under the crosshair within reach, which the prompt names, and no
-        // menu open [documented: GetIsActivationPromptShown; hypothesis: the prompt shows
-        // for whatever the crosshair finds within reach].
-        "getisactivationpromptshown" => yes(g.senses.crosshair_ref.is_some() && g.menu.is_none()),
+        // A reference under the crosshair within reach that shows an activation prompt,
+        // and no menu open [documented: GECK Wiki GetIsActivationPromptShown; design: when
+        // the play loop supplies `activation_prompt_shown` it distinguishes activatable
+        // targets from non-interactive geometry such as `STAT` walls/ceilings; hypothesis:
+        // headless callers without `activation_prompt_shown` fall back to
+        // `crosshair_ref.is_some()`].
+        "getisactivationpromptshown" => yes(g.senses.activation_prompt_shown.unwrap_or(g.senses.crosshair_ref.is_some()) && g.menu.is_none()),
         // The player's rotation changed since the last frame, and looking is not disabled
         // [documented: IsPlayerLookingAround; hypothesis: any turn counts].
         "isplayerlookingaround" => yes(g.showoff.b5.looking && !g.player.controls_disabled[4]),

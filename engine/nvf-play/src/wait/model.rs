@@ -300,8 +300,6 @@ pub enum Refusal {
     /// The player is taking radiation damage. Never given yet: nothing irradiates the
     /// player from the world (`refusal` keeps the check empty).
     Radiation,
-    /// An actor in a combat state hunts the player (IsInCombat on the player).
-    InCombat,
     HostilesNear,
     /// The player is in an owned cell that is not theirs and not public.
     Trespassing,
@@ -312,13 +310,12 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 8;
     pub const ALL: [Refusal; Refusal::COUNT] = [
         Refusal::Forbidden,
         Refusal::UnderWater,
         Refusal::Falling,
         Refusal::Radiation,
-        Refusal::InCombat,
         Refusal::HostilesNear,
         Refusal::Trespassing,
         Refusal::OwnedBed,
@@ -332,7 +329,6 @@ impl Refusal {
             Refusal::UnderWater => "under water",
             Refusal::Falling => "in the air",
             Refusal::Radiation => "taking radiation damage",
-            Refusal::InCombat => "in combat",
             Refusal::HostilesNear => "enemies near",
             Refusal::Trespassing => "trespassing",
             Refusal::OwnedBed => "someone else's bed",
@@ -354,8 +350,6 @@ pub struct RefusalWords {
     pub under_water: String,
     pub falling: String,
     pub radiation: String,
-    pub combat_wait: String,
-    pub combat_sleep: String,
     pub trespassing: String,
     pub hostiles_wait: String,
     pub hostiles_sleep: String,
@@ -372,8 +366,6 @@ impl Default for RefusalWords {
             under_water: s("You cannot wait while swimming."),
             falling: s("You cannot wait while falling."),
             radiation: s("You cannot wait while taking radiation damage."),
-            combat_wait: s("You cannot wait while in combat."),
-            combat_sleep: s("You cannot sleep while in combat."),
             trespassing: s("You cannot wait while trespassing."),
             hostiles_wait: s("You cannot wait with enemies close by."),
             hostiles_sleep: s("You cannot sleep with enemies close by."),
@@ -389,8 +381,6 @@ impl RefusalWords {
         let slots = [
             ("sNoWaitInCell", &mut w.forbidden),
             ("sNoWaitUnderWater", &mut w.under_water),
-            ("sNoWaitInCombat", &mut w.combat_wait),
-            ("sNoSleepCombat", &mut w.combat_sleep),
             ("sNoWaitHostilActorsNear", &mut w.hostiles_wait),
             ("sNoSleepHostileActorsNear", &mut w.hostiles_sleep),
             ("sNoSleepInOwnedBed", &mut w.owned_bed),
@@ -409,13 +399,24 @@ impl RefusalWords {
             (Refusal::UnderWater, _) => &self.under_water,
             (Refusal::Falling, _) => &self.falling,
             (Refusal::Radiation, _) => &self.radiation,
-            (Refusal::InCombat, false) => &self.combat_wait,
-            (Refusal::InCombat, true) => &self.combat_sleep,
             (Refusal::Trespassing, _) => &self.trespassing,
             (Refusal::HostilesNear, false) => &self.hostiles_wait,
             (Refusal::HostilesNear, true) => &self.hostiles_sleep,
             (Refusal::OwnedBed, _) => &self.owned_bed,
             (Refusal::NotSeated, _) => &self.not_seated,
+        }
+    }
+
+    /// The game setting whose text [`RefusalWords::line`] is (or stands in for); none for
+    /// the lines that are NVForever's only. For the log (`script_events::Note::source`).
+    pub fn setting(why: Refusal, sleep: bool) -> Option<&'static str> {
+        match (why, sleep) {
+            (Refusal::Forbidden, _) => Some("sNoWaitInCell"),
+            (Refusal::UnderWater, _) => Some("sNoWaitUnderWater"),
+            (Refusal::HostilesNear, false) => Some("sNoWaitHostilActorsNear"),
+            (Refusal::HostilesNear, true) => Some("sNoSleepHostileActorsNear"),
+            (Refusal::OwnedBed, _) => Some("sNoSleepInOwnedBed"),
+            (Refusal::Falling | Refusal::Radiation | Refusal::Trespassing | Refusal::NotSeated, _) => None,
         }
     }
 }
@@ -439,7 +440,7 @@ mod tests {
         assert_eq!(v.hours, "22 hours (8:34)");
         assert_eq!(v.date, "Saturday, 19.10.81, 10:34");
         assert_eq!((v.marker, v.can_accept), (22, true));
-        assert_eq!((v.accept.as_str(), v.cancel.as_str()), ("Wait [E]", "Cancel [X]"));
+        assert_eq!((v.accept.as_str(), v.cancel.as_str()), ("Wait E)", "Cancel X)"));
         m.apply(Command::Hours(1));
         assert_eq!(m.view(&w, &now).hours, "1 hour (11:34)");
         // A whole day ends at the same time.
@@ -451,7 +452,7 @@ mod tests {
     fn on_a_bed_it_is_a_sleep_menu() {
         let w = Words::default();
         let v = Model::open(true).view(&w, &cal(19.0, 9.0, 22.0));
-        assert_eq!((v.title, v.accept), (w.sleep_title.clone(), "Sleep [E]".to_string()));
+        assert_eq!((v.title, v.accept), (w.sleep_title.clone(), "Sleep E)".to_string()));
         assert_eq!(Model::open(false).view(&w, &cal(19.0, 9.0, 22.0)).title, w.wait_title);
     }
 
@@ -573,10 +574,6 @@ mod tests {
         let w = RefusalWords::from_settings(|name| (name == "sNoSleepHostileActorsNear").then(|| "Not now.".to_string()));
         assert_eq!(w.line(Refusal::HostilesNear, true), "Not now.");
         assert_eq!(w.line(Refusal::HostilesNear, false), own.hostiles_wait);
-        // Combat has a setting each for waiting and sleeping.
-        let w = RefusalWords::from_settings(|name| (name == "sNoSleepCombat").then(|| "Fight first.".to_string()));
-        assert_eq!(w.line(Refusal::InCombat, true), "Fight first.");
-        assert_eq!(w.line(Refusal::InCombat, false), own.combat_wait);
         assert_eq!(Refusal::ALL.len(), Refusal::COUNT);
         for (i, r) in Refusal::ALL.iter().enumerate() {
             assert_eq!(*r as usize, i);
@@ -593,7 +590,7 @@ mod tests {
             _ => None,
         });
         let v = Model::open(false).view(&w, &cal(19.0, 9.0, 10.0));
-        assert_eq!((v.accept.as_str(), v.date.as_str()), ("Warten [E]", "Samstag, 19.10.81, 10:00"));
+        assert_eq!((v.accept.as_str(), v.date.as_str()), ("Warten E)", "Samstag, 19.10.81, 10:00"));
         assert_eq!(v.title, Words::default().wait_title);
         // The week starts on the day GameDaysPassed counts from.
         assert_eq!(weekday(&cal(13.0, 9.0, 0.0)), 0);

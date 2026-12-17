@@ -129,9 +129,8 @@ struct CachedActorPicks {
     chosen: HashMap<PoolKey, String>,
 }
 
-/// Candidate entries in authored order [design]. The index is rebuilt for each
-/// periodic refresh so it reflects every edit to the public entries list.
-#[derive(Default)]
+/// Candidate entries in authored order [design].
+#[derive(Debug, Default)]
 struct FolderIndex {
     global: Vec<usize>,
     by_form: HashMap<FormId, Vec<usize>>,
@@ -151,10 +150,10 @@ impl FolderIndex {
         index
     }
 
-    fn for_actor(&self, actor: FormId, base: Option<FormId>, weapon: Option<FormId>) -> Vec<usize> {
+    fn for_actor(&self, forms: &[FormId]) -> Vec<usize> {
         let mut candidates = self.global.clone();
-        for form in [Some(actor), base, weapon].into_iter().flatten() {
-            if let Some(matches) = self.by_form.get(&form) {
+        for form in forms {
+            if let Some(matches) = self.by_form.get(form) {
                 candidates.extend_from_slice(matches);
             }
         }
@@ -166,11 +165,42 @@ impl FolderIndex {
     }
 }
 
+/// The authored entries and their lazily built form index. Mutable access to
+/// the list invalidates the index before an entry or its forms can change [design].
+#[derive(Debug, Default)]
+pub struct FolderEntries {
+    entries: Vec<FolderEntry>,
+    index: Option<FolderIndex>,
+}
+
+impl FolderEntries {
+    fn indexed(&mut self) -> (&[FolderEntry], &FolderIndex) {
+        let entries = self.entries.as_slice();
+        let index = self.index.get_or_insert_with(|| FolderIndex::new(entries));
+        (entries, index)
+    }
+}
+
+impl std::ops::Deref for FolderEntries {
+    type Target = Vec<FolderEntry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl std::ops::DerefMut for FolderEntries {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.index = None;
+        &mut self.entries
+    }
+}
+
 /// What the folders give.
 #[derive(Debug)]
 pub struct AnimFolders {
     loaded: bool,
-    pub entries: Vec<FolderEntry>,
+    pub entries: FolderEntries,
     /// Indices into `entries` of non-polled (`!poll_condition`) entries that matched each
     /// actor at the last full `REFRESH_FRAMES` (or `refresh_anim_folders_for`) evaluation,
     /// reused on intermediate frames so per-frame polling evaluates strictly
@@ -204,7 +234,7 @@ impl AnimFolders {
     pub(crate) fn with_seed(seed: u64) -> Self {
         Self {
             loaded: false,
-            entries: Vec::new(),
+            entries: FolderEntries::default(),
             cached_non_polled: HashMap::new(),
             active: HashMap::new(),
             warned: HashSet::new(),
@@ -355,7 +385,7 @@ fn rng_unit(rng: &mut impl RngCore) -> f64 {
     ((rng.next_u64() >> 11) as f64) / ((1u64 << 53) as f64)
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 struct FolderScan {
     third: Vec<String>,
     first: Vec<String>,
@@ -458,11 +488,30 @@ fn build_weighted_groups(matched: Vec<(String, f64)>) -> Vec<WeightedGroup> {
 /// named in `chances.txt` (or when `chances.txt` is absent/empty/author-notes-only with
 /// zero matching `.kf` filenames) remain unconditional; matched files with weight `0` are
 /// excluded, and positive-weighted matched files become [`WeightedGroup`] pools [design].
-fn partition_dir_files(dir_data_path: &str, dir_files: Vec<String>) -> (Vec<String>, Vec<WeightedGroup>) {
-    let chances_path = format!("{dir_data_path}\\chances.txt");
-    let weights = crate::mod_files::read_loose(&chances_path)
-        .map(|bytes| parse_chances(&String::from_utf8_lossy(&bytes)))
-        .unwrap_or_default();
+///
+/// `read_chances` is asked for the directory's `chances.txt` only when `has_chances` says
+/// the folder's own listing holds one: a directory whose listing has none reads as having
+/// no weights without a lookup [observed: 2026-12-12, the script profiler, 244-plugin load
+/// order: `RefreshAnimData` 26.9 ms a call, 261 ms at worst, from `ln_b42interact.txt`, the
+/// first call reading the folders; the lookup walked every read root for each directory
+/// with animations, most of them without a `chances.txt`]. The listing
+/// ([`crate::mod_files::files_under`]) and the lookup ([`crate::mod_files::read_loose`])
+/// search the same disk roots, any case, and the host's loose files [hypothesis: the
+/// host's lister and lookup answer from the same index, so a loose file one has the other
+/// has], so the weights are the same.
+fn partition_dir_files(
+    dir_data_path: &str,
+    dir_files: Vec<String>,
+    has_chances: bool,
+    read_chances: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+) -> (Vec<String>, Vec<WeightedGroup>) {
+    let weights = if has_chances {
+        read_chances(&format!("{dir_data_path}\\chances.txt"))
+            .map(|bytes| parse_chances(&String::from_utf8_lossy(&bytes)))
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
     if weights.is_empty() {
         return (dir_files, Vec::new());
     }
@@ -492,13 +541,37 @@ fn partition_dir_files(dir_data_path: &str, dir_files: Vec<String>) -> (Vec<Stri
 /// [observed: nested sets such as `Pack\Flag\_1stPerson` and `_male.mohidden`; design].
 fn folder_files(folder: &str, known_folders: &HashSet<String>) -> FolderScan {
     let base = format!("meshes\\{ROOT}\\{folder}");
+    scan_folder_listing(folder, crate::mod_files::files_under(&base), known_folders, &mut crate::mod_files::read_loose)
+}
+
+/// [`folder_files`] over a listing already read: `listing` is every file under the set
+/// folder (relative to it, `\` between parts, as [`crate::mod_files::files_under`] gives
+/// them) and `read_chances` reads a directory's `chances.txt` by its Data path. A
+/// directory's `chances.txt` is read only when the listing holds one (any case)
+/// ([`partition_dir_files`]).
+fn scan_folder_listing(
+    folder: &str,
+    listing: Vec<String>,
+    known_folders: &HashSet<String>,
+    read_chances: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+) -> FolderScan {
+    let base = format!("meshes\\{ROOT}\\{folder}");
     let folder_key = norm_folder(folder);
+    // The directories (lower case, relative to the set folder) whose listing holds a
+    // `chances.txt`.
+    let chances_dirs: HashSet<String> = listing
+        .iter()
+        .filter_map(|rel| {
+            let (dir, name) = rel.rsplit_once('\\').unwrap_or(("", rel.as_str()));
+            name.eq_ignore_ascii_case("chances.txt").then(|| dir.to_ascii_lowercase())
+        })
+        .collect();
     // Group `.kf` files by `(DirView, mask, dir_rel_lower)` so `DirView::Direct` is
     // ordered before explicit `_male`/`_1stPerson` views (letting explicit view files
     // override direct files of the same clip name) and each directory's `chances.txt` is
     // evaluated once against its sibling `.kf` files.
     let mut dirs: BTreeMap<(DirView, u8, String), (String, Vec<String>)> = BTreeMap::new();
-    for rel in crate::mod_files::files_under(&base) {
+    for rel in listing {
         if !rel.to_ascii_lowercase().ends_with(".kf") {
             continue;
         }
@@ -543,8 +616,9 @@ fn folder_files(folder: &str, known_folders: &HashSet<String>) -> FolderScan {
 
     let mut third = ViewAccum::default();
     let mut first = ViewAccum::default();
-    for ((view, mask, _), (dir_data_path, files)) in dirs {
-        let (unconditional, weighted) = partition_dir_files(&dir_data_path, files);
+    for ((view, mask, dir_key), (dir_data_path, files)) in dirs {
+        let has_chances = chances_dirs.contains(&dir_key);
+        let (unconditional, weighted) = partition_dir_files(&dir_data_path, files, has_chances, &mut *read_chances);
         if unconditional.is_empty() && weighted.is_empty() {
             continue;
         }
@@ -566,6 +640,42 @@ fn folder_files(folder: &str, known_folders: &HashSet<String>) -> FolderScan {
         third_mods: third.mod_buckets.into_values().collect(),
         first_mods: first.mod_buckets.into_values().collect(),
     }
+}
+
+/// The folders of kNVSE's layout by plugin and form: `AnimGroupOverride\<plugin>\<form
+/// ID>\` with the form's `_male` and `_1stperson` files [documented: kNVSE Animation
+/// Plugin Nexus page (mod 71336), "Data\Meshes\AnimGroupOverride\FalloutNV.esm\8ED0B\_1stperson",
+/// a folder named after the plugin holding a folder named after the form ID in hex
+/// without the plugin's index; read through a web search's copy of the page, 2026-12-14,
+/// the page itself not reachable from the session]. `top` is the listing of
+/// `AnimGroupOverride` (files and folders), `list` that of a plugin's folder. A plugin
+/// folder whose plugin is not loaded, and a name in it that is not hex, are left out; the
+/// form is the plugin's load-order ID (as a JSON entry's `mod`/`form`). Gives
+/// `(folder under AnimGroupOverride, form)`, in plugin then form-name order without
+/// regard to case [hypothesis: as the JSON files are read].
+pub fn form_folders(top: &[String], load_order: &[String], mut list: impl FnMut(&str) -> Vec<String>) -> Vec<(String, FormId)> {
+    let mut plugins: Vec<(usize, &String)> = top
+        .iter()
+        .filter(|n| {
+            let l = n.to_ascii_lowercase();
+            l.ends_with(".esm") || l.ends_with(".esp") || l.ends_with(".esl")
+        })
+        .filter_map(|n| load_order.iter().position(|p| p.eq_ignore_ascii_case(n)).map(|i| (i, n)))
+        .collect();
+    plugins.sort_by_key(|(_, n)| n.to_ascii_lowercase());
+    let mut out = Vec::new();
+    for (index, plugin) in plugins {
+        let mut names: Vec<String> = list(plugin)
+            .into_iter()
+            .filter(|n| (1..=8).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        names.sort_by_key(|n| n.to_ascii_lowercase());
+        for name in names {
+            let Ok(id) = u32::from_str_radix(&name, 16) else { continue };
+            out.push((format!("{plugin}\\{name}"), FormId(((index as u32) << 24) | (id & 0x00FF_FFFF))));
+        }
+    }
+    out
 }
 
 struct RawEntry {
@@ -646,6 +756,24 @@ fn load(g: &Game) -> Vec<FolderEntry> {
             raw_entries.push(RawEntry { file: file.clone(), folder, forms, condition, poll_condition, priority });
         }
     }
+
+    // The folders by plugin and form (`<plugin>\<form ID>\_male`): an entry for that
+    // form with no condition, before the JSON files' (theirs win at the same priority)
+    // [hypothesis]. A folder a JSON entry names is left to that entry, whose condition
+    // and priority then hold [design].
+    let named: HashSet<String> = known_folders.clone();
+    let mut by_plugin = Vec::new();
+    for (folder, form) in form_folders(&crate::mod_files::entries_in(&root), &g.data.load_order, |plugin| {
+        crate::mod_files::entries_in(&format!("{root}\\{plugin}"))
+    }) {
+        let key = norm_folder(&folder);
+        if named.contains(&key) {
+            continue;
+        }
+        known_folders.insert(key);
+        by_plugin.push(RawEntry { file: "(folder by plugin and form)".into(), folder, forms: vec![form], condition: None, poll_condition: false, priority: 0 });
+    }
+    let raw_entries: Vec<RawEntry> = by_plugin.into_iter().chain(raw_entries).collect();
 
     // Pass 2: walk each referenced folder once.
     let mut out = Vec::new();
@@ -751,12 +879,20 @@ impl Game<'_> {
     fn load_anim_folders(&mut self) {
         if !self.anim_folders.loaded && crate::mod_files::data_dir().is_some() {
             self.anim_folders.loaded = true;
-            self.anim_folders.entries = load(self);
+            self.anim_folders.entries = FolderEntries { entries: load(self), index: None };
         }
     }
 
-    fn folder_entry_holds(&mut self, e: &FolderEntry, a: FormId, base: Option<FormId>, weapon: Option<FormId>) -> bool {
-        if !e.forms.is_empty() && !e.forms.iter().any(|&f| f == a || Some(f) == base || Some(f) == weapon) {
+    /// The forms an actor's entries can name: the reference, its base, its race and its
+    /// equipped weapon [documented: kNVSE README, "for a weapon, an actor, a race, a
+    /// mod's forms or every actor"; hypothesis: a race entry is for every actor of that
+    /// race now, as `actor_race` gives it].
+    fn entry_forms_of(&self, a: FormId, base: Option<FormId>, weapon: Option<FormId>) -> Vec<FormId> {
+        [Some(a), base, self.actor_race(a), weapon].into_iter().flatten().collect()
+    }
+
+    fn folder_entry_holds(&mut self, e: &FolderEntry, a: FormId, forms: &[FormId]) -> bool {
+        if !e.forms.is_empty() && !e.forms.iter().any(|f| forms.contains(f)) {
             return false;
         }
         if let Some(c) = &e.condition {
@@ -879,11 +1015,12 @@ impl Game<'_> {
         let base = crate::functions::base_of(self, a);
         let weapon = crate::functions::items::equipped_weapon(self, a);
         let weapon_mods = weapon.map_or(0, |w| self.world.get(a).ok().and_then(|s| s.inventory.as_ref()).map_or(0, |inv| inv.equipped_mods(w)));
+        let forms = self.entry_forms_of(a, base, weapon);
         let mut non_polled_ids = Vec::new();
         let mut hold: Vec<&FolderEntry> = Vec::new();
         let mut evaluate = |idx: usize| {
             let e = &entries[idx];
-            if !self.folder_entry_holds(e, a, base, weapon) {
+            if !self.folder_entry_holds(e, a, &forms) {
                 return;
             }
             if !e.poll_condition {
@@ -892,7 +1029,7 @@ impl Game<'_> {
             hold.push(e);
         };
         if let Some(index) = index {
-            for idx in index.for_actor(a, base, weapon) {
+            for idx in index.for_actor(&forms) {
                 evaluate(idx);
             }
         } else {
@@ -924,8 +1061,9 @@ impl Game<'_> {
             .filter_map(|&idx| entries.get(idx))
             .filter(|e| !e.poll_condition)
             .collect();
+        let forms = self.entry_forms_of(a, base, weapon);
         for e in entries.iter().filter(|e| e.poll_condition) {
-            if self.folder_entry_holds(e, a, base, weapon) {
+            if self.folder_entry_holds(e, a, &forms) {
                 hold.push(e);
             }
         }
@@ -938,12 +1076,12 @@ impl Game<'_> {
         if !actors.contains(&FormId::PLAYER_REF) {
             actors.push(FormId::PLAYER_REF);
         }
-        let entries = std::mem::take(&mut self.anim_folders.entries);
-        let index = FolderIndex::new(&entries);
+        let mut entries = std::mem::take(&mut self.anim_folders.entries);
+        let (authored, index) = entries.indexed();
         let mut cached_non_polled = HashMap::new();
         let mut active = HashMap::new();
         for &a in &actors {
-            self.eval_anim_folders_for(&entries, Some(&index), a, &mut cached_non_polled, &mut active);
+            self.eval_anim_folders_for(authored, Some(index), a, &mut cached_non_polled, &mut active);
         }
         self.anim_folders.picks.retain(|a, _| actors.contains(a));
         self.anim_folders.entries = entries;
@@ -977,10 +1115,11 @@ impl Game<'_> {
         if self.anim_folders.entries.is_empty() {
             return;
         }
-        let entries = std::mem::take(&mut self.anim_folders.entries);
+        let mut entries = std::mem::take(&mut self.anim_folders.entries);
+        let (authored, index) = entries.indexed();
         let mut cached_non_polled = std::mem::take(&mut self.anim_folders.cached_non_polled);
         let mut active = std::mem::take(&mut self.anim_folders.active);
-        self.eval_anim_folders_for(&entries, None, actor, &mut cached_non_polled, &mut active);
+        self.eval_anim_folders_for(authored, Some(index), actor, &mut cached_non_polled, &mut active);
         self.anim_folders.entries = entries;
         self.anim_folders.cached_non_polled = cached_non_polled;
         self.anim_folders.active = active;
@@ -990,9 +1129,11 @@ impl Game<'_> {
     /// conditions with them [documented: "including conditions and other attributes"].
     pub(crate) fn copy_folder_entries(&mut self, from: FormId, to: FormId) {
         self.load_anim_folders();
-        for e in &mut self.anim_folders.entries {
+        let folders = &mut self.anim_folders.entries;
+        for e in &mut folders.entries {
             if e.forms.contains(&from) && !e.forms.contains(&to) {
                 e.forms.push(to);
+                folders.index = None;
             }
         }
     }
@@ -1001,6 +1142,125 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immediate_refresh_matches_the_scan_in_authored_order() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = fnv_esm::Schema::load_dir(root.join("fnv")).unwrap();
+        let load_order = fnv_esm::LoadOrder::new(&[]).unwrap();
+        let forms = fnv_sim::FormStore::build(&load_order, &schema);
+        let refs = fnv_sim::RefTable::build(&load_order, &schema);
+        let path = root.join("script/functions.json");
+        let catalog = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let table = fnv_script::FunctionTable::load(&path).unwrap();
+        let data = crate::data::GameData::build(&load_order, &schema, table, &catalog, &refs);
+        let new_game = || Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let mut g = new_game();
+        g.anim_folders.loaded = true;
+
+        let player = FormId::PLAYER_REF;
+        let base = crate::functions::base_of(&g, player).unwrap();
+        let donor = FormId(0x1234);
+        let entries = [
+            (vec![base], "base", false, Some("GetRandomPercent >= 0")),
+            (vec![donor], "copied", false, Some("GetRandomPercent >= 0")),
+            (vec![player, base, player], "actor", true, Some("GetRandomPercent >= 0")),
+            (vec![], "excluded", false, Some("0")),
+            (vec![], "global", false, None),
+        ];
+        for (forms, file, poll_condition, condition) in entries {
+            g.anim_folders.entries.push(FolderEntry {
+                forms,
+                third: vec![file.into()],
+                poll_condition,
+                condition: condition.map(str::to_owned),
+                ..Default::default()
+            });
+        }
+
+        let mut scan_matches = HashMap::new();
+        let mut scan_active = HashMap::new();
+        let entries = g.anim_folders.entries.to_vec();
+        let mut scan = new_game();
+        scan.eval_anim_folders_for(&entries, None, player, &mut scan_matches, &mut scan_active);
+        g.refresh_anim_folders_for(player);
+        assert!(scan.rng.get_word_pos() > 0, "matching conditions must advance the RNG");
+        assert_eq!(g.rng.get_word_pos(), scan.rng.get_word_pos());
+        assert_eq!(g.anim_folders.active, scan_active);
+        assert_eq!(g.anim_folders.cached_non_polled, scan_matches);
+        assert_eq!(g.anim_overrides(player, false), ["base", "actor", "global"]);
+        assert_eq!(g.anim_folders.cached_non_polled[&player], [0, 4]);
+
+        g.anim_folders.entries.push(FolderEntry { forms: vec![player], third: vec!["added".into()], ..Default::default() });
+        g.refresh_anim_folders_for(player);
+        assert_eq!(g.anim_overrides(player, false), ["base", "actor", "global", "added"]);
+
+        g.copy_folder_entries(donor, player);
+        g.refresh_anim_folders_for(player);
+        assert_eq!(g.anim_overrides(player, false), ["base", "copied", "actor", "global", "added"]);
+
+        g.anim_folders.entries.last_mut().unwrap().forms[0] = donor;
+        g.refresh_anim_folders_for(player);
+        assert_eq!(g.anim_overrides(player, false), ["base", "copied", "actor", "global"]);
+
+        let restored = Game::restore(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default(), &g.snapshot()).unwrap();
+        for mut fresh in [restored, new_game()] {
+            assert!(fresh.anim_folders.entries.index.is_none());
+            assert!(fresh.anim_folders.entries.is_empty());
+            fresh.anim_folders.loaded = true;
+            fresh.anim_folders.entries.push(entries[4].clone());
+            fresh.refresh_anim_folders_for(player);
+            assert_eq!(fresh.anim_overrides(player, false), ["global"]);
+        }
+    }
+
+    /// The folder scan reads `chances.txt` only for directories whose listing holds one,
+    /// and gives the same files, pools and buckets as reading it for every directory
+    /// would (the reader answers only for the listed file, as the disk does)
+    /// [observed: 2026-12-12, the script profiler, `RefreshAnimData` 26.9 ms a call].
+    #[test]
+    fn folder_scan_reads_only_listed_chances_files_with_the_same_result() {
+        let listing: Vec<String> = [
+            "_1stPerson\\fp.kf",
+            "_male\\m.kf",
+            "a.kf",
+            "Mod1\\mod.kf",
+            "Sub\\b.kf",
+            "Sub\\c.kf",
+            "Sub\\CHANCES.TXT",
+            "Sub\\notes.txt",
+        ]
+        .map(String::from)
+        .to_vec();
+        let listed = "meshes\\AnimGroupOverride\\Pack\\Sub\\chances.txt";
+        let mut asked = Vec::new();
+        let mut reader = |path: &str| {
+            asked.push(path.to_string());
+            path.eq_ignore_ascii_case(listed).then(|| b"b.kf = 1\nc.kf = 3\n".to_vec())
+        };
+        let scan = scan_folder_listing("Pack", listing.clone(), &HashSet::new(), &mut reader);
+        assert_eq!(asked, [listed], "only the listed chances.txt is read");
+
+        let p = |rel: &str| format!("AnimGroupOverride\\Pack\\{rel}");
+        let pool = WeightedGroup { candidates: vec![(p("Sub\\b.kf"), 1.0), (p("Sub\\c.kf"), 3.0)] };
+        let bucket = ModFilesBucket { mask: 1, files: vec![p("Mod1\\mod.kf")], weighted: Vec::new() };
+        let expected = FolderScan {
+            third: vec![p("a.kf"), p("_male\\m.kf")],
+            first: vec![p("a.kf"), p("_1stPerson\\fp.kf")],
+            third_weighted: vec![pool.clone()],
+            first_weighted: vec![pool],
+            third_mods: vec![bucket.clone()],
+            first_mods: vec![bucket],
+        };
+        assert_eq!(scan, expected);
+
+        // Without the listed file no directory is read and every file is unconditional.
+        let bare: Vec<String> = listing.into_iter().filter(|r| !r.eq_ignore_ascii_case("Sub\\chances.txt")).collect();
+        let mut never = |path: &str| -> Option<Vec<u8>> { panic!("{path} is not listed") };
+        let scan = scan_folder_listing("Pack", bare, &HashSet::new(), &mut never);
+        assert_eq!(scan.third, [p("a.kf"), p("Sub\\b.kf"), p("Sub\\c.kf"), p("_male\\m.kf")]);
+        assert!(scan.third_weighted.is_empty() && scan.first_weighted.is_empty());
+    }
 
     #[test]
     fn mod_folder_mask_parses_single_and_combined_slots() {

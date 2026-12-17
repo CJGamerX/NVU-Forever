@@ -359,17 +359,60 @@ const ALLOC_FAIL_LINES: u32 = 4;
 /// Allocations that failed in this run.
 static ALLOC_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// The system allocator, which says in the run log when it has no memory to give (#2755).
+/// The allocator behind [`SaysWhenEmpty`]: the system's (`std::alloc::System`), unless the
+/// build turns on the opt-in feature `mimalloc` (desktop only, #5244). The maintainer kept
+/// the system allocator as the default (2026-12-06, #5286): mimalloc was faster but held
+/// about 1 GB more committed memory for the whole run.
+#[cfg(not(all(feature = "mimalloc", not(target_os = "android"))))]
+static BACKING_ALLOCATOR: std::alloc::System = std::alloc::System;
+
+#[cfg(all(feature = "mimalloc", not(target_os = "android")))]
+static BACKING_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// With the feature `mimalloc`: mimalloc gives freed memory back to the system at once
+/// instead of after its default delay (purge delay 0; mimalloc v3's default is 1000 ms, v2's
+/// 10 ms, per the `mi_option_purge_delay` line of `c_src/mimalloc/v3/src/options.c` in
+/// `libmimalloc-sys` 0.1.49). Call it first thing in `run`, before other threads start
+/// (mimalloc's option setter is not thread safe).
+///
+/// Why, measured in NVForever (#5286, 2026-12-02; Windows 11, Goodsprings at noon,
+/// 1920 × 1080, not the original game): with the delay at 0 the steady working set was about
+/// 0.3 GB lower (3.48 GB against 3.73–3.78 GB), and the frame time kept mimalloc's gain
+/// (10.46 ms against 10.67 ms at the default delay, 11.05 ms with the system allocator).
+/// Committed memory did not drop (steady private bytes 5.61 GB against 5.50–5.60 GB).
+/// The same as the environment variable `MIMALLOC_PURGE_DELAY=0` of those runs. mimalloc
+/// reads that variable when the process loads, before `run`; the value set here replaces it.
+#[cfg(all(feature = "mimalloc", not(target_os = "android")))]
+pub fn tune_allocator() {
+    // `mi_option_purge_delay` in `mi_option_e` of `c_src/mimalloc/v3/include/mimalloc.h`
+    // (the 16th entry, so 15; v2's header has it at the same place). `libmimalloc-sys`
+    // exposes `mi_option_set` only under its `extended` feature and this option as no
+    // constant at all, so the one function is declared here; the library is linked anyway.
+    const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
+    extern "C" {
+        fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+    }
+    // SAFETY: a plain setter of mimalloc's (`void mi_option_set(mi_option_t, long)`), called
+    // before any other thread of ours runs.
+    unsafe { mi_option_set(MI_OPTION_PURGE_DELAY, 0) };
+}
+
+/// Without the feature `mimalloc`: nothing to tune.
+#[cfg(not(all(feature = "mimalloc", not(target_os = "android"))))]
+pub fn tune_allocator() {}
+
+/// Global allocator wrapper that logs to the run log when an allocation fails (#2755), backed
+/// by [`BACKING_ALLOCATOR`] (the system's, or mimalloc under the feature `mimalloc`, #5244).
 /// Rust aborts when an allocation fails and its caller cannot go on: on Windows that is a
 /// fail-fast, which no exception filter sees (native_crash.rs), so the run log just stopped.
 /// Rust's own "memory allocation of N bytes failed" goes to the console only.
 pub struct SaysWhenEmpty;
 
-// SAFETY: every call goes to the system allocator unchanged; a null answer is only noted.
+// SAFETY: every call goes to `BACKING_ALLOCATOR` unchanged; a null answer is only noted.
 unsafe impl std::alloc::GlobalAlloc for SaysWhenEmpty {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        // SAFETY: the caller's contract is System's.
-        let p = unsafe { std::alloc::System.alloc(layout) };
+        // SAFETY: the caller's contract is `BACKING_ALLOCATOR`'s.
+        let p = unsafe { BACKING_ALLOCATOR.alloc(layout) };
         if p.is_null() {
             alloc_failed(layout.size());
         }
@@ -377,13 +420,13 @@ unsafe impl std::alloc::GlobalAlloc for SaysWhenEmpty {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-        // SAFETY: the caller's contract is System's.
-        unsafe { std::alloc::System.dealloc(ptr, layout) }
+        // SAFETY: the caller's contract is `BACKING_ALLOCATOR`'s.
+        unsafe { BACKING_ALLOCATOR.dealloc(ptr, layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        // SAFETY: the caller's contract is System's.
-        let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        // SAFETY: the caller's contract is `BACKING_ALLOCATOR`'s.
+        let p = unsafe { BACKING_ALLOCATOR.alloc_zeroed(layout) };
         if p.is_null() {
             alloc_failed(layout.size());
         }
@@ -391,8 +434,8 @@ unsafe impl std::alloc::GlobalAlloc for SaysWhenEmpty {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: the caller's contract is System's.
-        let p = unsafe { std::alloc::System.realloc(ptr, layout, new_size) };
+        // SAFETY: the caller's contract is `BACKING_ALLOCATOR`'s.
+        let p = unsafe { BACKING_ALLOCATOR.realloc(ptr, layout, new_size) };
         if p.is_null() {
             alloc_failed(new_size);
         }
@@ -427,9 +470,8 @@ fn alloc_failed(size: usize) {
 }
 
 /// A line in the run log at once, written straight to the file and flushed, from any
-/// thread, and to the console: for a run that is about to be ended (run_end.rs). The log's lock is waited on
+/// thread, and to the console: for a run that is about to be ended (run_end.rs, lost_exit.rs). The log's lock is waited on
 /// for at most 200 ms (Windows gives a closing console about 5 s).
-#[cfg_attr(not(windows), allow(dead_code))] // run_end.rs's listeners are Windows only
 pub(crate) fn write_now(level: &str, target: &str, text: &str) {
     let line = format!("{}  {level} {target}: {text}", stamp(now_secs()));
     if let Some(log) = RUN_LOG.get() {
@@ -461,7 +503,7 @@ pub const DEVICE_LOST_TEXT: &str = "The graphics driver stopped responding, so N
 
 /// The lost device's reason and text, once Bevy has logged it.
 static DEVICE_LOST: Mutex<Option<String>> = Mutex::new(None);
-/// Set by the first thread to end the run for a lost device: it alone tells the player.
+/// One owner for the loss notification, including a racing panic or Android GPU OOM.
 static LOST_ENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The reason and text of a lost device in a log line, when the line is Bevy's.
@@ -474,6 +516,10 @@ fn note_device_lost(line: &str) {
     if let Some(what) = lost_in_line(line) {
         // Never waits: a line logged while the lock is held is not the first.
         if let Ok(mut lost) = DEVICE_LOST.try_lock() {
+            if lost.is_none() {
+                // The bounce light's room with work on the queue is marked for the next start (#7974).
+                crate::rtgi_volume::entry::lost::device_lost();
+            }
             lost.get_or_insert_with(|| if what.is_empty() { "no reason given".to_string() } else { what.to_string() });
         }
     }
@@ -813,7 +859,7 @@ pub fn early_exit(why: &str) {
 /// (a test aid drives them; they would wait on it) or in a handoff's new run, whose old
 /// run shows the reason it reads from this run's log (handoff.rs).
 pub fn tell_player_at_start(text: &str, handoff: bool) {
-    if handoff || std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(nvf_play::drives_run)) {
+    if !shows_player(handoff) {
         return;
     }
     // rfd is a Windows-only dependency; elsewhere the error line carries the reason.
@@ -821,6 +867,11 @@ pub fn tell_player_at_start(text: &str, handoff: bool) {
     rfd::MessageDialog::new().set_title("NVForever").set_level(rfd::MessageLevel::Error).set_description(text).show();
     #[cfg(not(windows))]
     let _ = text;
+}
+
+/// Whether [`tell_player_at_start`] shows a message box (which waits for the player).
+fn shows_player(handoff: bool) -> bool {
+    cfg!(windows) && !handoff && !std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(nvf_play::drives_run))
 }
 
 /// The run log's path, when there is one.
@@ -832,7 +883,7 @@ pub fn run_log_path() -> Option<&'static Path> {
 fn report_text(thread: &str, message: &str, location: &str, place: &str, command: &str, run_log: Option<&Path>, backtrace: &str) -> String {
     format!(
         "NVForever {} crashed (panic)\ntime (UTC): {}\nthread: {thread}\nmessage: {message}\nat: {location}\nwhere: {}\ncommand line: {command}\nrun log: {}\n\nbacktrace:\n{backtrace}\n",
-        env!("CARGO_PKG_VERSION"),
+        nvf_build::describe(),
         stamp(now_secs()),
         if place.is_empty() { "not known yet (before the first frame)" } else { place },
         run_log.map_or_else(|| "none".to_string(), |p| p.display().to_string()),
@@ -925,17 +976,41 @@ fn set_hook() {
         // A lost device: the player is told why the game closes, and it closes here (the
         // frame cannot be finished, and the threads still drawing would only panic too).
         if lost.is_some() && !LOST_ENDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            tell_player_at_start(DEVICE_LOST_TEXT, false);
+            #[cfg(target_os = "android")]
+            stop_android_gpu(DEVICE_LOST_TEXT);
+            // The report is written above; the watchdog ends the process should the message
+            // box go unanswered or the exit below not return (#4926, lost_exit.rs).
+            #[cfg(not(target_os = "android"))]
+            crate::lost_exit::end_run(|| {}, crate::lost_exit::arm, shows_player(false), || tell_player_at_start(DEVICE_LOST_TEXT, false), || {}, || crate::lost_exit::end_process(crate::lost_exit::NO_WATCHDOG));
+            // On Linux the process ends without the C runtime's exit path (#5282): `exit` runs
+            // the libraries' destructors with every other thread still going, and NVIDIA's
+            // driver tore its state down under the `gpu poll` thread's poll [observed: smoke
+            // `device-lost-report`, RTX 4060, driver 615.78.08, 2026-12-01: the poll thread
+            // polled the lost device for 2 s without fault, then SIGSEGV at fault address
+            // 0xa0 in `libnvidia-glcore`, `get_fence_value`, in the second the panic arrived
+            // here]: the #1825 fault on this route, which `main`'s `gpu_poll::stop` never
+            // reaches. The logs are flushed above and the console is unbuffered; the kernel
+            // frees the rest. Elsewhere `exit` stays: Windows ends the other threads before
+            // any DLL detaches (gpu_poll.rs), and macOS keeps its usual exit. A real
+            // loss reaches here by the same gate (wgpu's loss callback logs Bevy's line before
+            // any panic); the smoke scenario covers the test aid's route, which logs it itself.
+            // Outside Android, a loss with no panic takes `render_error` below (#2934): it sends
+            // `AppExit`, so `main` returns and stops the poll thread (`gpu_poll::stop`) first.
+            #[cfg(target_os = "linux")]
+            // SAFETY: libc's `_exit` ends the process at once with status 1; nothing after it runs.
+            unsafe {
+                libc::_exit(1)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             std::process::exit(1);
         }
     }));
 }
 
-/// The crash report of a lost device that no panic followed ([`render_error`]): the same
-/// message as the panic hook's, so both group together.
-fn write_lost_report(what: &str) {
+/// A fatal GPU error with no preceding panic. Keep the loss grouped with the panic hook's reports.
+fn write_gpu_report(message: &str, detail: &str) {
     let place = PLACE.try_lock().map(|p| p.clone()).unwrap_or_default();
-    let text = report_text("the graphics driver", &lost_message(what), "reported by wgpu", &place, COMMAND.get().map_or("", |s| s.as_str()), run_log_path(), "none: no panic followed the loss");
+    let text = report_text("the graphics driver", message, "reported by wgpu", &place, COMMAND.get().map_or("", |s| s.as_str()), run_log_path(), detail);
     let Some(dir) = LOG_DIR.get() else { return };
     let when = stamp(now_secs());
     let path = dir.join(format!("crash-{when}-{}.txt", std::process::id()));
@@ -976,6 +1051,44 @@ pub fn report_start(mut commands: Commands) {
 /// GPU validation errors let through before the game stops after all.
 const VALIDATION_ERRORS_LET_THROUGH: u32 = 20;
 
+/// [design] Android must return to the launcher before Bevy drops the renderer (#8258).
+/// Share the panic hook's gate. Only the winner calls engineStopped.
+#[cfg(any(target_os = "android", test))]
+fn android_gpu_reason(ty: &bevy::render::error_handler::ErrorType, ending: &std::sync::atomic::AtomicBool) -> Option<&'static str> {
+    use bevy::render::error_handler::ErrorType;
+    let reason = match ty {
+        ErrorType::DeviceLost => DEVICE_LOST_TEXT,
+        ErrorType::OutOfMemory => GPU_MEMORY_TEXT,
+        _ => return None,
+    };
+    (!ending.swap(true, std::sync::atomic::Ordering::SeqCst)).then_some(reason)
+}
+
+#[cfg(target_os = "android")]
+fn stop_android_gpu(reason: &str) -> ! {
+    crate::events_log::flush();
+    flush_logs();
+    // GameActivity.engineStopped posts the launcher intent, finish and killProcess to
+    // the UI thread. [design] Give it one second, then end only :game if JNI or the
+    // UI thread stalled. Never return through the dead device's destructors.
+    let fallback = || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        // SAFETY: Android's _exit ends this process without running exit handlers.
+        unsafe { libc::_exit(1) }
+    };
+    let _ = std::thread::Builder::new().spawn(fallback);
+    crate::android::stopped(reason);
+    fallback()
+}
+
+const GPU_MEMORY_TEXT: &str = "The graphics card ran out of memory, so NVForever has to close. Lower the graphics settings (resolution, shadows, draw distances) and close other programs that use the graphics card.";
+
+fn report_device_loss(description: &str) {
+    let what = device_lost().unwrap_or_else(|| description.to_owned());
+    crate::rtgi_volume::entry::lost::device_lost();
+    write_gpu_report(&lost_message(&what), "none: no panic followed the loss");
+}
+
 /// What the game does on a GPU error. Bevy's own choice is to close the game on any;
 /// the images made from files are checked before they reach the GPU
 /// (nvf_assets::texture::checked_image), so a validation error left is most likely one
@@ -994,16 +1107,41 @@ fn render_error(error: &bevy::render::error_handler::RenderError, main: &mut Wor
         }
     }
     error!("render: {:?} GPU error, the game stops: {}", error.ty, error.description);
+    #[cfg(target_os = "android")]
+    if let Some(reason) = android_gpu_reason(&error.ty, &LOST_ENDING) {
+        if matches!(error.ty, ErrorType::DeviceLost) {
+            report_device_loss(&error.description);
+        } else {
+            // Bevy supplies an empty description for OutOfMemory.
+            write_gpu_report("graphics device out of memory", "none: GPU allocation failed");
+        }
+        stop_android_gpu(reason);
+    }
+    // A racing panic owns the handoff. Don't let run_android send a second stop.
+    #[cfg(target_os = "android")]
+    if LOST_ENDING.load(Ordering::SeqCst) {
+        loop {
+            std::thread::park();
+        }
+    }
+    #[cfg(not(target_os = "android"))]
     if matches!(error.ty, ErrorType::OutOfMemory) {
         // The player must see why the game closes (#2754); none in unattended runs.
-        tell_player_at_start("The graphics card ran out of memory, so NVForever has to close. Lower the graphics settings (resolution, shadows, draw distances) and close other programs that use the graphics card.", false);
-    }
-    if matches!(error.ty, ErrorType::DeviceLost) && !LOST_ENDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        tell_player_at_start(GPU_MEMORY_TEXT, false);
+    } else if matches!(error.ty, ErrorType::DeviceLost) && !LOST_ENDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         // No panic came first (#2934): the loss gets its crash report here, and the
         // player is told. Bevy asks again every frame until the game has stopped; once.
-        let what = device_lost().unwrap_or_else(|| error.description.clone());
-        write_lost_report(&what);
-        tell_player_at_start(DEVICE_LOST_TEXT, false);
+        // Then the run ends within a few seconds whatever the shutdown below waits for
+        // (#4926): the watchdog is armed once the report is on disk and before the message
+        // box, which holds the end only while the player reads it (lost_exit.rs).
+        crate::lost_exit::end_run(
+            || report_device_loss(&error.description),
+            crate::lost_exit::arm,
+            shows_player(false),
+            || tell_player_at_start(DEVICE_LOST_TEXT, false),
+            || {},
+            || crate::lost_exit::end_process(crate::lost_exit::NO_WATCHDOG),
+        );
     }
     main.write_message(AppExit::error());
     RenderErrorPolicy::StopRendering
@@ -1056,9 +1194,66 @@ pub fn report_exit(mut exit: MessageReader<AppExit>) {
     }
 }
 
+/// Ends the process without the C runtime's exit path on Linux (#1825): the NVIDIA driver's
+/// own exit handlers fault at shutdown (SIGSEGV in `libnvidia-glcore`, after every summary
+/// has been written), and on a handoff that is the old run's window left up, with its audio
+/// stream, while the player sees two windows and the sound stops (#3065) [hypothesis: the
+/// fault is in the driver's `atexit`/teardown, which `_exit(2)` skips; the module, fault
+/// address and frame offsets in #3065's and #1825's logs are the same]. Nothing is lost by
+/// skipping it: the kernel frees the process's memory, fds and GPU objects at once, and the
+/// summaries are on disk before this runs. `_exit` also skips the C runtime's flush of
+/// stdout and stderr: this crate writes no stdout, and its console lines and run log lines
+/// are queued (`log_queue.rs`) rather than written on the logging thread, so they are drained
+/// here by hand ([`flush_logs`], the events log through [`crate::events_log::flush`]) before
+/// the process ends. Every other target keeps the normal exit:
+/// Windows, where its driver, Streamline (dlss) and the exit watcher all tear down there,
+/// and Android and macOS, where `libc` is not a dependency.
+pub fn exit_now(exit: AppExit) -> ! {
+    let code = match exit {
+        AppExit::Success => 0,
+        AppExit::Error(n) => i32::from(n.get()),
+    };
+    // The summaries have been written; the events log's count is already in the run log
+    // when an `AppExit` went by (crash::report_exit), so this flush only closes it.
+    let _ = crate::events_log::flush();
+    // The run log and the console are queued `Lines` (log_queue.rs); their writer threads end
+    // with the process, so drain them here: `_exit` runs no destructor.
+    flush_logs();
+    // `libc` is a Linux-only dependency (`engine/nvforever/Cargo.toml`), so this branch is
+    // gated on Linux, not on `unix`: Android and macOS are unix too and would fail to build.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(target_os = "linux"))]
+    std::process::exit(code)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_gpu_exit_only_the_first_fatal_error_owns_the_handoff() {
+        use bevy::render::error_handler::ErrorType::*;
+        for (first, reason) in [(DeviceLost, DEVICE_LOST_TEXT), (OutOfMemory, GPU_MEMORY_TEXT)] {
+            let ending = std::sync::atomic::AtomicBool::new(false);
+            assert_eq!(android_gpu_reason(&Validation, &ending), None);
+            assert_eq!(android_gpu_reason(&Internal, &ending), None);
+            assert_eq!(android_gpu_reason(&first, &ending), Some(reason));
+            assert_eq!(android_gpu_reason(&DeviceLost, &ending), None);
+            assert_eq!(android_gpu_reason(&OutOfMemory, &ending), None);
+        }
+    }
+
+    #[test]
+    fn render_error_internal_still_requests_app_exit() {
+        use bevy::render::error_handler::{ErrorType, RenderError, RenderErrorPolicy};
+        let mut app = App::new();
+        let error = RenderError { ty: ErrorType::Internal, description: String::new(), source: None };
+        assert!(matches!(render_error(&error, app.world_mut(), &mut World::new()), RenderErrorPolicy::StopRendering));
+        assert_eq!(app.should_exit(), Some(AppExit::error()));
+    }
 
     #[test]
     fn a_native_crash_names_its_module_and_a_known_overlay() {

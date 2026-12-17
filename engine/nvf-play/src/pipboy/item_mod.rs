@@ -44,9 +44,8 @@ use crate::sim::SimState;
 use crate::ui_sounds::{UiEvent, UiMenu, UiSound};
 use bevy::prelude::*;
 use fnv_combat::data::{mod_flag, WeaponStats};
-use fnv_sim::forms::FormStore;
 use fnv_sim::inventory::Extra;
-use fnv_sim::FormId;
+use fnv_sim::{FormId, World};
 
 /// The list and its rows [documented: `IMM_ItemModList`, the template].
 const LIST: Rect = Rect { min: Vec2::new(-15.0, 75.0), max: Vec2::new(415.0, 543.0) };
@@ -222,7 +221,8 @@ pub struct Offer {
 /// The offer of the row of `item` whose units are at `at` with the mods `mods` (the
 /// equipped unit first when `equipped`): the mods on it and the carried mods that fit a
 /// slot not taken yet, by name. `None` for an item that is not a weapon with mod slots.
-pub fn offer(groups: &[(FormId, Extra, i32)], forms: &FormStore, w: &WeaponStats, item: FormId, at: Option<f32>, mods: u8, equipped: bool) -> Option<Offer> {
+pub fn offer(groups: &[(FormId, Extra, i32)], world: &World<'_>, w: &WeaponStats, item: FormId, at: Option<f32>, mods: u8, equipped: bool) -> Option<Offer> {
+    let forms = world.forms;
     if !w.mods.iter().any(|m| m.item.is_some() && mod_flag(m.slot) != 0) {
         return None;
     }
@@ -239,7 +239,7 @@ pub fn offer(groups: &[(FormId, Extra, i32)], forms: &FormStore, w: &WeaponStats
             (attached || count > 0).then(|| Choice {
                 item: id,
                 slot: m.slot,
-                name: crate::menu::model::display_name(forms, id),
+                name: crate::menu::model::display_name(world, id),
                 count,
                 icon: forms.item(id).and_then(|i| i.icon.clone()),
                 attached,
@@ -251,7 +251,7 @@ pub fn offer(groups: &[(FormId, Extra, i32)], forms: &FormStore, w: &WeaponStats
     Some(Offer {
         item,
         extra: mine.1,
-        name: crate::menu::model::modded_name(crate::menu::model::display_name(forms, item), mine.1.mods),
+        name: crate::menu::model::modded_name(crate::menu::model::display_name(world, item), mine.1.mods),
         icon: forms.item(item).and_then(|i| i.icon.clone()),
         choices,
     })
@@ -267,7 +267,7 @@ pub fn current(active: &ActiveMenu, sim: &SimState, combat: Option<&crate::comba
 fn offer_now(sim: &SimState, combat: Option<&crate::combat::Combat>, item: FormId, at: Option<f32>, mods: u8, equipped: bool) -> Option<Offer> {
     let w = combat?.forms.weapons.get(&item)?;
     let groups: Vec<(FormId, Extra, i32)> = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map(|i| i.groups().collect()).unwrap_or_default();
-    offer(&groups, sim.forms, w, item, at, mods, equipped)
+    offer(&groups, &sim.world, w, item, at, mods, equipped)
 }
 
 /// A mod's effect in words, from its effect and value A as `WeaponStats::modded` uses
@@ -292,6 +292,25 @@ pub fn effect_text(effect: Option<&str>, a: f32) -> Option<String> {
         "Regenerate Ammo (seconds)" => format!("Recharge time + {} s", n(a)),
         _ => return None,
     })
+}
+
+/// True when `InventoryMenu` defines a non-vanilla `_PCButton_X` binding pointing to a
+/// custom tile, so `KeyX` must flow to `tiles::inventory_menu::feed` instead of opening
+/// the built-in `ItemModMenu` [design]. Returns `false` on unmodded vanilla
+/// (`_PCButton_X` absent or `"IM_ModButton"`).
+pub(crate) fn has_mod_pc_button_x(ui: &fnv_ui::Ui) -> bool {
+    let Some(menu) = ui.find_tile("InventoryMenu") else {
+        return false;
+    };
+    let Some(target) = ui.get_string("InventoryMenu/_PCButton_X") else {
+        return false;
+    };
+    let target = target.trim();
+    if target.is_empty() || target.eq_ignore_ascii_case("IM_ModButton") {
+        return false;
+    }
+    ui.resolve(menu, &fnv_ui::expr::Src::Named(target.to_string())).is_some_and(|t| t != menu)
+        || ui.find_tile(&format!("InventoryMenu/{target}")).is_some()
 }
 
 /// The keys of the mod menu and X on the ITEMS page; X on an item that is not a weapon
@@ -332,7 +351,11 @@ pub fn keys(
         return;
     }
     let shift = keys.any_pressed([ShiftLeft, ShiftRight]);
-    if keys.just_pressed(KeyX) && !shift && !menu.is_open() {
+    if keys.just_pressed(KeyX)
+        && !shift
+        && !menu.is_open()
+        && !script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| has_mod_pc_button_x(&rt.game.ui_tree))
+    {
         steps.push((ModInput::Open, None, true));
     }
     if menu.is_open() {
@@ -647,13 +670,14 @@ mod tests {
     const SIGHT: FormId = FormId(0x202);
     const SILENCER: FormId = FormId(0x203);
 
-    fn store() -> FormStore {
-        let mut f = FormStore::default();
+    /// A world over the pistol and its mods (leaked: a test's world lives as long).
+    fn store() -> fnv_sim::World<'static> {
+        let mut f = fnv_sim::forms::FormStore::default();
         for (id, kind, name) in [(GUN, ItemKind::Weapon, "10mm Pistol"), (MAGS, ItemKind::ItemMod, "10mm Pistol Extended Mags"), (SIGHT, ItemKind::ItemMod, "10mm Pistol Laser Sight"), (SILENCER, ItemKind::ItemMod, "10mm Pistol Silencer")] {
             let it = Item { kind, value: Some(10), money: None, weight: Some(1.0), slots: None, projectile: None, health: None, non_playable: false, cant_drop: false, armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false, thrown: false, quest_item: false, icon: Some(format!("{name}.dds")), placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None };
             f.bases.insert(id, BaseForm { id, sig: *b"WEAP", edid: None, name: Some(name.into()), script: None, prompt: None, voice_filter: false, data: BaseData::Item(it) });
         }
-        f
+        fnv_sim::World::new(Box::leak(Box::new(f)), Box::leak(Box::default()), fnv_sim::SimConfig::default())
     }
 
     fn pistol() -> WeaponStats {
@@ -684,7 +708,7 @@ mod tests {
         assert_eq!(offer(&bare, &forms, &WeaponStats::default(), GUN, Some(1.0), 0, true), None);
     }
 
-    /// The menu's two hints (#1896): "Modify [Enter]" over "Exit [E]", the Mod hint dim on the
+    /// The menu's two hints (#1896): "Mod Enter)" over "Exit E)", the Mod hint dim on the
     /// weapon's own row and bright on a mod; with a controller A and B.
     #[test]
     fn the_menu_shows_its_mod_and_exit_hints() {
@@ -693,13 +717,13 @@ mod tests {
         let groups = vec![(GUN, on, 1), (MAGS, Extra::default(), 1)];
         let mut s = Session { offer: offer(&groups, &forms, &pistol(), GUN, Some(1.0), 0, true).unwrap(), first: 0, selected: 0 };
         let shown = |s: &Session| menu_hints(s).iter().map(|h| (h.text(), h.dim)).collect::<Vec<_>>();
-        assert_eq!(shown(&s), [("Modify [Enter]".to_string(), true), ("Exit [E]".to_string(), false)]);
+        assert_eq!(shown(&s), [("Mod Enter)".to_string(), true), ("Exit E)".to_string(), false)]);
         s.selected = 1;
-        assert_eq!(shown(&s), [("Modify [Enter]".to_string(), false), ("Exit [E]".to_string(), false)]);
+        assert_eq!(shown(&s), [("Mod Enter)".to_string(), false), ("Exit E)".to_string(), false)]);
         crate::pad::set_labels(crate::pad::Labels::Xbox);
         let keys: Vec<String> = menu_hints(&s).iter().map(|h| h.key.clone()).collect();
         crate::pad::set_labels(crate::pad::Labels::Keys);
-        assert_eq!(keys, ["[A]", "[B]"]);
+        assert_eq!(keys, ["A)", "B)"]);
     }
 
     #[test]
@@ -784,5 +808,39 @@ mod tests {
         assert_eq!(resolve(Some(1), ModInput::Click(1)), ModInput::Use);
         assert_eq!(resolve(Some(0), ModInput::Click(0)), ModInput::Hover(0));
         assert_eq!(resolve(None, ModInput::Down), ModInput::Down);
+    }
+
+    #[test]
+    fn has_mod_pc_button_x_yields_for_custom_tile_and_keeps_vanilla() {
+        use fnv_ui::{MemSource, Ui};
+        let mut vanilla = Ui::new();
+        let src = MemSource::default().with("inv.xml", r#"<menu name="InventoryMenu"><_PCButton_X>IM_ModButton</_PCButton_X><hotrect name="IM_ModButton"/></menu>"#);
+        vanilla.load_menu(&src, "inv.xml").unwrap();
+        vanilla.update();
+        assert!(!has_mod_pc_button_x(&vanilla), "vanilla IM_ModButton must not yield");
+
+        let mut custom = Ui::new();
+        let custom_src = MemSource::default().with("inv.xml", r#"<menu name="InventoryMenu"><_PCButton_X> CustomTrigger </_PCButton_X><hotrect name="CustomTrigger"/></menu>"#);
+        custom.load_menu(&custom_src, "inv.xml").unwrap();
+        custom.update();
+        assert!(has_mod_pc_button_x(&custom), "custom _PCButton_X target must yield KeyX");
+
+        let mut nested = Ui::new();
+        let nested_src = MemSource::default().with(
+            "inv.xml",
+            r#"<menu name="InventoryMenu"><_PCButton_X>CustomTrigger</_PCButton_X><rect name="GLOW_BRANCH"><rect name="CustomContainer"><hotrect name="CustomTrigger"/></rect></rect></menu>"#,
+        );
+        nested.load_menu(&nested_src, "inv.xml").unwrap();
+        nested.update();
+        assert!(has_mod_pc_button_x(&nested), "nested descendant custom tile must resolve and yield KeyX");
+
+        let mut other_menu = Ui::new();
+        let other_src = MemSource::default()
+            .with("inv.xml", r#"<menu name="InventoryMenu"><_PCButton_X>OtherMenuTrigger</_PCButton_X></menu>"#)
+            .with("other.xml", r#"<menu name="StatsMenu"><hotrect name="OtherMenuTrigger"/></menu>"#);
+        other_menu.load_menu(&other_src, "inv.xml").unwrap();
+        other_menu.load_menu(&other_src, "other.xml").unwrap();
+        other_menu.update();
+        assert!(!has_mod_pc_button_x(&other_menu), "tile in another menu must not match InventoryMenu/_PCButton_X");
     }
 }

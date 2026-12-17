@@ -58,6 +58,9 @@ pub struct GapsState {
     /// and 0 in the next; on reads 1 at once].
     pub pipboy_light: bool,
     pub light_off_at: Option<f64>,
+    /// What a script's TogglePipBoyLight asked of the engine's light since the engine last
+    /// took it ([`Game::sync_pipboy_light`], #7045).
+    pub pipboy_light_asked: Option<bool>,
     /// SetRefName's names, by reference; GetName does not read them [observed: gaps4].
     pub ref_names: HashMap<FormId, String>,
     /// SetActorGravityMult's multipliers.
@@ -283,7 +286,8 @@ impl Game<'_> {
         for f in hs {
             let args = if gained { vec![XVal::Ref(perk.0), XVal::Num(f64::from(before)), XVal::Num(f64::from(after))] } else { vec![XVal::Ref(perk.0)] };
             if let Err(error) = self.run_function(&f, None, args, None, RunCtx::default()) {
-                self.handler_failed("JohnnyGuitar perk handler".into(), error);
+                let kind = if gained { "JohnnyGuitar perk added handler" } else { "JohnnyGuitar perk removed handler" };
+                self.handler_failed(self.handler_unit(kind, &f), error);
             }
         }
     }
@@ -303,7 +307,7 @@ impl Game<'_> {
             }
             let args = vec![XVal::Num(f64::from(code)), XVal::Num(o), XVal::Num(n)];
             if let Err(error) = self.run_function(&f, None, args, None, RunCtx::default()) {
-                self.handler_failed("JohnnyGuitar actor value handler".into(), error);
+                self.handler_failed(self.handler_unit("JohnnyGuitar actor value handler", &f), error);
             }
         }
         self.gaps.av_telling = was;
@@ -321,7 +325,8 @@ impl Game<'_> {
             .collect();
         for f in hs {
             if let Err(error) = self.run_function(&f, None, vec![XVal::Ref(quest.0)], None, RunCtx::default()) {
-                self.handler_failed("JohnnyGuitar quest handler".into(), error);
+                let kind = if started { "JohnnyGuitar start quest handler" } else { "JohnnyGuitar stop quest handler" };
+                self.handler_failed(self.handler_unit(kind, &f), error);
             }
         }
     }
@@ -349,6 +354,26 @@ impl Game<'_> {
             self.gaps.light_off_at = None;
         }
         self.gaps.pipboy_light
+    }
+
+    /// The Pip-Boy light is one light: the engine's (its flashlight, which the player
+    /// switches and detection counts) and the one TogglePipBoyLight reads and switches
+    /// (#7045). The engine tells its state once a frame, after the scripts; it gets back
+    /// what a script asked since, if anything, to switch its light to. Otherwise a light
+    /// the player (or a load) switched becomes what scripts read, from their next run. A
+    /// script's off keeps its own timing (`GapsState::light_off_at`): the engine's light is
+    /// off at once, scripts read it off from the next frame, and the engine's word does not
+    /// cut that short.
+    pub fn sync_pipboy_light(&mut self, on: bool) -> Option<bool> {
+        if let Some(asked) = self.gaps.pipboy_light_asked.take() {
+            return Some(asked);
+        }
+        let shown = self.gaps.pipboy_light && self.gaps.light_off_at.is_none();
+        if shown != on {
+            self.gaps.pipboy_light = on;
+            self.gaps.light_off_at = None;
+        }
+        None
     }
 }
 
@@ -467,7 +492,7 @@ fn weapon_damage(g: &mut Game, actor: FormId, w: FormId, condition: Option<f32>,
     if let Some(c) = condition {
         if !g.tweaks.no_condition_damage_penalty {
             let threshold = if g.tweaks.no_condition_damage_buffer { 1.0 } else { f64::from(fnv_sim::inventory::CONDITION_DAMAGE_THRESHOLD) };
-            let penalty = f64::from(g.condition_damage_penalty());
+            let penalty = f64::from(g.jip_condition_damage_penalty());
             let factor = (1.0 - (threshold - f64::from(c).clamp(0.0, 1.0)).max(0.0) * penalty).max(0.0);
             damage *= factor;
         }
@@ -862,10 +887,20 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         }
         // ---- base forms ----
         // CREA DATA type; not a creature -1 [observed: gaps2, the street brahmin 1
-        // (Mutated Animal), Doc -1].
+        // (Mutated Animal), Doc -1]. Read from the Traits source as GetIsCreatureType
+        // reads it (#7380): a reference's, its leveled list's pick included
+        // (`Game::creature_type`); a base form's along its "Use Traits" templates. A
+        // leveled list named as a base form has no pick: -1 [hypothesis].
         "getcreaturetype" => {
-            let b = form(args, 0).or(subject).map(|f| base(g, f)).unwrap_or(FormId(0));
-            if g.data.sig(b) == Some(*b"CREA") { XVal::Num(json_num(g.data.record_field(b, "DATA", "type"))) } else { XVal::Num(-1.0) }
+            let t = form(args, 0).or(subject).and_then(|f| {
+                if g.world.placed.get(f).is_some() || g.world.peek(f).is_some() {
+                    g.creature_type(f)
+                } else {
+                    let src = g.data.base_template_source(f, |d| d.template_traits);
+                    g.data.actors.get(&src).filter(|d| &d.sig == b"CREA").and_then(|d| d.creature_type)
+                }
+            });
+            XVal::Num(t.map_or(-1.0, |t| t as f64))
         }
         // [observed: gaps4, the street brahmin's PNAM 00015833]
         "getbodypartdata" => {
@@ -892,10 +927,14 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             XVal::Num(form(args, 0).map(|f| base(g, f)).and_then(|b| g.destruction(b)).map_or(0, |d| d.stages.len()) as f64)
         }
         // ---- weapons ----
-        // ShowOff's index into DNAM flags1 [observed: gaps4, the 10mm pistol reads 0 on
-        // 0–5 and SetWeaponFlag 5 1 reads back 1; documented: WeaponHasFlag /
-        // SetWeaponFlag aliases GetWeaponHasFlag / SetWeaponHasFlag, calling reference
-        // weaponRefr or optional weapon baseForm].
+        // ShowOff's 32-bit index into WEAP DNAM flags: bits 0–7 are `DNAM/flags1`,
+        // bits 8–31 are `DNAM/flags2` (`k - 8`: e.g. 16 = Don't Use 3rd Person IS
+        // Animations, 20 = Scope has NightVision, 21 = Scope from Mod) [observed: gaps4,
+        // the 10mm pistol reads 0 on 0–5 and SetWeaponFlag 5 1 reads back 1; documented:
+        // WeaponHasFlag / SetWeaponFlag aliases GetWeaponHasFlag / SetWeaponHasFlag,
+        // calling reference weaponRefr or optional weapon baseForm; hypothesis: ShowOff
+        // WeaponHasFlag/SetWeaponFlag indices 8..=31 map consecutively to DNAM/flags2
+        // bits 0..=23; gaps4 live observation covers indices 0..=5].
         "weaponhasflag" | "getweaponhasflag" | "setweaponflag" | "setweaponhasflag" => {
             let set = matches!(name, "setweaponflag" | "setweaponhasflag");
             let resolve_weapon = |g: &Game, f: FormId| -> Option<FormId> {
@@ -912,20 +951,24 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 None => subject.and_then(|r| resolve_weapon(g, r).or_else(|| crate::functions::items::equipped_weapon(g, r))),
             };
             let Some(w) = w else { return Some(Ok(zero)) };
-            let flags = match crate::nvse::record_value(g, w, "DNAM", "flags1") {
-                Some(XVal::Num(x)) => x as u64,
-                _ => 0,
-            };
             let k = num(args, 0, -1.0);
             if !(0.0..32.0).contains(&k) {
                 return Some(Ok(zero));
             }
+            let k = k as u64;
+            let (field_name, bit) = if k < 8 { ("flags1", k) } else { ("flags2", k - 8) };
+            let flags = match crate::nvse::record_value(g, w, "DNAM", field_name) {
+                Some(XVal::Num(x)) => x as u64,
+                _ => 0,
+            };
             if !set {
-                return Some(Ok(yes(flags >> (k as u64) & 1 != 0)));
+                return Some(Ok(yes((flags >> bit) & 1 != 0)));
             }
-            let new = if num(args, 1, 0.0) != 0.0 { flags | 1 << (k as u64) } else { flags & !(1 << (k as u64)) };
-            g.field_overrides.insert((w, "DNAM/flags1".into()), XVal::Num(new as f64));
-            g.playable_overrides.remove(&w);
+            let new = if num(args, 1, 0.0) != 0.0 { flags | (1 << bit) } else { flags & !(1 << bit) };
+            g.field_overrides.insert((w, format!("DNAM/{field_name}")), XVal::Num(new as f64));
+            if k < 8 {
+                g.playable_overrides.remove(&w);
+            }
             zero
         }
         "getweaponsound" | "setweaponsound" => {
@@ -1061,6 +1104,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // (`tools/capture/nvse/catalogs/wave4d_extenders.json`, #3679):
         // `PROBE|w4d_06_player_setpersistent_0|p0=1,after0=0,after1=1`; no DLL or source
         // consulted]. The explicit override belongs to the save [design, #3705].
+        // Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+        // contested-rule: set-persistent [observed: w4d_06_player_setpersistent_0] [hypothesis: the save keeps the change; the return value 0]
         "setpersistent" => {
             if let Some(r) = subject {
                 g.set_record_flag_bits(r, fnv_sim::refs::FLAG_PERSISTENT, num(args, 0, 0.0) != 0.0);
@@ -1137,6 +1182,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let (Some(a), Some(item)) = (subject, form(args, 0)) else { return Some(Ok(zero)) };
             let n = g.world.item_count(a, item).unwrap_or(0).min(num(args, 1, 1.0).max(1.0) as i32);
             if n > 0 {
+                g.itr_before_weapon_stack_drop(a, item, n, fnv_sim::inventory::Pick::ANY);
                 if let Ok(made) = g.world.drop_item(a, item, n) {
                     g.emit(crate::trace::EventKind::ItemRemoved { from: a, item, count: n, silent: false });
                     for r in made {
@@ -1152,7 +1198,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         "setfullnamealt" => {
             let b = form(args, 1).or(subject).map(|f| base(g, f));
             if let Some(b) = b {
-                g.name_overrides.insert(b, text(args, 0));
+                g.set_name_override(b, text(args, 0));
             }
             zero
         }
@@ -1212,6 +1258,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // [observed: gaps2, ar_Null; 2026-11-25, FNV 1.4.0.525,
         // w6d8_13_teammate_count_vs_getteammates_on_death: c2=2 a2=2 deadA=1 tmA=0 c1=1 a1=1 plrTm=0 cPlr=0].
         "getteammates" => {
+            // The index makes the walk proportional to the teammates (`Game::teammates`).
+            g.extra.refresh_index();
             let t: Vec<XVal> = g.teammates().into_iter().map(|r| XVal::Ref(r.0)).collect();
             if t.is_empty() { zero } else { list(g, t) }
         }
@@ -1226,9 +1274,15 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let on = |r: &FormId| g.world.is_enabled(*r).unwrap_or(false);
             let actors: Vec<XVal> = match level {
                 0 => loaded_processing_actors(g).into_iter().filter(|r| on(r)).map(|r| XVal::Ref(r.0)).collect(),
+                // The placed actors from the index by type, in FormID order as a walk of
+                // every placed reference lists them [observed: 2026-12-12, the script
+                // profiler, 244 plugins: about 330 µs a call with the walks].
                 3 => {
                     let high = loaded_processing_actors(g);
-                    g.world.placed.refs.iter().filter(|(r, p)| matches!(&p.sig, b"ACHR" | b"ACRE") && !high.contains(r) && on(r)).map(|(r, _)| XVal::Ref(r.0)).collect()
+                    let placed = &g.world.placed.refs;
+                    let mut ids: Vec<FormId> = placed.of_sig(b"ACHR").iter().chain(placed.of_sig(b"ACRE")).copied().filter(|r| !high.contains(r) && on(r)).collect();
+                    ids.sort_unstable();
+                    ids.into_iter().map(|r| XVal::Ref(r.0)).collect()
                 }
                 _ => Vec::new(),
             };
@@ -1240,8 +1294,15 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         "getformrefs" => {
             let Some(b) = form(args, 0) else { return Some(Ok(zero)) };
             let loaded: Vec<FormId> = g.loaded_cells.iter().copied().collect();
-            let mut refs: Vec<FormId> = loaded.iter().flat_map(|&c| g.refs_in_cell(c, false)).filter(|&r| base(g, r) == b).collect();
-            refs.extend(g.world.placed.refs.iter().filter(|&(&r, p)| p.base == b && g.persistent(r)).map(|(&r, _)| r));
+            let mut refs: Vec<FormId> = loaded.iter().flat_map(|&c| g.refs_of_base_in_cell(c, b)).collect();
+            // The placed references of the base that are persistent: those the plugins
+            // mark, unless an override clears them, and those an override sets.
+            let marked: Vec<FormId> = g.persistent_placed_of_base(b).to_vec();
+            refs.extend(marked.into_iter().filter(|&r| g.persistent(r)));
+            refs.extend(g.other.persistent_overrides.iter().filter(|&(_, &on)| on).map(|(&r, _)| r).filter(|&r| g.world.placed.get(r).is_some_and(|p| p.base == b)));
+            if g.world.placed.get(FormId::PLAYER_REF).is_some_and(|p| p.base == b) && g.persistent(FormId::PLAYER_REF) {
+                refs.push(FormId::PLAYER_REF);
+            }
             refs.extend(g.other.persistent_overrides.keys().copied().filter(|&r| {
                 g.world.placed.get(r).is_none()
                     && g.world.peek(r).is_some_and(|s| s.base == b && !s.deleted())
@@ -1255,9 +1316,16 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // True for any active combat target of `a`, not only its primary target
         // [observed: 2026-11-25, FNV 1.4.0.525 + JIP LN 57.30,
         // w6d8p2_19_combat_multi_target_active: wB=1 wC=1 priB=1 priC=0 tgtSz=2].
+        // For `PLAYER_REF`, require actual combat rather than out-of-combat aiming or
+        // recent-hit reticle state [hypothesis: mirrors `player_in_combat()` for `t`].
         "isincombatwith" => yes(subject.zip(form(args, 0)).is_some_and(|(a, t)| {
-            g.combat_target_of(a) == Some(t)
-                || g.awareness.get(a).is_some_and(|x| x.state.in_combat() && x.targets.contains_key(&t))
+            if a == FormId::PLAYER_REF {
+                g.awareness.get(t).is_some_and(|x| x.hunts(FormId::PLAYER_REF))
+                    && g.present_in_loaded_space(t, g.space_of(FormId::PLAYER_REF))
+            } else {
+                g.combat_target_of(a) == Some(t)
+                    || g.awareness.get(a).is_some_and(|x| x.state.in_combat() && x.targets.contains_key(&t))
+            }
         })),
         "setactorgravitymult" => {
             if let Some(r) = subject {
@@ -1299,6 +1367,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // Actors currently following the calling reference (`Follow` / `Accompany` package)
         // [documented: GECK wiki GetFollowers; observed: gaps7, ar_Null when empty].
         "getfollowers" => {
+            // The index makes the walk proportional to the followers (`Game::followers_of`).
+            g.extra.refresh_index();
             let followers = subject.map(|leader| g.followers_of(leader)).unwrap_or_default();
             if followers.is_empty() {
                 zero
@@ -1364,6 +1434,19 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             }
             zero
         }
+        // `[ref.]GetRespawn [baseForm]` (5388 / 0x150C, built-in NVSE/xNVSE command):
+        // returns 1 only on a placed actor reference (`ref.GetRespawn`) whose actor base
+        // has the Respawn flag, and 0 for containers (both `CONT` Respawns and after
+        // `SetContainerRespawns 1`), base-form calls (`GetRespawn baseForm`), non-actor
+        // base forms (`MISC`/`WEAP`), or no target [observed: FalloutNV.exe 1.4.0.525,
+        // xNVSE 6.4.9, JIP LN 57.30, JohnnyGuitar 5.28, 2026-12-08, GSDocMitchellHouse,
+        // FalloutNV.esm only, isolated clean-room staging, committed probe
+        // `w4_p6850_get_respawn` in `tools/capture/nvse/catalogs/wave4_get_respawn.json`;
+        // unprobed edge cases: leveled/templated actor refs (`LVLN`/`LVLC`), live
+        // `SetActorBaseFlagsLow` overrides, placed non-actor refs, and `ref.GetRespawn arg`
+        // passed both a calling ref and an argument -> routed via `Game::respawns(subject)`
+        // when `subject` is present [hypothesis / design]].
+        "getrespawn" => yes(subject.is_some_and(|r| g.respawns(r))),
         // On the reference, not its base [observed: gaps8, Doc 0 then 1 then 0, the base
         // 0].
         "getinteractiondisabled" => yes(subject.is_some_and(|r| g.gaps.interaction_disabled.contains(&r))),
@@ -1606,8 +1689,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             if code == 57 {
                 forms.retain(|c| g.world.placed.world_of(*c).is_none() || g.loaded_cells.contains(c));
             }
-            let forms: Vec<FormId> = forms.into_iter().filter(|f| plugin.is_none_or(|p| f.0 >> 24 == p)).collect();
-            let forms = forms.into_iter().map(|f| XVal::Ref(f.0)).collect();
+            let forms = forms.into_iter().filter(|f| plugin.is_none_or(|p| f.0 >> 24 == p)).map(|f| XVal::Ref(f.0)).collect();
             list(g, forms)
         }
         // Carried weight over capacity, in percent [observed: gaps7, the player 46.50].
@@ -1836,15 +1918,22 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         }
         // [observed: gaps2, off at the start; on at once, off from the next frame;
         // observed: w6d13_09_menumode_active_menu_paused_button_and_pipboy_light,
-        // returns previous light state lgt(0,0,1,1)]
+        // returns previous light state lgt(0,0,1,1)]. An explicit on or off also switches
+        // the engine's light (`Game::sync_pipboy_light`, #7045).
         "togglepipboylight" => {
             let was = g.pipboy_light();
             match args.first() {
                 Some(XVal::Num(x)) if *x != 0.0 => {
                     g.gaps.pipboy_light = true;
                     g.gaps.light_off_at = None;
+                    g.gaps.pipboy_light_asked = Some(true);
                 }
-                Some(XVal::Num(_)) if g.gaps.pipboy_light && g.gaps.light_off_at.is_none() => g.gaps.light_off_at = Some(g.time),
+                Some(XVal::Num(_)) => {
+                    if g.gaps.pipboy_light && g.gaps.light_off_at.is_none() {
+                        g.gaps.light_off_at = Some(g.time);
+                    }
+                    g.gaps.pipboy_light_asked = Some(false);
+                }
                 _ => {}
             }
             yes(was)
@@ -1968,7 +2057,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let thief = subject.unwrap_or(FormId::PLAYER_REF);
             if let (Some(r), true, false) = (form(args, 0), thief == FormId::PLAYER_REF, num(args, 1, 0.0) != 0.0) {
                 let item = base(g, r);
-                g.player_stole(Some(r), None, item, 1);
+                g.send_stealing_alarm(r, item);
             }
             zero
         }
@@ -1980,14 +2069,17 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 None => XVal::Num(-2048.0),
             }
         }
-        // `[filter] [maxRange]`: the distance along the crosshair to what it meets (the engine's
-        // crosshair ray) [observed: gaps8, 93.84 on the save]; -1 for nothing there
-        // [documented: GetReticleRange, -1 when the point is invalid].
-        "getreticlerange" => {
-            let hit = g.senses.reticle.as_ref().and_then(|r| r.hit);
-            let max = num(args, 1, 0.0);
-            XVal::Num(hit.map_or(-1.0, |h| f64::from(h).min(if max > 0.0 { max } else { f64::MAX })))
-        }
+        // `[filter] [maxRange]`: distance from `PlayerREF`'s base position to the reticle
+        // target point [observed: 2026-12-09, FNV 1.4.0.525 (040020D0) + xNVSE 6.4.9 +
+        // JIP LN 57.30, committed probe `w6_reticle_range_miss_and_filter` in
+        // `tools/capture/nvse/catalogs/wave6_reticle_range.json`]. Omitted `maxRange`
+        // (`args.len() < 2`) returns `-1` on miss; explicit `maxRange` returns
+        // `dist(player_pos, ret.start + ret.dir * maxRange)` on miss/nonpositive
+        // (`0` -> `ret.start`, `-1` -> `ret.start - ret.dir`), and `filter` `8`/`19`
+        // skips actors (`CastKind::CameraClearance`) while `0`/`6` hit actors
+        // (`CastKind::World`). Unprobed filter codes via `CastKind::World` and headless
+        // fallback to `ret.hit` / `ret.start` remain [design].
+        "getreticlerange" => XVal::Num(reticle_range(g, args)),
         // An attack is on the way: the body's attack, follow-through or return action
         // [documented: IsAttacking; observed: gaps4, 0 standing; hypothesis: the actions].
         "isattacking" => {
@@ -2019,8 +2111,15 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // no such limit, so it answers 1 [design, owner 2026-11-08: TTW's start-up check
         // `GetIsLAA == 0` showed "4GB patch missing" (TTW4GBMissingMessage)].
         "getislaa" => XVal::Num(1.0),
-        // The open menu's code, 0 in game mode [observed: gaps3, 0].
-        "getactivemenumode" => XVal::Num(g.menu.or_else(|| g.menu_open(crate::game::menus::START).then_some(crate::game::menus::START)).map_or(0.0, f64::from)),
+        // The open menu's code, 0 in game mode [observed: gaps3, 0]. Includes open
+        // Dialogue (1009) and the closing menu during OnMenuClose dispatch [design].
+        "getactivemenumode" => XVal::Num(
+            g.menu
+                .or_else(|| g.dialogue.as_ref().map(|_| crate::game::menus::DIALOGUE))
+                .or(g.closing_menu)
+                .or_else(|| g.menu_open(crate::game::menus::START).then_some(crate::game::menus::START))
+                .map_or(0.0, f64::from),
+        ),
         // [observed: gaps3, 1]
         "getglobaltimemultiplier" => XVal::Num(g.ui.time_multiplier.unwrap_or(1.0)),
         // Activation-range object water, through the same effective ACTI/WNAM
@@ -2034,8 +2133,6 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 _ => XVal::Ref(0),
             }
         }
-        // Return 0 [observed: gaps4].
-        "stopsoundalt" => zero,
         // An unknown patch [observed: gaps2 and gaps4, 0 for both].
         "getoptionalpatch" | "setoptionalpatch" => zero,
         _ => return None,
@@ -2043,10 +2140,63 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
     Some(Ok(v))
 }
 
-/// Actors currently in the loaded cells (`GetActorsByProcessingLevel 0`): placed `ACHR`/`ACRE`
-/// whose current cell is in `loaded_cells` (including actors moved or walked into a loaded cell)
-/// and live created actors in `loaded_cells`, in FormID order. Unlike `Game::package_actors`,
-/// this excludes actors in unloaded cells that previously chose a package.
+fn ray_point(start: [f32; 3], dir: [f32; 3], d: f32) -> [f32; 3] {
+    [start[0] + dir[0] * d, start[1] + dir[1] * d, start[2] + dir[2] * d]
+}
+
+/// Evaluates `GetReticleRange [filter] [maxRange]` from `PlayerREF`'s base position
+/// [observed: `w6_reticle_range_miss_and_filter`; `tools/capture/nvse/catalogs/wave6_reticle_range.json`].
+/// Routing `8 | 19` through `CastKind::CameraClearance` and unprobed filter values through
+/// `CastKind::World`, plus headless fallbacks when no physics caster or player position
+/// is present, are [design].
+fn reticle_range(g: &mut Game<'_>, args: &[XVal]) -> f64 {
+    let Some(ret) = g.senses.reticle else {
+        return -1.0;
+    };
+    let origin = g.ref_pos_rot(FormId::PLAYER_REF).map_or(ret.start, |(p, _)| p);
+    let filter = num(args, 0, 0.0) as i64;
+    let kind = match filter {
+        8 | 19 => crate::ray::CastKind::CameraClearance,
+        _ => crate::ray::CastKind::World,
+    };
+    let pt = if args.len() < 2 {
+        if matches!(filter, 8 | 19) && crate::ray::has_caster() {
+            let to = ray_point(ret.start, ret.dir, crate::functions::senses::RETICLE_REACH);
+            match crate::ray::cast_hit(ret.start, to, kind) {
+                Some(h) => h.point,
+                None => return -1.0,
+            }
+        } else {
+            match ret.hit {
+                Some(d) => ray_point(ret.start, ret.dir, d),
+                None => return -1.0,
+            }
+        }
+    } else {
+        let raw_max = num(args, 1, 0.0) as f32;
+        let max = if raw_max.is_finite() { raw_max } else { 0.0 };
+        let to = ray_point(ret.start, ret.dir, max);
+        if crate::ray::has_caster() {
+            if max == 0.0 {
+                ret.start
+            } else {
+                crate::ray::cast_hit(ret.start, to, kind).map_or(to, |h| h.point)
+            }
+        } else if max > 0.0 {
+            match ret.hit.filter(|&d| d <= max) {
+                Some(d) => ray_point(ret.start, ret.dir, d),
+                None => to,
+            }
+        } else {
+            to
+        }
+    };
+    let dx = f64::from(pt[0]) - f64::from(origin[0]);
+    let dy = f64::from(pt[1]) - f64::from(origin[1]);
+    let dz = f64::from(pt[2]) - f64::from(origin[2]);
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
 /// The record type of GetLoadedTypeArray's reference codes: 58 REFR … 64 PFLA
 /// [documented: Form Type IDs, docs/spec-notes/ext-forms.md appendix].
 fn ref_sig_of_code(code: i32) -> Option<[u8; 4]> {
@@ -2071,15 +2221,41 @@ fn ref_sig(g: &Game, r: FormId) -> Option<[u8; 4]> {
 /// The loaded references of record type `sig` for GetLoadedTypeArray: those in the loaded
 /// cells and the persistent ones anywhere, in form order, none deleted [hypothesis: as
 /// GetFormRefs counts them].
+///
+/// The persistent ones come from an index of the placed references by type
+/// ([`fnv_sim::refs::PlacedRefs::persistent_of_sig`]) plus the references SetPersistent
+/// changed, each then asked [`Game::persistent`] as before, so the list is the same as a
+/// walk of every placed reference gives. That walk was the cost: 4.5 to 7.3 ms a call on
+/// average, up to 48 ms [observed: 2026-12-12, the script profiler, 244 plugins,
+/// GetLoadedTypeArray from the start scripts of Securitrons On Alert (NS.esp
+/// SOAMainSCRIPT), SWEEP and others].
 fn loaded_refs_of(g: &Game, sig: [u8; 4]) -> Vec<FormId> {
     let mut refs: Vec<FormId> = g.loaded_cells.iter().flat_map(|&c| g.refs_in_cell(c, false)).collect();
-    refs.extend(g.world.placed.refs.iter().filter(|&(&r, p)| p.sig == sig && g.persistent(r) && !g.world.peek(r).is_some_and(|s| s.deleted())).map(|(&r, _)| r));
+    let placed = g.world.placed;
+    let of_sig = |r: &FormId| placed.refs.get(r).is_some_and(|p| p.sig == sig);
+    // Who can be persistent: the records that say so, the references SetPersistent
+    // changed (turned off they fail `persistent` below), and the player, whom
+    // `persistent` always counts; each must still be a placed reference of `sig`.
+    let candidates = placed.refs.persistent_of_sig(&sig).iter().copied()
+        .chain(g.other.persistent_overrides.keys().copied().filter(of_sig))
+        .chain(std::iter::once(FormId::PLAYER_REF).filter(of_sig));
+    refs.extend(candidates.filter(|&r| g.persistent(r) && !g.world.peek(r).is_some_and(|s| s.deleted())));
     refs.sort();
     refs.dedup();
     refs.retain(|&r| ref_sig(g, r) == Some(sig));
     refs
 }
 
+/// Actors currently in the loaded cells (`GetActorsByProcessingLevel 0`): placed `ACHR`/`ACRE`
+/// whose current cell is in `loaded_cells` (including actors moved or walked into a loaded cell)
+/// and live created actors in `loaded_cells`, in FormID order. Unlike `Game::package_actors`,
+/// this excludes actors in unloaded cells that previously chose a package.
+///
+/// The references with run-time state are taken from the world's index of them by cell
+/// (`World::changed_in_cell`, the one GetRefs reads), each checked against its own cell as
+/// before, instead of a walk of every reference that ever had state: the walk grew with
+/// the playthrough, about 330 µs a call [observed: 2026-12-12, the script profiler, 244
+/// plugins, GetActorsByProcessingLevel].
 fn loaded_processing_actors(g: &Game) -> std::collections::BTreeSet<FormId> {
     let mut out = std::collections::BTreeSet::new();
     if g.loaded_cells.is_empty() {
@@ -2088,6 +2264,7 @@ fn loaded_processing_actors(g: &Game) -> std::collections::BTreeSet<FormId> {
     let placed = g.world.placed;
     let forms = g.world.forms;
     let is_placed_actor = |r: FormId| placed.get(r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
+    let mut changed = Vec::new();
     for c in &g.loaded_cells {
         if let Some(refs) = placed.by_cell.get(c) {
             for &r in refs {
@@ -2096,8 +2273,10 @@ fn loaded_processing_actors(g: &Game) -> std::collections::BTreeSet<FormId> {
                 }
             }
         }
+        g.world.changed_in_cell(*c, &mut changed);
     }
-    for (r, s) in g.world.changed() {
+    for r in changed {
+        let Some(s) = g.world.peek(r) else { continue };
         if !s.cell.is_some_and(|c| g.loaded_cells.contains(&c)) {
             continue;
         }

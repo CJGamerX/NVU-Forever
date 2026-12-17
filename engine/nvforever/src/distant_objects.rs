@@ -688,6 +688,17 @@ impl CellState {
     }
 }
 
+impl DistantState {
+    /// Whether reference `form_id` in cell `grid` is currently drawn as a full model by
+    /// distant objects (`Choice::Full` and visible past half fade), so distant lights do not
+    /// stack a synthetic glow on top of the real glowing model.
+    pub(crate) fn is_full_drawn(&self, grid: Grid, form_id: u32) -> bool {
+        self.cells
+            .get(&grid)
+            .is_some_and(|c| c.level > 0.5 && c.plan.get(&form_id) == Some(&Choice::Full))
+    }
+}
+
 /// A distant cell whose references are being spawned (hidden until all are in).
 struct CellSpawn {
     entity: Entity,
@@ -2410,6 +2421,25 @@ mod tests {
         let near_cap = Budget { retained: FULL_TRIANGLE_BUDGET - 10_000, reserved: 0, fading: 0 };
         assert!(!admits(near_cap, 0, 80_000, FULL_TRIANGLE_BUDGET), "without credit: existing model would be dropped");
         assert!(admits(near_cap, 80_000, 80_000, FULL_TRIANGLE_BUDGET), "with credit: existing model is preserved");
+    }
+
+    /// `DistantState::is_full_drawn` reports true only for `Choice::Full` references whose
+    /// distant cell has faded past 0.5, so distant lights suppress synthetic glows only once
+    /// the real full model is visibly drawn.
+    #[test]
+    fn is_full_drawn_requires_choice_full_and_level_above_half() {
+        let mut st = DistantState::default();
+        let mut s = drawn_cell(0, None);
+        s.plan.insert(10, Choice::Full);
+        s.plan.insert(11, Choice::Lod);
+        s.level = 0.4;
+        st.cells.insert((4, 0), s);
+        assert!(!st.is_full_drawn((4, 0), 10), "under 0.5 fade level");
+        st.cells.get_mut(&(4, 0)).unwrap().level = 0.75;
+        assert!(st.is_full_drawn((4, 0), 10), "Choice::Full past 0.5");
+        assert!(!st.is_full_drawn((4, 0), 11), "Choice::Lod is not full-drawn");
+        assert!(!st.is_full_drawn((4, 0), 99), "missing ref");
+        assert!(!st.is_full_drawn((5, 0), 10), "missing cell");
     }
 
     /// The re-judge scan goes on where it stopped, in a stable order, so every cell is

@@ -1,5 +1,5 @@
 use crate::files::MAX_MANIFEST_BYTES;
-use crate::{read_bounded_file, validate_id, Manifest, MAX_COMPONENT_BYTES};
+use crate::{validate_id, Manifest, MAX_COMPONENT_BYTES};
 use anyhow::{ensure, Context, Result};
 use fnv_vfs::{
     anchored::{AnchoredDir, PackageIdentity},
@@ -8,8 +8,10 @@ use fnv_vfs::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-const DATA_MODS: &str = "NVForever/CodeMods";
+/// Where code mods installed as game files lie under `Data`.
+pub const DATA_MODS: &str = "NVForever/CodeMods";
 pub const DEFAULT_VISUAL_BUDGET_MS: f64 = 2.0;
 
 #[derive(Debug)]
@@ -128,6 +130,7 @@ pub struct DiscoveryOptions {
 pub struct Package {
     pub manifest: Manifest,
     folder: PathBuf,
+    identity: Arc<PackageIdentity>,
     vfs_component: Option<VfsComponent>,
 }
 
@@ -138,32 +141,120 @@ struct VfsComponent {
     root_identity: PackageIdentity,
 }
 
+/// The directory admitted by discovery, together with the original dev path.
+pub struct PinnedPackage {
+    requested: PathBuf,
+    folder: PathBuf,
+    identity: Arc<PackageIdentity>,
+}
+
+impl PinnedPackage {
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    pub fn reopen(&self) -> Result<Package> {
+        let folder = self.requested.canonicalize()?;
+        ensure!(folder == self.folder, "code-mod folder was retargeted after discovery");
+        Package::open_folder(folder, Some(self.identity.as_ref()))
+    }
+}
+
 impl Package {
     pub fn open(folder: &Path) -> Result<Self> {
+        Self::open_folder(folder.canonicalize()?, None)
+    }
+
+    pub fn pin(&self, requested: PathBuf) -> PinnedPackage {
+        PinnedPackage {
+            requested,
+            folder: self.folder.clone(),
+            identity: Arc::clone(&self.identity),
+        }
+    }
+
+    fn open_folder(folder: PathBuf, expected: Option<&PackageIdentity>) -> Result<Self> {
+        let anchor = AnchoredDir::open(&folder)?;
+        let identity = anchor.identity()?;
+        ensure!(
+            expected.is_none_or(|expected| *expected == identity),
+            "code-mod folder was replaced after discovery"
+        );
+        let (file, meta) = anchor.open_file(std::ffi::OsStr::new("codemod.toml"), true)?;
+        let bytes = crate::read_bounded_handle(file, meta, MAX_MANIFEST_BYTES)?;
         Ok(Self {
-            manifest: Manifest::read(folder)?,
-            folder: folder.to_path_buf(),
+            manifest: Manifest::parse(std::str::from_utf8(&bytes)?)?,
+            folder,
+            identity: Arc::new(identity),
             vfs_component: None,
         })
     }
 
+    fn anchor(&self) -> Result<AnchoredDir> {
+        let path = self
+            .vfs_component
+            .as_ref()
+            .map_or(&self.folder, |vfs| &vfs.root);
+        let anchor = AnchoredDir::open(path)?;
+        ensure!(
+            &anchor.identity()? == self.identity.as_ref(),
+            "code-mod folder was replaced after discovery"
+        );
+        Ok(anchor)
+    }
+
+    pub fn config_schema(&self) -> Result<crate::ConfigSchema> {
+        crate::ConfigSchema::read(&self.anchor()?)
+    }
+
+    pub fn ui_xml(&self) -> Result<Vec<crate::UiXml>> {
+        if !self.manifest.permissions.contains("ui") {
+            return Ok(Vec::new());
+        }
+        crate::ui_files::read(&self.anchor()?)
+    }
+
+    /// Read a package-confined asset under `assets/...` bounded to `max_bytes`.
+    pub fn read_asset(&self, relative: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        ensure!(
+            relative.starts_with("assets/") && !relative.contains([':', '\\']),
+            "asset path {relative:?} must be a relative path under assets/"
+        );
+        let anchor = self.anchor()?;
+        let (file, meta) = anchor.open_relative_file(Path::new(relative))?;
+        Ok(crate::read_bounded_handle(file, meta, max_bytes)?)
+    }
+
+    /// Canonical root directory of this package (for confined sub-asset resolution).
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
     pub fn bytes(&self) -> Result<Vec<u8>> {
+        ensure!(
+            self.manifest.runtime == crate::Runtime::Wasm,
+            "script-host packages use the bundled component"
+        );
         if let Some(component) = &self.vfs_component {
             anyhow::bail!(
                 "VFS component {} requires the discovery VFS",
                 component.path
             );
         }
-        let folder = self.folder.canonicalize()?;
-        let path = folder.join(&self.manifest.component).canonicalize()?;
-        ensure!(
-            path.starts_with(&folder),
-            "component resolves outside its code-mod folder"
-        );
-        Ok(read_bounded_file(&path, MAX_COMPONENT_BYTES)?)
+        let anchor = self.anchor()?;
+        let (file, meta) = anchor.open_relative_file(Path::new(&self.manifest.component))?;
+        Ok(crate::read_bounded_handle(file, meta, MAX_COMPONENT_BYTES)?)
+    }
+
+    pub(crate) fn scripts(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        read_script_files(&self.anchor()?, &self.manifest)
     }
 
     pub(crate) fn read_bytes(&self, vfs: Option<&Vfs>) -> Result<Vec<u8>> {
+        ensure!(
+            self.manifest.runtime == crate::Runtime::Wasm,
+            "script-host packages use the bundled component"
+        );
         if let Some(component) = &self.vfs_component {
             let vfs = vfs.context("missing discovery VFS")?;
             let anchor = AnchoredDir::open(&component.root)?;
@@ -182,22 +273,102 @@ impl Package {
         }
         self.bytes()
     }
+
+    /// Compute a deterministic SHA-256 digest over `codemod.toml` and the
+    /// sorted payload files (`.wasm` component or script sources) for co-op
+    /// lobby manifest handshakes.
+    pub fn package_digest(&self, vfs: Option<&Vfs>) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"nvf-codemod-pkg-v1\0");
+        let anchor = self.anchor()?;
+        let (file, meta) = anchor.open_file(std::ffi::OsStr::new("codemod.toml"), true)?;
+        let manifest_bytes = crate::read_bounded_handle(file, meta, MAX_MANIFEST_BYTES)?;
+        hasher.update(b"codemod.toml\0");
+        hasher.update((manifest_bytes.len() as u64).to_le_bytes());
+        hasher.update(&manifest_bytes);
+
+        match self.manifest.runtime {
+            crate::Runtime::Wasm => {
+                let wasm_bytes = self.read_bytes(vfs)?;
+                hasher.update(self.manifest.component.as_bytes());
+                hasher.update(b"\0");
+                hasher.update((wasm_bytes.len() as u64).to_le_bytes());
+                hasher.update(&wasm_bytes);
+            }
+            crate::Runtime::ScriptHost | crate::Runtime::Luau => {
+                let mut scripts = self.scripts()?;
+                scripts.sort_by(|a, b| a.0.cmp(&b.0));
+                for (path, bytes) in scripts {
+                    hasher.update(path.as_bytes());
+                    hasher.update(b"\0");
+                    hasher.update((bytes.len() as u64).to_le_bytes());
+                    hasher.update(&bytes);
+                }
+            }
+        }
+        Ok(hasher.finalize().into())
+    }
+
+    /// Lowercase 64-character hex encoding of [`Self::package_digest`].
+    pub fn package_digest_hex(&self, vfs: Option<&Vfs>) -> Result<String> {
+        let digest = self.package_digest(vfs)?;
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        Ok(out)
+    }
+}
+
+/// Read only the declared script files, in manifest order, from the package anchor.
+pub fn read_script_files(
+    root: &AnchoredDir,
+    manifest: &Manifest,
+) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut remaining = crate::MAX_TOTAL_SCRIPT_BYTES;
+    manifest
+        .scripts
+        .iter()
+        .map(|path| {
+            let (file, metadata) = root
+                .open_relative_file(Path::new(path))
+                .with_context(|| format!("open script {path:?}"))?;
+            let bytes =
+                crate::read_bounded_handle(file, metadata, remaining.min(crate::MAX_SCRIPT_BYTES))
+                    .with_context(|| format!("read script {path:?}"))?;
+            std::str::from_utf8(&bytes)
+                .with_context(|| format!("script {path:?} must be UTF-8"))?;
+            remaining -= bytes.len();
+            Ok((path.clone(), bytes))
+        })
+        .collect()
 }
 
 #[derive(Debug, Default)]
 pub struct Discovery {
+    dev_id: Option<String>,
     pub packages: BTreeMap<String, Package>,
     pub diagnostics: Vec<String>,
+    pub(crate) home: Option<PathBuf>,
 }
 
 pub fn discover(home: &Path, vfs: Option<&Vfs>, options: &DiscoveryOptions) -> Result<Discovery> {
-    let mut found = Discovery::default();
+    discover_with_home(Some(home), vfs, options)
+}
+
+pub fn discover_with_home(
+    home: Option<&Path>,
+    vfs: Option<&Vfs>,
+    options: &DiscoveryOptions,
+) -> Result<Discovery> {
+    let mut found = Discovery {
+        home: home.map(Path::to_path_buf),
+        ..Default::default()
+    };
     if options.no_codemods {
-        return Ok(found);
-    }
-    if let Some(folder) = &options.dev_override {
-        let package = Package::open(folder)?;
-        found.packages.insert(package.manifest.id.clone(), package);
         return Ok(found);
     }
     if let Some(vfs) = vfs {
@@ -224,6 +395,7 @@ pub fn discover(home: &Path, vfs: Option<&Vfs>, options: &DiscoveryOptions) -> R
                             root_identity: anchor.identity()?,
                         }),
                         folder,
+                        identity: Arc::new(anchor.identity()?),
                         manifest,
                     })
                 })();
@@ -231,8 +403,20 @@ pub fn discover(home: &Path, vfs: Option<&Vfs>, options: &DiscoveryOptions) -> R
             }
         }
     }
-    let dir = home.join("codemods");
-    match std::fs::read_dir(&dir) {
+    if let Some(dir) = home.map(|home| home.join("codemods")) {
+        discover_home(&dir, &mut found)?;
+    }
+    if let Some(folder) = &options.dev_override {
+        let package = Package::open(folder).context("development package")?;
+        let id = package.manifest.id.clone();
+        found.packages.insert(id.clone(), package);
+        found.dev_id = Some(id);
+    }
+    Ok(found)
+}
+
+fn discover_home(dir: &Path, found: &mut Discovery) -> Result<()> {
+    match std::fs::read_dir(dir) {
         Ok(entries) => {
             let mut entries = entries.collect::<std::io::Result<Vec<_>>>()?;
             entries.sort_by_key(|entry| entry.file_name());
@@ -254,10 +438,14 @@ pub fn discover(home: &Path, vfs: Option<&Vfs>, options: &DiscoveryOptions) -> R
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| dir.display().to_string()),
     }
-    Ok(found)
+    Ok(())
 }
 
 impl Discovery {
+    pub fn dev_id(&self) -> Option<&str> {
+        self.dev_id.as_deref()
+    }
+
     fn insert(&mut self, id: &str, result: Result<Package>) {
         let message = match result {
             Ok(package) => {
@@ -319,7 +507,14 @@ pub fn resolve(
         if options.no_codemods || !settings.enabled {
             plan.disabled
                 .insert(id.clone(), "code mods are disabled".into());
-        } else if options.dev_override.is_some() || settings.mods.get(id) == Some(&true) {
+        } else if discovery.dev_id() == Some(id) || settings.mods.get(id) == Some(&true) {
+            let package = &discovery.packages[id];
+            if package.manifest.runtime.is_script() {
+                if let Err(error) = package.scripts() {
+                    plan.disabled.insert(id.clone(), format!("{error:#}"));
+                    continue;
+                }
+            }
             pending.insert(id.as_str());
         } else {
             plan.disabled.insert(
@@ -335,19 +530,31 @@ pub fn resolve(
     }
     while !pending.is_empty() {
         let invalid = pending.iter().find_map(|&id| {
-            discovery.packages[id]
-                .manifest
-                .load
-                .requires
+            let manifest = &discovery.packages[id].manifest;
+            if let Some(hit) = manifest.load.requires.iter().find_map(|r| {
+                let reason = match discovery.packages.get(&r.id) {
+                    None => "missing",
+                    Some(p) if !r.version.matches(&p.manifest.version) => "incompatible",
+                    _ if plan.disabled.contains_key(&r.id) => "disabled",
+                    _ => return None,
+                };
+                Some((id, format!("{reason} requirement {} {}", r.id, r.version)))
+            }) {
+                return Some(hit);
+            }
+            manifest
+                .dependencies
                 .iter()
-                .find_map(|r| {
-                    let reason = match discovery.packages.get(&r.id) {
+                .filter(|(_, spec)| !spec.is_optional())
+                .find_map(|(dep_id, spec)| {
+                    let req = spec.version();
+                    let reason = match discovery.packages.get(dep_id) {
                         None => "missing",
-                        Some(p) if !r.version.matches(&p.manifest.version) => "incompatible",
-                        _ if plan.disabled.contains_key(&r.id) => "disabled",
+                        Some(p) if !req.matches(&p.manifest.version) => "incompatible",
+                        _ if plan.disabled.contains_key(dep_id) => "disabled",
                         _ => return None,
                     };
-                    Some((id, format!("{reason} requirement {} {}", r.id, r.version)))
+                    Some((id, format!("{reason} dependency {dep_id} {req}")))
                 })
         });
         if let Some((id, reason)) = invalid {
@@ -357,11 +564,32 @@ pub fn resolve(
         }
 
         let dependencies = |id: &str| {
-            let load = &discovery.packages[id].manifest.load;
-            load.requires
+            let manifest = &discovery.packages[id].manifest;
+            let load = &manifest.load;
+            let required_and_after = load
+                .requires
                 .iter()
                 .map(|r| r.id.as_str())
                 .chain(load.after.iter().map(String::as_str))
+                .chain(
+                    manifest
+                        .dependencies
+                        .iter()
+                        .filter(|(_, spec)| !spec.is_optional())
+                        .map(|(dep_id, _)| dep_id.as_str()),
+                );
+            let satisfied_optional = manifest
+                .dependencies
+                .iter()
+                .filter(|(dep_id, spec)| {
+                    spec.is_optional()
+                        && discovery
+                            .packages
+                            .get(dep_id.as_str())
+                            .is_some_and(|p| spec.version().matches(&p.manifest.version))
+                })
+                .map(|(dep_id, _)| dep_id.as_str());
+            required_and_after.chain(satisfied_optional)
         };
         let ready = pending
             .iter()

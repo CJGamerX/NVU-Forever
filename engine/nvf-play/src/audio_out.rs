@@ -95,7 +95,8 @@
 //!   stops. The stop is the playing's, never the cached sound's (its samples are shared
 //!   by every player of the file).
 //!
-//! Log lines: `audio output: opened <device> (<rate> Hz, <channels> ch)`, `audio output:
+//! Log lines: `audio output: opened <device> (<rate> Hz, <channels> ch, buffer <frames> frames, <ms> ms)`
+//! (`buffer the device's default` when rodio asked for none; #7598), `audio output:
 //! reopening (<why>)`, `audio output: no device (<why>); sound runs silent until one
 //! appears`, `audio output: the stream stopped N times in a row, each within 2 s of opening
 //! (last: <why>); audio is off until the default output device changes` (#5496), and at the end `audio output summary: opened N times, M reopens, X s mixed,
@@ -106,12 +107,35 @@
 //! turned down leaves to be heard; #1077), then `audio mix: pre peak P, N samples over
 //! full scale; post peak Q, M samples over full scale; K frames limited` (the mix bus's
 //! measurements, peaks to nine decimals: `pre` the summed mix before the limiter, `post`
-//! after it, K the stereo frames it played below unity gain). The stop counts are told
-//! by `crate::sfx`'s report (`sfx hard stops: …`).
+//! after it, K the stereo frames it played below unity gain), then `audio output: the
+//! device got X s, peak P` (what the taps handed the output devices, measured where it
+//! leaves the game, after the mute aid: `(muted: NVF_PLAY_TEST_MUTE)` and a peak of 0 with
+//! it), then `audio output glitches: N underruns, M late pulls` (#7598). The stop counts
+//! are told by `crate::sfx`'s report (`sfx hard stops: …`).
 //!
-//! Test aid (unattended runs only; no effect unless set):
-//! `NVF_PLAY_TEST_AUDIO_REOPEN=<seconds>[,...]` drops the device and opens the default
-//! one again at each time, as a switch of device would.
+//! **Output glitches** (#7598) [design]: an underrun the stream reports and a late pull
+//! of the device's tap (a gap between two pulls longer than the device's buffer lasts,
+//! [`LateWatch`]) are counted in [`Stats`]. The first of the run is warned of at once
+//! (`audio output: the device ran short of sound (…)`), then at most one warning every
+//! [`GLITCH_LOG_EVERY`] (5 min) counts those since the last (`audio output: N underruns,
+//! M late pulls in the last X s (…in all)`), and the exit summary gives the totals; so a
+//! player report's log and warning counts show them without flooding ([`GlitchLog`]).
+//! cpal 0.17 reports underruns from ALSA and JACK only, not WASAPI [observed: cpal 0.17.3
+//! source]: on Windows only the late pulls can show them. The buffer size is rodio's
+//! (about 50 ms, `DeviceSinkBuilder::from_device`) [observed: rodio 0.22.2 source]; it is
+//! left as it is until a report shows underruns.
+//!
+//! Test aids (no effect unless set):
+//! - `NVF_PLAY_TEST_AUDIO_REOPEN=<seconds>[,...]` drops the device and opens the default
+//!   one again at each time, as a switch of device would.
+//! - `NVF_PLAY_TEST_MUTE=1` ([`MUTE_AID`]; the smoke runner sets it for every game it starts,
+//!   `run --audible` leaves it out) [owner 2026-12-05: the tests start with the game muted]:
+//!   the device plays silence and nothing else changes. Every sound plays, ends and is
+//!   logged; the volumes, the mix bus's measurements and the summaries above are those of
+//!   the sound as heard (the device's tap measures each block, then hands the device
+//!   zeros); the device opens and reopens as ever. It drives nothing (one of
+//!   `crate::test_aid`'s measuring aids), so the run stays attended and a load's new run
+//!   keeps it. Log at the start: `test aid: muted (sound systems running): …`.
 
 use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -620,6 +644,19 @@ pub fn register_settings(app: &mut App) {
                 slider: None,
             },
         );
+        add_setting(
+            app,
+            Setting {
+                key: "sound-occlusion",
+                group: GROUP_SOUND,
+                label: "Sound occlusion",
+                note: "Sounds behind walls, floors and closed doors are quieter and duller, as if heard through them. Off: every sound is heard as if in plain view.",
+                switches: "--sound-occlusion",
+                get: |w| w.resource::<crate::sfx::SfxSettings>().occlusion,
+                set: |w, on| w.resource_mut::<crate::sfx::SfxSettings>().occlusion = on,
+                slider: None,
+            },
+        );
     }
     if app.world().contains_resource::<crate::voice::VoiceSettings>() {
         add_setting(
@@ -648,6 +685,8 @@ pub struct AudioOut {
     stats: Arc<Stats>,
     /// The mix bus the watcher's device (or drain) pulls.
     bus: Arc<Mutex<MixBus>>,
+    /// [`MUTE_AID`]: the devices are handed silence (for the report).
+    muted: bool,
 }
 
 impl AudioOut {
@@ -678,7 +717,14 @@ impl AudioOut {
         });
         let (tx, rx) = channel();
         let bus = Arc::new(Mutex::new(MixBus::new(source)));
-        (AudioOut { mixer, categories, watcher: tx, stats: Arc::new(Stats::default()), bus }, rx)
+        (AudioOut { mixer, categories, watcher: tx, stats: Arc::new(Stats::default()), bus, muted: false }, rx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_samples(&self, samples: usize) -> Vec<f32> {
+        let mut output = Vec::with_capacity(samples);
+        pull(&self.bus, &self.stats, samples, |sample| output.push(sample));
+        output
     }
 
     /// Takes `samples` (even) from the bus at once, as the drain does without a device:
@@ -719,8 +765,9 @@ enum Command {
 /// What the watcher does with an error from the open stream (#5496).
 #[derive(Debug, PartialEq, Eq)]
 enum StreamErrorAction {
-    /// Nothing: an underrun, which the device recovers from by itself.
-    Ignore,
+    /// Count it and keep the stream: an underrun, which the device recovers from by
+    /// itself (#7598: counted in [`Stats::underruns`], logged by [`GlitchLog`]).
+    Count,
     /// Say so once and keep the stream: the error is about the timing information only.
     /// cpal's ALSA backend reports a hardware timestamp that reads a hair before the
     /// stream's trigger timestamp ("get_htstamp ... was earlier than get_trigger_htstamp",
@@ -735,7 +782,7 @@ enum StreamErrorAction {
 fn stream_error_action(e: &rodio::cpal::StreamError) -> StreamErrorAction {
     use rodio::cpal::StreamError;
     match e {
-        StreamError::BufferUnderrun => StreamErrorAction::Ignore,
+        StreamError::BufferUnderrun => StreamErrorAction::Count,
         StreamError::BackendSpecific { err } if err.description.contains("get_trigger_htstamp") => StreamErrorAction::Warn,
         _ => StreamErrorAction::Reopen,
     }
@@ -780,6 +827,15 @@ struct Stats {
     post_peak: AtomicU32,
     post_over: AtomicU64,
     limited: AtomicU64,
+    /// What the taps handed the output devices ([`Tap`]): the samples and the loudest of
+    /// them (bits as the peaks above), after the mute aid.
+    handed: AtomicU64,
+    handed_peak: AtomicU32,
+    /// Underruns the open stream reported (`StreamError::BufferUnderrun`; #7598).
+    underruns: AtomicU64,
+    /// Late pulls: the device's tap waited longer than the device's buffer lasts between
+    /// two pulls ([`LateWatch`]; #7598).
+    late: AtomicU64,
 }
 
 impl Stats {
@@ -1116,7 +1172,7 @@ impl StopControl {
         self.0.stop.load(Ordering::Relaxed)
     }
 
-    fn set_speed(&self, speed: f32) {
+    pub(crate) fn set_speed(&self, speed: f32) {
         self.0.speed.store(speed.to_bits(), Ordering::Relaxed);
     }
 }
@@ -1228,6 +1284,50 @@ impl<S: Source> Source for DeclickSource<S> {
     }
 }
 
+/// Modulates a live or pending sound's volume and playback speed without
+/// restarting it. Updates `PlaybackSettings` (so pending-decode sounds and
+/// future `SoundSpeed` changes inherit the new pitch/volume) and, if an active
+/// `AudioSink` is already attached, applies the new volume/speed immediately
+/// (keeping `StopControl`'s declick fade speed synchronized).
+#[allow(clippy::too_many_arguments)]
+pub fn modulate_sound(
+    settings: &mut PlaybackSettings,
+    sink: Option<&mut AudioSink>,
+    control: Option<&StopControl>,
+    category: SoundCategory,
+    keeps_speed: bool,
+    global_volume: f32,
+    slow_speed: f32,
+    linear_volume: f32,
+    pitch: f32,
+) {
+    let clamped_vol = if linear_volume.is_finite() {
+        linear_volume.clamp(0.0, 4.0)
+    } else {
+        0.0
+    };
+    let clamped_pitch = if pitch.is_finite() {
+        pitch.clamp(0.1, 4.0)
+    } else {
+        1.0
+    };
+    settings.volume = Volume::Linear(clamped_vol);
+    settings.speed = clamped_pitch;
+    if let Some(sink) = sink {
+        let effective_vol = Some(clamped_vol * global_volume)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, 4.0);
+        let effective_speed =
+            (clamped_pitch * speed_factor(slow_speed, category, keeps_speed)).clamp(0.05, 8.0);
+        sink.set_volume(Volume::Linear(effective_vol));
+        sink.set_speed(effective_speed);
+        if let Some(c) = control {
+            c.set_speed(effective_speed);
+        }
+    }
+}
+
 /// Stops the sound `entity` plays, before its end, for `why` (module notes): a sound
 /// attached to the output and still playing fades out over [`DECLICK_FADE`] (counted as
 /// a declick; a paused one is resumed so its fade can play out) and is [`Retiring`] until
@@ -1274,13 +1374,20 @@ pub struct AudioOutPlugin;
 impl Plugin for AudioOutPlugin {
     fn build(&self, app: &mut App) {
         let volumes = SoundVolumes::default();
-        let (out, rx) = AudioOut::new(&volumes);
+        let (mut out, rx) = AudioOut::new(&volumes);
+        let muted = mutes(std::env::var(MUTE_AID).ok().as_deref());
+        out.muted = muted;
         let (shared, thread_tx, thread_stats) = (out.bus.clone(), out.watcher.clone(), out.stats.clone());
         if let Err(e) = std::thread::Builder::new()
             .name("audio output".into())
-            .spawn(move || watch(shared, rx, thread_tx, thread_stats))
+            .spawn(move || watch(shared, rx, thread_tx, thread_stats, muted))
         {
             warn!("audio output: no watcher thread ({e}); no sound");
+        }
+        if muted {
+            app.add_systems(Startup, || {
+                info!("test aid: muted (sound systems running): NVF_PLAY_TEST_MUTE gives the output device silence; every sound, volume and measurement is as heard")
+            });
         }
         app.insert_resource(out)
             .insert_resource(volumes)
@@ -1344,6 +1451,14 @@ impl AddAudioSource for App {
     }
 }
 
+/// [design] rodio 0.22.2 (source/repeat.rs) buffers the first pass for replay.
+/// A looping PcmDecoder wraps internally, so that pass would grow forever.
+/// A duration still cuts a finite clip out of the stream for rodio to repeat.
+fn needs_buffered_repeat(source: &dyn std::any::Any, settings: &PlaybackSettings) -> bool {
+    matches!(settings.mode, PlaybackMode::Loop)
+        && (settings.duration.is_some() || !source.downcast_ref::<crate::sfx::PcmSound>().is_some_and(crate::sfx::PcmSound::loops_in_decoder))
+}
+
 /// Starts every `AudioPlayer<T>` without a sink whose asset has loaded (as Bevy's
 /// `play_queued_audio_system`, plain sinks only).
 #[allow(clippy::type_complexity)]
@@ -1378,7 +1493,7 @@ fn play_queued<T: Decodable + Asset>(
         let control = StopControl::new(speed);
         // The whole sound, its repeat included, goes through the declick (a stop inside
         // the repeat would let the repeat start it again).
-        let looped = matches!(settings.mode, PlaybackMode::Loop);
+        let looped = needs_buffered_repeat(source, settings);
         match (settings.start_position, settings.duration, looped) {
             (Some(s), Some(d), true) => append_declicked(&sink, decoder.skip_duration(s).take_duration(d).repeat_infinite(), &control),
             (Some(s), None, true) => append_declicked(&sink, decoder.skip_duration(s).repeat_infinite(), &control),
@@ -1497,18 +1612,55 @@ fn cleanup_finished<T: Decodable + Asset>(
     }
 }
 
+/// Test aid `NVF_PLAY_TEST_MUTE=1` (module notes): the device plays silence, all else as heard.
+pub const MUTE_AID: &str = "NVF_PLAY_TEST_MUTE";
+
+/// Whether [`MUTE_AID`]'s value mutes the device: `1`. Any other value (`0`, as a smoke
+/// scenario that is to be heard sets it) or none leaves the sound on.
+fn mutes(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
 /// The device's view of the run-long mixer: never ends (silence when nothing plays), so
-/// the device mixer keeps it.
+/// the device mixer keeps it. Muted ([`MUTE_AID`]), it hands the device silence once the
+/// bus has measured each block, so the bus runs as for a device that is heard.
 struct Tap {
     shared: Arc<Mutex<MixBus>>,
     stats: Arc<Stats>,
+    muted: bool,
     buf: Vec<f32>,
     pos: usize,
+    late: LateWatch,
 }
 
 impl Tap {
-    fn new(shared: Arc<Mutex<MixBus>>, stats: Arc<Stats>) -> Tap {
-        Tap { shared, stats, buf: Vec::with_capacity(BLOCK), pos: 0 }
+    fn new(shared: Arc<Mutex<MixBus>>, stats: Arc<Stats>, muted: bool, buffer: Option<Duration>) -> Tap {
+        Tap { shared, stats, muted, buf: Vec::with_capacity(BLOCK), pos: 0, late: LateWatch::new(buffer) }
+    }
+}
+
+/// Late pulls of the device's tap (#7598) [design]: the device asks for sound while it
+/// still holds at most one buffer of it, so a gap between two pulls longer than the
+/// buffer lasts means it ran out in between [hypothesis: holds for a stream that fills
+/// its whole buffer, as cpal's WASAPI and ALSA streams do]. Counted where the backend
+/// reports no underruns of its own: cpal 0.17 reports them on ALSA and JACK only, not
+/// on WASAPI [observed: cpal 0.17.3 source, `StreamError::BufferUnderrun` sent only from
+/// `host/alsa` and `host/jack`]. A stream whose buffer size is not known is not watched.
+struct LateWatch {
+    limit: Option<Duration>,
+    last: Option<Instant>,
+}
+
+impl LateWatch {
+    fn new(limit: Option<Duration>) -> LateWatch {
+        LateWatch { limit, last: None }
+    }
+
+    /// A pull at `now`: whether it came late (the first pull after opening never does).
+    fn pull(&mut self, now: Instant) -> bool {
+        let late = matches!((self.limit, self.last), (Some(limit), Some(last)) if now.saturating_duration_since(last) > limit);
+        self.last = Some(now);
+        late
     }
 }
 
@@ -1518,7 +1670,15 @@ impl Iterator for Tap {
     fn next(&mut self) -> Option<rodio::Sample> {
         if self.pos == self.buf.len() {
             self.buf.clear();
-            pull(&self.shared, &self.stats, BLOCK, |s| self.buf.push(s));
+            let muted = self.muted;
+            if self.late.pull(Instant::now()) {
+                self.stats.late.fetch_add(1, Ordering::Relaxed);
+            }
+            pull(&self.shared, &self.stats, BLOCK, |s| self.buf.push(if muted { 0.0 } else { s }));
+            // What the device gets, measured where it leaves the game.
+            let peak = self.buf.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+            self.stats.handed.fetch_add(self.buf.len() as u64, Ordering::Relaxed);
+            self.stats.handed_peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
             self.pos = 0;
         }
         self.pos += 1;
@@ -1560,8 +1720,9 @@ fn device_name(device: &rodio::cpal::Device) -> String {
     device.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "an unnamed device".into())
 }
 
-/// Opens the default output device, else the first other one that opens, and taps the mixer.
-fn open(shared: &Arc<Mutex<MixBus>>, tx: &Sender<Command>, stats: &Arc<Stats>) -> Result<MixerDeviceSink, String> {
+/// Opens the default output device, else the first other one that opens, and taps the mixer
+/// (muted with [`MUTE_AID`]: [`Tap`]).
+fn open(shared: &Arc<Mutex<MixBus>>, tx: &Sender<Command>, stats: &Arc<Stats>, muted: bool) -> Result<MixerDeviceSink, String> {
     let host = rodio::cpal::default_host();
     let mut candidates: Vec<rodio::cpal::Device> = host.default_output_device().into_iter().collect();
     let default = candidates.first().and_then(|d| d.id().ok());
@@ -1572,10 +1733,13 @@ fn open(shared: &Arc<Mutex<MixBus>>, tx: &Sender<Command>, stats: &Arc<Stats>) -
     for device in candidates {
         let name = device_name(&device);
         let tx = tx.clone();
+        let counts = stats.clone();
         let mut warned = false;
         let opened = DeviceSinkBuilder::from_device(device).and_then(|b| {
             b.with_error_callback(move |e: rodio::cpal::StreamError| match stream_error_action(&e) {
-                StreamErrorAction::Ignore => {}
+                StreamErrorAction::Count => {
+                    counts.underruns.fetch_add(1, Ordering::Relaxed);
+                }
                 StreamErrorAction::Warn if warned => {}
                 StreamErrorAction::Warn => {
                     warned = true;
@@ -1591,8 +1755,13 @@ fn open(shared: &Arc<Mutex<MixBus>>, tx: &Sender<Command>, stats: &Arc<Stats>) -
             Ok(mut sink) => {
                 sink.log_on_drop(false);
                 let config = sink.config();
-                info!("audio output: opened {name} ({} Hz, {} ch)", config.sample_rate(), config.channel_count());
-                sink.mixer().add(Tap::new(shared.clone(), stats.clone()));
+                let buffer = match config.buffer_size() {
+                    rodio::cpal::BufferSize::Fixed(frames) => Some(*frames),
+                    rodio::cpal::BufferSize::Default => None,
+                };
+                let lasts = buffer.map(|f| Duration::from_secs_f64(f as f64 / config.sample_rate().get() as f64));
+                info!("audio output: opened {name} ({} Hz, {} ch, {})", config.sample_rate(), config.channel_count(), buffer_text(buffer, lasts));
+                sink.mixer().add(Tap::new(shared.clone(), stats.clone(), muted, lasts));
                 stats.opens.fetch_add(1, Ordering::Relaxed);
                 stats.frames_at_open.store(stats.frames.load(Ordering::Relaxed), Ordering::Relaxed);
                 return Ok(sink);
@@ -1605,8 +1774,54 @@ fn open(shared: &Arc<Mutex<MixBus>>, tx: &Sender<Command>, stats: &Arc<Stats>) -
     Err(first_err.unwrap_or_else(|| "no output device".into()))
 }
 
+/// The opened line's buffer size: frames asked for and how long they last.
+fn buffer_text(frames: Option<u32>, lasts: Option<Duration>) -> String {
+    match (frames, lasts) {
+        (Some(f), Some(d)) => format!("buffer {f} frames, {:.1} ms", d.as_secs_f64() * 1000.0),
+        _ => "buffer the device's default".into(),
+    }
+}
+
+/// How often at most a line counts the glitches since the last one (#7598) [design].
+const GLITCH_LOG_EVERY: Duration = Duration::from_secs(300);
+
+/// The rate-limited log of output glitches (#7598) [design]: the first underrun or late
+/// pull of the run gets a line at once; after it, one line every [`GLITCH_LOG_EVERY`] at
+/// most, and only when there were more; the exit summary gives the totals.
+#[derive(Default)]
+struct GlitchLog {
+    /// The totals (underruns, late pulls) the last line told.
+    told: (u64, u64),
+    last_line: Option<Instant>,
+}
+
+impl GlitchLog {
+    /// The line to log at `now` for the run's totals so far, if any.
+    fn line(&mut self, underruns: u64, late: u64, now: Instant) -> Option<String> {
+        if (underruns, late) == self.told {
+            return None;
+        }
+        let line = match self.last_line {
+            None => format!(
+                "audio output: the device ran short of sound ({underruns} underruns, {late} late pulls so far); a sound may have popped. Further ones are counted every {} s and at exit",
+                GLITCH_LOG_EVERY.as_secs()
+            ),
+            Some(last) if now.saturating_duration_since(last) >= GLITCH_LOG_EVERY => format!(
+                "audio output: {} underruns, {} late pulls in the last {:.0} s ({underruns} and {late} in all)",
+                underruns - self.told.0,
+                late - self.told.1,
+                now.saturating_duration_since(last).as_secs_f64()
+            ),
+            Some(_) => return None,
+        };
+        self.told = (underruns, late);
+        self.last_line = Some(now);
+        Some(line)
+    }
+}
+
 /// The watcher thread: owns the device, reopens it on a change, drains the mixer without one.
-fn watch(shared: Arc<Mutex<MixBus>>, rx: std::sync::mpsc::Receiver<Command>, tx: Sender<Command>, stats: Arc<Stats>) {
+fn watch(shared: Arc<Mutex<MixBus>>, rx: std::sync::mpsc::Receiver<Command>, tx: Sender<Command>, stats: Arc<Stats>, muted: bool) {
     let mut device: Option<MixerDeviceSink> = None;
     let mut last_default = default_id();
     let mut next_poll = Instant::now();
@@ -1615,6 +1830,7 @@ fn watch(shared: Arc<Mutex<MixBus>>, rx: std::sync::mpsc::Receiver<Command>, tx:
     let mut reason: Option<String> = Some(String::new());
     let mut opened_at = Instant::now();
     let mut streak = FailStreak::default();
+    let mut glitches = GlitchLog::default();
     loop {
         let wait = if device.is_some() { next_poll.saturating_duration_since(Instant::now()) } else { DRAIN_STEP };
         match rx.recv_timeout(wait) {
@@ -1649,6 +1865,9 @@ fn watch(shared: Arc<Mutex<MixBus>>, rx: std::sync::mpsc::Receiver<Command>, tx:
         }
         if now >= next_poll {
             next_poll = now + POLL;
+            if let Some(line) = glitches.line(stats.underruns.load(Ordering::Relaxed), stats.late.load(Ordering::Relaxed), now) {
+                warn!("{line}");
+            }
             let current = default_id();
             if current != last_default {
                 last_default = current;
@@ -1669,7 +1888,7 @@ fn watch(shared: Arc<Mutex<MixBus>>, rx: std::sync::mpsc::Receiver<Command>, tx:
         // The old stream goes first: one tap pulls the mixer at a time.
         device = None;
         last_drain = Instant::now();
-        match open(&shared, &tx, &stats) {
+        match open(&shared, &tx, &stats, muted) {
             Ok(d) => {
                 device = Some(d);
                 opened_at = Instant::now();
@@ -1723,11 +1942,44 @@ fn report(mut exit: MessageReader<AppExit>, out: Res<AudioOut>, volumes: Res<Sou
             "audio mix: pre peak {:.9}, {} samples over full scale; post peak {:.9}, {} samples over full scale; {} frames limited",
             m.pre_peak, m.pre_over, m.post_peak, m.post_over, m.limited
         );
+        let handed = s.handed.load(Ordering::Relaxed);
+        info!(
+            "audio output: the device got {:.1} s, peak {:.9}{}",
+            (handed / CHANNELS as u64) as f64 / RATE as f64,
+            f32::from_bits(s.handed_peak.load(Ordering::Relaxed)),
+            if out.muted { " (muted: NVF_PLAY_TEST_MUTE)" } else { "" }
+        );
+        info!(
+            "audio output glitches: {} underruns, {} late pulls",
+            s.underruns.load(Ordering::Relaxed),
+            s.late.load(Ordering::Relaxed)
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn self_looping_pcm_never_builds_a_replay_buffer() {
+        use super::{needs_buffered_repeat, Decodable, PlaybackSettings};
+        let finite = crate::sfx::PcmSound::from_samples(vec![0.25, -0.25], 1, 22050);
+        let looping = finite.with_controls(None, None, true);
+        let mut settings = PlaybackSettings::LOOP;
+        assert!(needs_buffered_repeat(&finite, &settings));
+        assert!(!needs_buffered_repeat(&looping, &settings));
+        let mut decoder = looping.decoder();
+        for _ in 0..100_000 {
+            assert_eq!(decoder.next(), Some(0.25));
+            assert_eq!(decoder.next(), Some(-0.25));
+        }
+        settings.start_position = Some(std::time::Duration::from_secs(1));
+        assert!(!needs_buffered_repeat(&looping, &settings));
+        settings.duration = Some(std::time::Duration::from_secs(2));
+        assert!(needs_buffered_repeat(&looping, &settings));
+        assert!(!needs_buffered_repeat(&finite, &PlaybackSettings::ONCE));
+    }
+
+
     #[test]
     fn a_timestamp_out_of_order_is_warned_not_reopened() {
         use super::{stream_error_action, StreamErrorAction};
@@ -1735,7 +1987,7 @@ mod tests {
         // The player's line, cpal 0.17.3's ALSA backend (#5496).
         let description = "get_htstamp `43676.678380145` was earlier than get_trigger_htstamp `43676.678544264`".to_string();
         assert_eq!(stream_error_action(&StreamError::BackendSpecific { err: BackendSpecificError { description } }), StreamErrorAction::Warn);
-        assert_eq!(stream_error_action(&StreamError::BufferUnderrun), StreamErrorAction::Ignore);
+        assert_eq!(stream_error_action(&StreamError::BufferUnderrun), StreamErrorAction::Count);
         assert_eq!(stream_error_action(&StreamError::DeviceNotAvailable), StreamErrorAction::Reopen);
         assert_eq!(stream_error_action(&StreamError::StreamInvalidated), StreamErrorAction::Reopen);
         let other = BackendSpecificError { description: "snd_pcm_writei failed".into() };
@@ -1761,6 +2013,56 @@ mod tests {
         }
         assert!(streak.failed(QUICK_FAIL + Duration::from_secs(1)));
         assert_eq!(streak.count, 1);
+    }
+
+    /// #7598: underruns and late pulls are counted, the first gets a line at once and the
+    /// rest at most one line every `GLITCH_LOG_EVERY`, only when there were more.
+    #[test]
+    fn glitches_are_logged_at_once_then_rate_limited() {
+        use super::{GlitchLog, GLITCH_LOG_EVERY};
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut log = GlitchLog::default();
+        assert_eq!(log.line(0, 0, t0), None, "no glitch, no line");
+        let first = log.line(1, 0, t0).expect("the first underrun is told at once");
+        assert!(first.contains("1 underruns, 0 late pulls so far"), "{first}");
+        // A burst of underruns within the interval: no line each.
+        for n in 2..1000 {
+            assert_eq!(log.line(n, 3, t0 + Duration::from_secs(n / 10)), None, "{n}: one line per interval at most");
+        }
+        let later = t0 + GLITCH_LOG_EVERY;
+        let line = log.line(1000, 3, later).expect("the interval's count is told");
+        assert!(line.contains("999 underruns, 3 late pulls in the last 300 s (1000 and 3 in all)"), "{line}");
+        // Nothing new: no line however long it has been.
+        assert_eq!(log.line(1000, 3, later + GLITCH_LOG_EVERY * 4), None);
+        assert!(log.line(1000, 4, later + GLITCH_LOG_EVERY * 4).is_some(), "a late pull alone is told too");
+    }
+
+    /// #7598: a pull later than the device's buffer lasts counts; the first pull after
+    /// opening and a stream of unknown buffer never do.
+    #[test]
+    fn a_pull_later_than_the_buffer_lasts_counts() {
+        use super::LateWatch;
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut w = LateWatch::new(Some(ms(46)));
+        assert!(!w.pull(t0), "the first pull");
+        assert!(!w.pull(t0 + ms(10)), "a device period");
+        assert!(!w.pull(t0 + ms(56)), "exactly the buffer");
+        assert!(w.pull(t0 + ms(103)), "47 ms: the buffer ran dry");
+        assert!(!w.pull(t0 + ms(110)));
+        let mut unknown = LateWatch::new(None);
+        assert!(!unknown.pull(t0));
+        assert!(!unknown.pull(t0 + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn the_opened_line_names_the_buffer() {
+        use super::buffer_text;
+        use std::time::Duration;
+        assert_eq!(buffer_text(Some(2048), Some(Duration::from_secs_f64(2048.0 / 44_100.0))), "buffer 2048 frames, 46.4 ms");
+        assert_eq!(buffer_text(None, None), "buffer the device's default");
     }
 
     use super::*;
@@ -1942,8 +2244,8 @@ mod tests {
         let shared = Arc::new(bus_of(&samples));
         let stats = Arc::new(Stats::default());
         // One device's tap takes a block, then it goes and another taps the same bus.
-        let first: Vec<f32> = Tap::new(shared.clone(), stats.clone()).take(BLOCK).collect();
-        let second: Vec<f32> = Tap::new(shared.clone(), stats.clone()).take(BLOCK).collect();
+        let first: Vec<f32> = Tap::new(shared.clone(), stats.clone(), false, None).take(BLOCK).collect();
+        let second: Vec<f32> = Tap::new(shared.clone(), stats.clone(), false, None).take(BLOCK).collect();
         // As one tap pulling the same mix all along: the limiter's delay and gain went on
         // from one tap to the next (its history kept), nothing lost or played twice.
         let (one, one_stats) = (bus_of(&samples), Stats::default());
@@ -1959,6 +2261,36 @@ mod tests {
         assert_eq!(m, one_stats.mix());
         assert!(m.limited > 0);
         assert_eq!(stats.frames.load(Ordering::Relaxed), (2 * BLOCK / CHANNELS as usize) as u64);
+    }
+
+    /// The mute aid ([`MUTE_AID`]): the device gets silence, and the bus measures the mix and
+    /// moves on as it does for a device that is heard, so a smoke run's sound lines (what
+    /// played, the meters, the peaks) are those of the sound as heard.
+    #[test]
+    fn a_muted_tap_gives_the_device_silence_and_measures_the_mix_as_heard() {
+        let samples = known_mix();
+        let tap = |muted| {
+            let stats = Arc::new(Stats::default());
+            let out: Vec<f32> = Tap::new(Arc::new(bus_of(&samples)), stats.clone(), muted, None).take(2 * BLOCK).collect();
+            (out, stats)
+        };
+        let (heard, heard_stats) = tap(false);
+        let (muted, muted_stats) = tap(true);
+        assert!(heard[2 * LIMIT_LOOKAHEAD..].iter().any(|&s| s != 0.0), "without the aid the mix reaches the device");
+        assert!(muted.iter().all(|&s| s == 0.0), "with it the device gets silence");
+        assert_eq!(muted_stats.mix(), heard_stats.mix(), "the measurements are the heard mix's");
+        assert!(muted_stats.mix().pre_peak > 1.0 && muted_stats.mix().limited > 0);
+        assert_eq!(muted_stats.frames.load(Ordering::Relaxed), heard_stats.frames.load(Ordering::Relaxed));
+        // The report's `the device got` line: the samples handed and their peak, the heard
+        // mix's without the aid, 0 with it.
+        let handed = |s: &Stats| (s.handed.load(Ordering::Relaxed), f32::from_bits(s.handed_peak.load(Ordering::Relaxed)));
+        let peak = heard.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+        assert_eq!(handed(&heard_stats), (2 * BLOCK as u64, peak));
+        assert!(peak > 0.5 && peak <= LIMIT_THRESHOLD);
+        assert_eq!(handed(&muted_stats), (2 * BLOCK as u64, 0.0));
+        // Only `1` mutes: a scenario that is to be heard sets `0`.
+        assert!(mutes(Some("1")) && mutes(Some(" 1 ")));
+        assert!(!mutes(None) && !mutes(Some("0")) && !mutes(Some("")));
     }
 
     /// `frames` through a fresh limiter starting at frame number `start`: what comes out,

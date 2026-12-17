@@ -34,7 +34,9 @@ fn hide_flag(a: &Args, i: usize) -> bool {
 
 /// `Container.AddItem item count [silent]`: leveled lists resolve as in Layer 4; OnAdd
 /// runs on the item's script [documented: GECK wiki AddItem, once per item in the count;
-/// here once per call, hypothesis].
+/// here once per call, hypothesis]. A `count` of `0` adds nothing and is a silent no-op
+/// [hypothesis: matching RemoveItem count 0, #1113]; negative counts still fail with
+/// `BadCount`.
 /// The condition AddItem gives a weapon or armour (see [`add_item`]).
 pub const ADDED_CONDITION: f32 = 0.999;
 
@@ -50,6 +52,9 @@ pub fn add_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 fn add_item_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let to = ctx.subject()?;
     let count = a.int(1)?;
+    if count == 0 {
+        return none();
+    }
     let silent = hide_flag(a, 2);
     for item in items(g, a.form(0)?) {
         // A weapon or armour given by AddItem comes at 99.9% of its health [observed: the
@@ -184,6 +189,21 @@ fn no_hand_out(g: &mut Game, to_player: bool, f: impl FnOnce(&mut Game) -> Resul
     r
 }
 
+/// The Tops trigger (SCPT 0x001287E2) returns the player's locker 0x00127D84
+/// with RemoveAllItems. Its typed companion returns can also target the player.
+/// On a guest, consume only a local check and leave every checkpoint locker alone,
+/// even on a repeat activation after the check is gone.
+fn guest_checkpoint_return(g: &mut Game, ctx: &Ctx, from: FormId) -> bool {
+    if !g.coop_guest {
+        return false;
+    }
+    if g.coop_checked.contains_key(&from) {
+        g.coop_check_out(from);
+        return true;
+    }
+    ctx.self_ref.and_then(|r| g.ref_script(r)).is_some_and(|s| g.coop_services().checkpoints.contains(&s))
+}
+
 fn remove_all_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let from = ctx.subject()?;
     let silent = hide_flag(a, 2);
@@ -191,6 +211,9 @@ fn remove_all_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
     let mut added = Vec::new();
     let stacks = match a.opt_form(0) {
         Some(to) => {
+            if to == FormId::PLAYER_REF && guest_checkpoint_return(g, ctx, from) {
+                return none();
+            }
             if to == FormId::PLAYER_REF && !g.coop_guest && g.coop_checkpoint_holds.remove(&from) {
                 g.coop_checkpoints.push((from, -1, None, true));
             }
@@ -239,6 +262,7 @@ pub fn equip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if g.world.equip_lock(actor, item) == Some(EquipLock::NoEquip) {
         g.world.lock_equip(actor, item, None).map_err(|e| e.to_string())?;
     }
+    g.itr_before_weapon_equip(actor, item, fnv_sim::inventory::Pick::ANY, true);
     let e = match g.world.equip_scripted(actor, item) {
         Ok(e) => e,
         // These scripted EquipItem refusals continue the calling script [observed 2026-11-25:
@@ -266,7 +290,7 @@ pub fn equip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     }
     // The actor's own OnActorEquip runs before the item counts as equipped, for an aid
     // item used up too (`Game::equip_events`).
-    g.ref_event(actor, event::ON_ACTOR_EQUIP, Some(Value::Ref(item.0)), Some(actor));
+    g.equip_events(actor, item, e.consumed);
     if e.consumed {
         // An aid item is consumed: it is used as from the inventory (Game::consume), with
         // potency and the addiction roll [documented: GECK wiki EquipItem, "the item is
@@ -277,8 +301,6 @@ pub fn equip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         if g.read_book(actor, item).is_none() {
             g.ingest(actor, item);
         }
-    } else {
-        g.item_event(actor, item, event::ON_EQUIP, Some(Value::Ref(actor.0)));
     }
     // A worn enchantment takes hold at once (`crate::abilities`).
     g.sync_actor_effects(actor);
@@ -317,8 +339,10 @@ pub fn unequip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     if was_equipped {
         g.dispatch_event("onactorunequip", vec![fnv_script::vm::XVal::Ref(actor.0), fnv_script::vm::XVal::Ref(item.0)], None);
     }
+    g.itr_before_weapon_unequip(actor, item);
     if g.world.unequip(actor, item).map_err(|e| e.to_string())? {
         g.item_block_only(actor, item, event::ON_UNEQUIP, Some(Value::Ref(actor.0)));
+        g.queue_code_mod_event(crate::code_mod::Event::Equip { actor, item, equipped: false });
     }
     if actor == FormId::PLAYER_REF {
         g.script_worn.remove(&item);
@@ -450,24 +474,51 @@ pub fn remove_all_typed_items(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value
     no_hand_out(g, to_player, |g| story_items(g, ctx, |g| remove_all_typed_items_now(g, ctx, a)))
 }
 
+/// Co-op: what a guest's game may not move. A checkpoint's typed hand-over is the guest's
+/// own and is held for it first ([`remove_all_typed_items_now`]); any other hand-over of
+/// the guest's items, and anything of the host's companions (the Tops' frisking trigger
+/// puts them into their own lockers, SCPT 0x001287E2), stays where it is: the containers
+/// and the companions are the host's [design: a guest's line never takes a guest's or a
+/// host companion's items into the host's containers]. A container giving things to the
+/// player outside a checkpoint is not refused.
+fn guest_hand_over_refused(g: &Game, from: FormId, to: Option<FormId>) -> bool {
+    g.coop_guest && to != Some(FormId::PLAYER_REF) && (from == FormId::PLAYER_REF || to.is_some())
+}
+
+/// Co-op: a guest's own line can run a casino's weapon check with the host elsewhere (the
+/// Tops greeter activates SCPT 0x001287E2). The guest holds its own weapons under
+/// the locker reference (`Game::coop_check_in`). Both typed and untyped returns
+/// use [`guest_checkpoint_return`] [observed: pair run n95o2, FalloutNV.esm].
+/// Only the host records checkpoints for the guests (`Game::coop_checkpoints`).
 fn remove_all_typed_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let from = ctx.subject()?;
     let to = a.opt_form(0);
     let code = a.num(3).map(|c| c as i32).unwrap_or(-1);
     let except_list = a.opt_form(4);
-    if code != 0 {
+    if g.coop_guest {
+        if let Some(container) = to.filter(|_| from == FormId::PLAYER_REF && code != 0) {
+            g.coop_check_in(container, code, except_list);
+            return none();
+        }
+        if to == Some(FormId::PLAYER_REF) && guest_checkpoint_return(g, ctx, from) {
+            return none();
+        }
+    } else if code != 0 {
         // Co-op: the player's things put away by type (a checkpoint's container) are put
         // away for the guests too.
-        if let Some(to) = to.filter(|_| from == FormId::PLAYER_REF && !g.coop_guest) {
+        if let Some(to) = to.filter(|_| from == FormId::PLAYER_REF) {
             g.coop_checkpoints.push((to, code, except_list, false));
             g.coop_checkpoint_holds.insert(to);
         }
         // The checkpoint giving the player's things back by type, as the Fort's gate does
         // (`<container>.RemoveAllTypedItems player 1 1`, SCPT 0x00164763): the
         // guests get theirs back too.
-        if to == Some(FormId::PLAYER_REF) && !g.coop_guest && g.coop_checkpoint_holds.remove(&from) {
+        if to == Some(FormId::PLAYER_REF) && g.coop_checkpoint_holds.remove(&from) {
             g.coop_checkpoints.push((from, -1, None, true));
         }
+    }
+    if guest_hand_over_refused(g, from, to) {
+        return none();
     }
     let except = except_list.map(|l| super::refs::list_members(g, l)).unwrap_or_default();
     let how = RemoveAll { to, retain: a.num_or(1, 0.0) != 0.0, silent: hide_flag(a, 2), code, except, quest_items: false, unplayable: false };
@@ -532,8 +583,15 @@ pub fn remove_all(g: &mut Game, from: FormId, how: &RemoveAll) -> Result<(), Str
 /// `container.AddItemHealthPercent item count health [hidden]`: AddItem with the items
 /// at that condition (a fraction, 0.85 for 85%) [documented: catalogue notes]. A
 /// leveled list resolves as AddItem, its items at the given condition rather than the
-/// list's own (`World::add_item_at_condition`).
+/// list's own (`World::add_item_at_condition`). A `count` of `0` adds nothing and is a
+/// silent no-op [hypothesis: matching RemoveItem count 0, #1113]; negative counts still
+/// fail with `BadCount`.
 pub fn add_item_health_percent(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    // Muted while co-op replays claimed stages, as [`add_item`] is: given live already
+    // (`crate::coop_joint`) [design].
+    if g.coop_replaying && ctx.subject() == Ok(FormId::PLAYER_REF) {
+        return none();
+    }
     story_items(g, ctx, |g| add_item_health_percent_now(g, ctx, a))
 }
 
@@ -541,6 +599,9 @@ fn add_item_health_percent_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Valu
     let to = ctx.subject()?;
     let item = a.form(0)?;
     let count = a.int(1)?;
+    if count == 0 {
+        return none();
+    }
     let health = a.num(2)?.clamp(0.0, 1.0) as f32;
     if g.world.forms.leveled(item).is_some() {
         let silent = hide_flag(a, 3);

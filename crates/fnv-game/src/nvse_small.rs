@@ -1,8 +1,8 @@
 //! The small extender plugins (#1020), CacheUI's last eight (#1013), Anh's last two on
 //! the game (#1015) and NX_GetQVEVFL (#1017): BookMenu, ButcherPete, ClimateControl,
 //! Command Extender, HotReload, Overcharge, PostalOut, TTW, Stewie's Tweaks, hNVSE and
-//! yUI [documented: each page in the wiki export; docs/spec-notes/ext-small.md]. None of
-//! these plugins is installed in the probe game, so nothing here is observed. What the
+//! yUI [documented: each page in the wiki export; docs/spec-notes/ext-small.md]. Project
+//! Nevada observations come from wave_pn_nvse_probes.json (2026-12-13). What the
 //! game does not model (a plugin's own configuration, the GECK, hot reload, a file
 //! written beside the game) returns the page's "nothing" value [decision, tagged at each
 //! arm]. Changes last for the session.
@@ -83,6 +83,36 @@ pub struct SmallState {
     pub tile_scripts: Vec<(String, XVal)>,
     pub frame_loops: Vec<FrameLoop>,
     pub typewriters: Vec<Typewriter>,
+    /// Session-only in-memory shims for `GetSmoothIronsightsValue` / `GSIV` and
+    /// `SetSmoothIronsightsValue` / `SSIV`, keyed by non-negative integer index.
+    /// `SetSmoothIronsightsValue` (`index value`) and alias `GSIV` (`index`) are
+    /// [observed: plain-text NVSE UDFs read directly as UTF-8 text — Animated Location
+    /// Discovery v1.7 (Nexus Mods `#94822`,
+    /// <https://www.nexusmods.com/newvegas/mods/94822>,
+    /// `NVSE\user_defined_functions\ALD\PlayAnim.gek`) and Animated Moments v1.3.3
+    /// (Nexus Mods `#92752`, <https://www.nexusmods.com/newvegas/mods/92752>,
+    /// `NVSE\user_defined_functions\AnimatedMoments\PlayAnim.gek`); plain-text `.gek`
+    /// UDFs only (no compiled `SCDA` opcode matching used, `command_opcodes.json`
+    /// unchanged, no script lines copied, and no plugin DLL or source was consulted)].
+    /// Symmetric `GetSmoothIronsightsValue` and `SSIV` (neither invoked in those UDFs)
+    /// are [hypothesis]. Session-only in-memory map, `0.0` default when unset, and
+    /// setter returning `1` (leaving unmodded sessions unchanged) are [design]
+    /// (NVForever's own session-only shim; #6753).
+    pub smooth_ironsights_values: HashMap<i32, f64>,
+    /// Session-only in-memory shims for New Vegas Reloaded settings
+    /// (`NVRGetSetting`, `NVRSetSetting`, `NVRSetSettingS`), keyed by lower-cased
+    /// `(section, key)`. All three names and their `section key [value]` arguments are
+    /// [observed: read from `SCTX` (script source text) of `Cartographer.esp` `SCPT`
+    /// `CRTNVRSwapper` (`0x0100A533`) in Cartographer v1.2.1 (Nexus Mods `#88451`,
+    /// <https://www.nexusmods.com/newvegas/mods/88451>) via
+    /// `fnvtool esm decode --schema schemas/fnv --edid CRTNVRSwapper Cartographer.esp`;
+    /// no script lines copied and New Vegas Reloaded's DLL and source were not
+    /// consulted]. Session-only in-memory storage, `0.0` / `""` defaults when unset,
+    /// and setters returning `1` (with `IsPluginInstalled "NewVegasReloaded"` and
+    /// `GetCommandOpcode` staying `0`) are [design] (NVForever's own fallback shim,
+    /// not claiming NVR parity; #6754).
+    pub nvr_float_settings: HashMap<(String, String), f64>,
+    pub nvr_string_settings: HashMap<(String, String), String>,
     /// SetFOVRatio's `current fov` and `strength`, for the engine's aiming field of view
     /// (follow-up: the engine does not read it yet).
     pub fov_ratio: Option<(f64, f64)>,
@@ -154,11 +184,15 @@ impl Game<'_> {
         for f in calls {
             self.small_run(&f);
         }
-        // SetTileScript: each frame while the trait is not zero [documented].
-        let scripts = self.small.tile_scripts.clone();
-        for (path, f) in scripts {
-            if self.ui_tree.get_float(&path).is_some_and(|v| v != 0.0) {
-                self.small_run(&f);
+        // SetTileScript: each frame while the trait is not zero [documented]. With no
+        // scripts there is nothing to read, so the copy taken to keep the two borrows
+        // apart is skipped.
+        if !self.small.tile_scripts.is_empty() {
+            let scripts = self.small.tile_scripts.clone();
+            for (path, f) in scripts {
+                if self.ui_tree.get_float(&path).is_some_and(|v| v != 0.0) {
+                    self.small_run(&f);
+                }
             }
         }
         self.typewriter_tick();
@@ -226,6 +260,13 @@ impl Game<'_> {
     /// or `None` when neither INI file is installed (`docs/spec-notes/yui-ini.md`).
     pub fn yui_config(&self) -> Option<crate::yui_ini::YuiConfig> {
         crate::ysi_filename::yui_config(self)
+    }
+
+    /// Whether yUI/ySI mod files (`NVSE\Plugins\yUI.ini`, `menus\ySI\ySI.ini`, or
+    /// `menus\ySI\ySI.xml`) are installed in Data (or explicitly configured via
+    /// [`Game::set_yui_config`]). Returns `false` in unmodded vanilla sessions [design].
+    pub fn yui_installed(&self) -> bool {
+        crate::ysi_filename::yui_installed(self)
     }
 
     /// Override the session's cached `yUI.ini` configuration (primarily for isolated tests).
@@ -422,7 +463,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         "getcamerafov" => {
             let first = num(args, 0, 0.0) != 0.0;
             let c = &g.ui.camera;
-            let set = if first { c.fov_set.1.or(c.settings_fov.1) } else { c.fov_set.0.or(c.settings_fov.0) };
+            let set = if first { c.fov_set.1.or(c.ini_fov.1).or(c.settings_fov.1) } else { c.fov_set.0.or(c.ini_fov.0).or(c.settings_fov.0) };
             match set {
                 Some(v) => XVal::Num(f64::from(v)),
                 None => {
@@ -542,17 +583,45 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // changes"]: nothing.
         "sandbox" => zero,
         // ---- BookMenu ----
-        // `[showTake] [book]` on a book reference: as `book.Activate player` [documented:
-        // ShowBookMenu, "behaves similarly to 'bookref.activate player'"; decision: the
-        // Take button is the engine's book screen's, which shows no such choice, and
-        // without a reference nothing opens].
+        // `[bookRef.]ShowBookMenu [showTake] [book]`: open standalone `BookMenu` (1026)
+        // [documented: GECK wiki ShowBookMenu, "behaves similarly to 'bookref.activate
+        // player'"; `schemas/script/functions.json` lists `calling_reference: bookReference`,
+        // `showTakeButton` (`0/1`), `book` (`baseform`), and `returns: void`].
+        // [design: returns `1.0` when `BookMenu` opens and `0.0` otherwise (rather than void);
+        // defaults `showTake` to `1` when a placed `BOOK` reference is resolved and `0` for a
+        // bare base form; and also accepts a `BOOK` form/reference passed directly in arg 0].
         "showbookmenu" => {
-            if let Some(b) = subject.filter(|&r| crate::functions::base_of(g, r).is_some()) {
-                if let Err(e) = crate::functions::console::call_words(g, Some(b), "Activate", &["PlayerREF".to_string()], "ShowBookMenu") {
-                    g.console_out.push(format!("Script error: ShowBookMenu: {e}"));
+            let resolve_book = |g: &Game, f: FormId| -> Option<(FormId, Option<FormId>)> {
+                if let Some(base) = crate::functions::base_of(g, f) {
+                    if g.data.sig(g.unclone(base)) == Some(*b"BOOK") {
+                        return Some((base, Some(f)));
+                    }
                 }
-            }
-            zero
+                if g.data.sig(g.unclone(f)) == Some(*b"BOOK") {
+                    return Some((f, None));
+                }
+                None
+            };
+            let (target, show_take) = if let Some(explicit) = form(args, 1).and_then(|f| resolve_book(g, f)) {
+                let reference = explicit.1.or_else(|| {
+                    subject.filter(|&r| {
+                        crate::functions::base_of(g, r).is_some_and(|b| g.unclone(b) == g.unclone(explicit.0))
+                    })
+                });
+                (Some((explicit.0, reference)), num(args, 0, if reference.is_some() { 1.0 } else { 0.0 }) != 0.0)
+            } else if let Some(from_subject) = subject.and_then(|r| resolve_book(g, r)) {
+                let default_take = if from_subject.1.is_some() { 1.0 } else { 0.0 };
+                (Some(from_subject), num(args, 0, default_take) != 0.0)
+            } else if let Some(from_arg0) = args.first().and_then(|v| match v {
+                XVal::Ref(r) if *r != 0 => resolve_book(g, FormId(*r)),
+                _ => None,
+            }) {
+                (Some(from_arg0), from_arg0.1.is_some())
+            } else {
+                (None, false)
+            };
+            let opened = target.is_some_and(|(book, reference)| g.show_book_menu(book, reference, show_take));
+            yes(opened)
         }
         // ---- ButcherPete (a Fallout 3 plugin) ----
         // [documented: GetButcherPeteVersion, "if the mod isn't installed it will simply
@@ -918,9 +987,139 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 })
             }
         }
+        // ---- Smooth-ironsights value shims ----
+        // `SetSmoothIronsightsValue` (`index value`) and alias `GSIV` (`index`) are
+        // [observed: plain-text NVSE UDFs read directly as UTF-8 text — Animated Location
+        // Discovery v1.7 (Nexus Mods `#94822`,
+        // <https://www.nexusmods.com/newvegas/mods/94822>,
+        // `NVSE\user_defined_functions\ALD\PlayAnim.gek`) and Animated Moments v1.3.3
+        // (Nexus Mods `#92752`, <https://www.nexusmods.com/newvegas/mods/92752>,
+        // `NVSE\user_defined_functions\AnimatedMoments\PlayAnim.gek`); plain-text `.gek`
+        // UDFs only (no compiled `SCDA` opcode matching used, `command_opcodes.json`
+        // unchanged, no script lines copied, and no plugin DLL or source was consulted)].
+        // Symmetric `GetSmoothIronsightsValue` and `SSIV` (neither invoked in those UDFs)
+        // are [hypothesis]. Session-only in-memory map, `0.0` default when unset, and
+        // setter returning `1` (leaving unmodded sessions unchanged) are [design]
+        // (NVForever's own session-only shim; #6753).
+        "getsmoothironsightsvalue" => {
+            let Some(idx) = smooth_ironsights_index(args) else {
+                return Some(Ok(zero));
+            };
+            XVal::Num(g.small.smooth_ironsights_values.get(&idx).copied().unwrap_or(0.0))
+        }
+        "setsmoothironsightsvalue" => {
+            let Some(idx) = smooth_ironsights_index(args) else {
+                return Some(Ok(zero));
+            };
+            let Some(val) = args.get(1).and_then(|v| v.num().ok()).filter(|x| x.is_finite()) else {
+                return Some(Ok(zero));
+            };
+            g.small.smooth_ironsights_values.insert(idx, val);
+            yes(true)
+        }
+        // ---- Project Nevada (`pn_nvse`) clean-room shims ----
+        // [observed] wpn_02 through wpn_05, docs/spec-notes/ext-small.md.
+        // Pass forms explicitly. Base-object dot calls failed in the live console.
+        "pn_getprojectileexplosion" => {
+            let proj = resolve_base_of_sig(g, form(args, 0), b"PROJ");
+            XVal::Ref(proj.and_then(|p| g.projectile_traits(p)).and_then(|t| t.explosion).map_or(0, |e| e.0))
+        }
+        "pn_getexplosiondamage" => {
+            let expl = resolve_base_of_sig(g, form(args, 0), b"EXPL");
+            XVal::Num(expl.and_then(|e| g.explosion_traits(e)).map_or(0.0, |t| f64::from(t.damage)))
+        }
+        "pn_getexplosionforce" => {
+            let expl = resolve_base_of_sig(g, form(args, 0), b"EXPL");
+            XVal::Num(expl.and_then(|e| g.explosion_traits(e)).map_or(0.0, |t| f64::from(t.force)))
+        }
+        "pn_setexplosionforce" => {
+            let expl = resolve_base_of_sig(g, form(args, 1), b"EXPL");
+            let val = args.first().and_then(|v| v.num().ok()).map(|x| x as f32).filter(|x| x.is_finite());
+            if let (Some(e), Some(x)) = (expl, val) {
+                g.field_overrides.insert((e, "DATA/force".into()), XVal::Num(f64::from(x)));
+            }
+            zero
+        }
+        "pn_listclear" => {
+            // [design] Guard non-FLST inputs. Caps crashed the original game in an earlier isolated run.
+            if let Some(l) = resolve_base_of_sig(g, form(args, 0), b"FLST") {
+                g.edited_list(l).clear();
+            }
+            zero
+        }
+        "pn_setconditiondamagepenalty" => {
+            if let Some(m) = args.first().and_then(|v| v.num().ok()).filter(|m| (0.0..=1.0).contains(m)) {
+                // [design] Apply the PN slope to gameplay while preserving JIP readback.
+                g.other.jip11.pn_condition_penalty = Some(m as f32);
+            }
+            zero
+        }
+        // ---- New Vegas Reloaded settings shims ----
+        // `NVRGetSetting`, `NVRSetSetting`, and `NVRSetSettingS` names and their
+        // `section key [value]` arguments are [observed: read from `SCTX` (script
+        // source text) of `Cartographer.esp` `SCPT` `CRTNVRSwapper` (`0x0100A533`) in
+        // Cartographer v1.2.1 (Nexus Mods `#88451`,
+        // <https://www.nexusmods.com/newvegas/mods/88451>) via
+        // `fnvtool esm decode --schema schemas/fnv --edid CRTNVRSwapper Cartographer.esp`;
+        // no script lines copied and New Vegas Reloaded's DLL and source were
+        // not consulted]. Session-only in-memory storage, `0.0` / `""` defaults when
+        // unset, and setters returning `1` (with `IsPluginInstalled "NewVegasReloaded"`
+        // and `GetCommandOpcode` staying `0`) are [design] (NVForever's own fallback
+        // shim, not claiming NVR parity; #6754).
+        "nvrgetsetting" => {
+            let section = text(args, 0).to_ascii_lowercase();
+            let key = text(args, 1).to_ascii_lowercase();
+            XVal::Num(g.small.nvr_float_settings.get(&(section, key)).copied().unwrap_or(0.0))
+        }
+        "nvrsetsetting" => {
+            let section = text(args, 0).to_ascii_lowercase();
+            let key = text(args, 1).to_ascii_lowercase();
+            if section.is_empty() || key.is_empty() {
+                zero
+            } else {
+                let Some(val) = args
+                    .get(2)
+                    .and_then(|v| v.num().ok())
+                    .filter(|x| x.is_finite())
+                else {
+                    return Some(Ok(zero));
+                };
+                g.small.nvr_float_settings.insert((section, key), val);
+                yes(true)
+            }
+        }
+        "nvrsetsettings" => {
+            let section = text(args, 0).to_ascii_lowercase();
+            let key = text(args, 1).to_ascii_lowercase();
+            if section.is_empty() || key.is_empty() {
+                zero
+            } else {
+                g.small.nvr_string_settings.insert((section, key), text(args, 2));
+                yes(true)
+            }
+        }
         _ => return None,
     };
     Some(Ok(v))
+}
+
+fn smooth_ironsights_index(args: &[XVal]) -> Option<i32> {
+    let x = args.first()?.num().ok()?;
+    if !x.is_finite() || x < 0.0 || x > f64::from(i32::MAX) {
+        return None;
+    }
+    Some(x as i32)
+}
+
+/// Resolve a form or placed/spawned reference to a base form (or `TempCloneForm` clone)
+/// whose record signature matches `sig`.
+fn resolve_base_of_sig(g: &Game, raw: Option<FormId>, sig: &[u8; 4]) -> Option<FormId> {
+    let f = raw?;
+    if g.data.sig(g.unclone(f)) == Some(*sig) {
+        return Some(f);
+    }
+    let base = crate::functions::base_of(g, f)?;
+    (g.data.sig(g.unclone(base)) == Some(*sig)).then_some(base)
 }
 
 /// A form in a decoded field: a number or a "0x…" string.

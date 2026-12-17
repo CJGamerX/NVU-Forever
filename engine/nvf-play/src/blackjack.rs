@@ -605,7 +605,7 @@ fn open(
     };
     let def = rt.game.data.casinos.get(&r.casino).cloned();
     let chip = fnv_game::casino::chip(&rt.game, r.casino);
-    let chip_name = chip.and_then(|c| sim.name(c).map(str::to_string)).unwrap_or_else(|| tr("chip").into());
+    let chip_name = chip.and_then(|c| sim.name(c).map(std::borrow::Cow::into_owned)).unwrap_or_else(|| tr("chip").into());
     let max_winnings = if r.max_winnings > 0 { r.max_winnings } else { def.as_ref().map_or(0, |d| d.max_winnings) };
     let now = time.elapsed_secs();
     let (opening, chips) = with_world(rt, &mut sim, |rt| {
@@ -637,6 +637,12 @@ fn open(
     let table_rules = Rules { min_bet: r.min_bet, max_bet: r.max_bet, payout: def.payout, stay_soft17: def.stay_soft17 };
     let mut table = Table::new(table_rules, def.decks, def.shuffle_share, rng);
     table.hold_dealer = shared;
+    // The player's Luck (casino-luck.md §6); a shared table's dealer deals for every
+    // seat, so it plays straight there.
+    if !shared {
+        table.luck_tilt = with_world(rt, &mut sim, |rt| fnv_game::casino::player_luck_tilt(&mut rt.game));
+    }
+    info!("blackjack: Luck tilt {:+.2} (casino-luck.md)", table.luck_tilt);
     table.stack(&std::mem::take(&mut aid.stack));
     let earnings = rt.game.player.casino_earnings.get(&r.casino).copied().unwrap_or(0);
     info!(
@@ -1205,7 +1211,8 @@ fn schedule(s: &mut Session, events: Vec<Event>, mut t: f32, stats: &mut Blackja
                 if net != 0 {
                     s.sounds.push((t, UiEvent::RoundOver { won: net > 0 }));
                 }
-                if level >= 4 {
+                // No Casino Bans: never banned at the max winnings [design: docs/design/tweaks.md].
+                if rules::bans_at_max(&rt.game.tweaks, s.earnings, s.max_winnings) {
                     stats.banned += 1;
                     info!("blackjack: the earnings reached {} at {}: banned", s.max_winnings, s.def.name);
                     s.banned_at = Some(t);

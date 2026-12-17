@@ -140,6 +140,10 @@ pub struct FosInspectReport {
     pub player_tag_skill_count: usize,
     pub player_av_parsed: bool,
     pub player_inventory_items: Option<usize>,
+    /// Why the player's inventory (and the perks after it) was not read, when it was not
+    /// (#6235).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_inventory_error: Option<String>,
 }
 
 /// Structured conversion summary emitted alongside the `.nvfsave`.
@@ -295,7 +299,7 @@ pub fn inspect_fos_with_cosave(
     };
     let active_quest = fos.active_quest().map(|id| format!("0x{id:08X}"));
 
-    let (player_has_place, player_has_special, player_tag_skill_count, player_av_parsed, player_inventory_items) =
+    let (player_has_place, player_has_special, player_tag_skill_count, player_av_parsed, player_inventory_items, player_inventory_error) =
         match fos.player() {
             Ok(p) => {
                 decoded_counts.insert("player_base_av_overrides".into(), p.base_av_overrides.len());
@@ -318,11 +322,12 @@ pub fn inspect_fos_with_cosave(
                     p.tag_skills.len(),
                     p.av_parsed,
                     p.inventory.as_ref().map(Vec::len),
+                    p.inventory_error.clone(),
                 )
             }
             Err(_) => {
                 *parse_errors.entry("player".into()).or_default() += 1;
-                (false, false, 0, false, None)
+                (false, false, 0, false, None, None)
             }
         };
 
@@ -344,6 +349,7 @@ pub fn inspect_fos_with_cosave(
         player_tag_skill_count,
         player_av_parsed,
         player_inventory_items,
+        player_inventory_error,
     }
 }
 
@@ -568,7 +574,7 @@ pub fn convert_fos_with_cosave(
                 if count == 0 {
                     continue;
                 }
-                match raw_form.ok_or("not in save form ID array").and_then(&map_id) {
+                match raw_form.ok_or("not in save form ID array").and_then(map_id) {
                     Ok(id) if matches!(data.sig(id).as_ref(), Some(b"NPC_") | Some(b"CREA")) => {
                         g.player.dead_count.insert(id, u32::from(count));
                         inc_ok("dead_counts");
@@ -656,7 +662,7 @@ pub fn convert_fos_with_cosave(
             inc_skip("created_ref", "32-byte header not understood");
             continue;
         };
-        let base_id = match cr.base.ok_or("not in save form ID array").and_then(&map_id) {
+        let base_id = match cr.base.ok_or("not in save form ID array").and_then(map_id) {
             Ok(id) => id,
             Err(why) => {
                 inc_skip("created_ref", why);
@@ -699,7 +705,7 @@ pub fn convert_fos_with_cosave(
             inc_skip("created_actor", "32-byte header not understood");
             continue;
         };
-        let base_id = match ca.base.ok_or("not in save form ID array").and_then(&map_id) {
+        let base_id = match ca.base.ok_or("not in save form ID array").and_then(map_id) {
             Ok(id) => id,
             Err(why) => {
                 inc_skip("created_actor", why);
@@ -862,7 +868,7 @@ pub fn convert_fos_with_cosave(
     // 6. Player identity, level, SPECIAL, tag skills, XP/Karma, inventory, and place.
     if !fos.header.player_name.is_empty() {
         g.player.name = Some(fos.header.player_name.clone());
-        g.name_overrides.insert(FormId(PLAYER_BASE), fos.header.player_name.clone());
+        g.set_name_override(FormId(PLAYER_BASE), fos.header.player_name.clone());
     }
     if fos.header.level >= 1 {
         g.player.level = Some(fos.header.level as i32);
@@ -876,7 +882,7 @@ pub fn convert_fos_with_cosave(
                 inc_ok("player_sex");
             }
             for raw_sp in &p.spells {
-                match raw_sp.ok_or("not in save form ID array").and_then(&map_id) {
+                match raw_sp.ok_or("not in save form ID array").and_then(map_id) {
                     Ok(sid) if data.sig(sid).as_ref() == Some(b"SPEL") => {
                         let list = &mut g.extra.entry(FormId::PLAYER_REF).or_default().spells;
                         if !list.contains(&sid) {
@@ -1020,7 +1026,7 @@ pub fn convert_fos_with_cosave(
                             *g.extra
                                 .entry(FormId::PLAYER_REF)
                                 .or_default()
-                                .actor_values
+                                .av_damage
                                 .entry(code_u16)
                                 .or_insert(0.0) += f64::from(val);
                             if code_u16 == RAD_LEVEL {
@@ -1070,7 +1076,7 @@ pub fn convert_fos_with_cosave(
             }
 
             for &(raw_fac, rank) in &p.factions {
-                match raw_fac.ok_or("not in save form ID array").and_then(&map_id) {
+                match raw_fac.ok_or("not in save form ID array").and_then(map_id) {
                     Ok(fid) if data.sig(fid).as_ref() == Some(b"FACT") => {
                         g.extra.entry(FormId::PLAYER_REF).or_default().factions.insert(fid, rank);
                         inc_ok("player_factions");
@@ -1081,7 +1087,7 @@ pub fn convert_fos_with_cosave(
             }
 
             for &raw_tm in &p.teammates {
-                match raw_tm.ok_or("not in save form ID array").and_then(&map_id) {
+                match raw_tm.ok_or("not in save form ID array").and_then(map_id) {
                     Ok(tid) if refs.get(tid).is_some() => {
                         g.extra.entry(tid).or_default().teammate = true;
                         inc_ok("player_teammates");
@@ -1133,7 +1139,7 @@ pub fn convert_fos_with_cosave(
                 if rank == 0 {
                     continue;
                 }
-                match raw_perk.ok_or("not in save form ID array").and_then(&map_id) {
+                match raw_perk.ok_or("not in save form ID array").and_then(map_id) {
                     Ok(pid) if data.perks.contains_key(&pid) || data.sig(pid).as_ref() == Some(b"PERK") => {
                         g.player.perks.insert(pid, rank);
                         inc_ok("player_perks");
@@ -1147,7 +1153,7 @@ pub fn convert_fos_with_cosave(
                 if rank == 0 {
                     continue;
                 }
-                match raw_perk.ok_or("not in save form ID array").and_then(&map_id) {
+                match raw_perk.ok_or("not in save form ID array").and_then(map_id) {
                     Ok(pid) if data.perks.contains_key(&pid) || data.sig(pid).as_ref() == Some(b"PERK") => {
                         g.player.teammate_perks.insert(pid);
                         inc_ok("player_teammate_perks");
@@ -1181,9 +1187,12 @@ pub fn convert_fos_with_cosave(
                         &mut inc_skip,
                     );
                 }
-                None => {
-                    inc_skip("player_inventory", "not read (missing player record or unmapped layout)");
-                }
+                None => match &p.inventory_error {
+                    // The reason reaches the import log line, so a player's report names the
+                    // byte layout that stopped the read (#6235).
+                    Some(why) => inc_skip("player_inventory", &format!("not read, inventory and perks not carried over: {why}")),
+                    None => inc_skip("player_inventory", "not read (missing player record or unmapped layout)"),
+                },
             }
 
             // Player timed active magic effects (ACHR tail; [observed: vanilla 1.4.0.525 A/B
@@ -1199,7 +1208,7 @@ pub fn convert_fos_with_cosave(
                 if ae.duration <= 0.0 || ae.worn_item.is_some() || ae.elapsed >= ae.duration {
                     continue;
                 }
-                let source = match ae.source.ok_or("not in save form ID array").and_then(&map_id) {
+                let source = match ae.source.ok_or("not in save form ID array").and_then(map_id) {
                     Ok(id) => id,
                     Err(why) => {
                         inc_skip("player_active_effect", why);
@@ -1232,7 +1241,7 @@ pub fn convert_fos_with_cosave(
                         }
                     }
                 }
-                let script = mgef.as_ref().and_then(|m| m.script).filter(|s| data.scripts.contains_key(s));
+                let script = mgef.as_ref().and_then(|m| m.script).filter(|s| data.enabled_script(*s).is_some());
                 let usage = if eff_item.effect == USAGE_MONITOR { f64::from(mag_u32) } else { 0.0 };
                 let id = g.next_effect;
                 g.next_effect += 1;
@@ -1407,7 +1416,7 @@ pub fn convert_fos_with_cosave(
             }
         }
         for &(raw_fac, rank) in &ac.factions {
-            match raw_fac.ok_or("not in save form ID array").and_then(&map_id) {
+            match raw_fac.ok_or("not in save form ID array").and_then(map_id) {
                 Ok(fid) if data.sig(fid).as_ref() == Some(b"FACT") => {
                     g.extra.entry(rid).or_default().factions.insert(fid, rank);
                     inc_ok("actor_factions");
@@ -1642,7 +1651,7 @@ pub fn convert_fos_with_cosave(
             }
         }
         if let Some(raw_owner) = re.owner {
-            match raw_owner.ok_or("not in save form ID array").and_then(&map_id) {
+            match raw_owner.ok_or("not in save form ID array").and_then(map_id) {
                 Ok(oid) if matches!(data.sig(oid).as_ref(), Some(b"NPC_" | b"FACT")) => {
                     if let Ok(st) = g.world.get(rid) {
                         st.extra.owner = Some(oid);
@@ -1755,7 +1764,7 @@ pub fn convert_fos_with_cosave(
             }
         }
         for &(raw_fac, rank) in &ca.factions {
-            if let Ok(fid) = raw_fac.ok_or("not in save form ID array").and_then(&map_id) {
+            if let Ok(fid) = raw_fac.ok_or("not in save form ID array").and_then(map_id) {
                 if data.sig(fid).as_ref() == Some(b"FACT") {
                     g.extra.entry(placed_id).or_default().factions.insert(fid, rank);
                     inc_ok("actor_factions");
@@ -1902,7 +1911,7 @@ pub fn convert_fos_with_cosave(
             handled_factions.insert(f.form);
         }
         for (other, modifier, reaction) in f.relations {
-            match other.ok_or("not in save form ID array").and_then(&map_id) {
+            match other.ok_or("not in save form ID array").and_then(map_id) {
                 Ok(oid) => {
                     if reaction <= 3 {
                         g.forms.faction_reactions.entry(fid).or_default().insert(oid, i64::from(reaction));
@@ -1944,7 +1953,7 @@ pub fn convert_fos_with_cosave(
         };
         let mut members = Vec::new();
         for entry in fl.forms {
-            match entry.ok_or("not in save form ID array").and_then(&map_id) {
+            match entry.ok_or("not in save form ID array").and_then(map_id) {
                 Ok(id) => members.push(id),
                 Err(why) => inc_skip("form_list_entry", why),
             }
@@ -1974,7 +1983,7 @@ pub fn convert_fos_with_cosave(
         };
         let mut added_any = false;
         for entry in lv.entries {
-            match entry.item.ok_or("not in save form ID array").and_then(&map_id) {
+            match entry.item.ok_or("not in save form ID array").and_then(map_id) {
                 Ok(item_id) => {
                     if !entry.condition.is_finite() {
                         inc_skip("leveled_list_condition", "non-finite value");
@@ -2157,7 +2166,7 @@ pub fn convert_fos_with_cosave(
             applied_any = true;
         }
         if let Some(raw_owner) = cell.owner {
-            match raw_owner.ok_or("not in save form ID array").and_then(&map_id) {
+            match raw_owner.ok_or("not in save form ID array").and_then(map_id) {
                 Ok(oid) if matches!(data.sig(oid).as_ref(), Some(b"NPC_" | b"FACT")) => {
                     g.forms.cell_owners.insert(cid, oid);
                     inc_ok("cell_owners");
@@ -2195,6 +2204,7 @@ pub fn convert_fos_with_cosave(
             if !name.is_empty() {
                 g.forms.names.remove(&bid);
                 g.forms.saved_names.insert(bid, name.clone());
+                g.names_changed();
                 inc_ok("actor_base_names");
                 applied_any = true;
             }
@@ -2248,6 +2258,7 @@ pub fn convert_fos_with_cosave(
             if !name.is_empty() {
                 g.forms.names.remove(&tid);
                 g.forms.saved_names.insert(tid, name.clone());
+                g.names_changed();
                 inc_ok("tact_names");
                 applied_any = true;
             }
@@ -2790,7 +2801,9 @@ fn apply_nvse_cosave(
         Err(_) => inc_skip("cosave_jip_added_script_var", "JPSV chunk malformed"),
     }
 
-    // 7. Decoded chunks whose target state is not yet persisted in `GameSnapshot` (JPLR, SOAT).
+    // 7. Decoded chunks not yet imported from `.nvse` co-saves (JPLR has no `GameSnapshot`
+    //    field; SOAT's `time_a`/`time_b` initial-vs-remaining field order is still unobserved
+    //    per `docs/spec-notes/nvse-cosaves.md` §5.2).
     match nvse.jip_linked_refs() {
         Ok(links) => {
             for _ in links {
@@ -2802,7 +2815,7 @@ fn apply_nvse_cosave(
     match nvse.showoff_aux_timers() {
         Ok(timers) => {
             for _ in timers {
-                inc_skip("cosave_showoff_aux_timer", "GameSnapshot does not persist aux timers");
+                inc_skip("cosave_showoff_aux_timer", "SOAT time_a/time_b field order unobserved");
             }
         }
         Err(_) => inc_skip("cosave_showoff_aux_timer", "SOAT chunk malformed"),
@@ -3188,13 +3201,13 @@ fn apply_ref_script_vars(
     let script_id = sv
         .script
         .and_then(|raw| map_id(raw).ok())
-        .filter(|&sid| data.script(sid).is_some())
+        .filter(|&sid| data.enabled_script(sid).is_some())
         .or_else(|| {
             refs.get(rid)
                 .map(|r| r.base)
                 .or_else(|| g.world.peek(rid).map(|s| s.base))
                 .and_then(|base| data.script_of_base(base))
-                .filter(|&sid| data.script(sid).is_some())
+                .filter(|&sid| data.enabled_script(sid).is_some())
         });
     let Some(sid) = script_id else {
         if !sv.vars.is_empty() {
@@ -3420,7 +3433,7 @@ fn apply_actor_avs(
         }
         if av_grows(code_u16) {
             if val > 0.0 {
-                g.extra.entry(rid).or_default().actor_values.insert(code_u16, f64::from(val));
+                g.extra.entry(rid).or_default().av_damage.insert(code_u16, f64::from(val));
                 inc_ok("actor_av_damage");
                 applied_any = true;
             }

@@ -207,6 +207,8 @@ fn assert_loot_runs_on_add(errand: Errand, source: Option<FormId>, remaining: i3
         activated: &mut activated,
         combat: None,
         object_hits: None,
+        hud: None,
+        next_state: None,
         dt: 0.0,
     };
     let check = |g: &mut Game| {
@@ -250,7 +252,7 @@ fn take_errand_runs_on_add_for_a_partial_stack() {
         Errand::Take {
             from: CONTAINER,
             item: ITEM,
-            count: 1,
+            collection: false,
             lying: false,
         },
         Some(CONTAINER),
@@ -265,7 +267,7 @@ fn take_errand_ordinary_pickup_still_runs_on_add_only_once() {
         Errand::Take {
             from: PICKUP,
             item: ITEM,
-            count: 1,
+            collection: false,
             lying: true,
         },
         None,
