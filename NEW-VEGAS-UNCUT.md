@@ -5,7 +5,7 @@
 
 **Status: thirty-three local engine changes; builds on Linux and, cross-compiled, for
 Windows; not yet played through.** This branch is NVForever upstream `main` at commit
-`82dd533` (2026-12-13, the nightly, version 0.9.2) plus the changes in
+`055c39e` (2026-12-16, version 0.10.0) plus the changes in
 [`LOCAL-CHANGES.md`](docs/new-vegas-uncut/LOCAL-CHANGES.md) and the files listed below.
 All 349 loadable plugins of the list load (upstream stops at 255), and all 2,025 of their
 script units that use the extenders compile from source. What is still open is listed in

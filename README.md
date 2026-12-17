@@ -1,6 +1,6 @@
 # NVU-Forever: New Vegas Uncut Forever
 
-This is a fork of [LootJunkieAzza/NVForever](https://github.com/LootJunkieAzza/NVForever), based on its nightly `82dd533` (branch `new-vegas-uncut-nightly`). It adds 33 engine changes so that the code mods of a 344-plugin Mod Organizer 2 mod list run. Each change fixes something a real mod in that list hit, found either headless or in play. The changes are offered upstream in [draft PR #8182](https://github.com/LootJunkieAzza/NVForever/pull/8182).
+This is a fork of [LootJunkieAzza/NVForever](https://github.com/LootJunkieAzza/NVForever), based on its `main` at `055c39e` (2026-12-16, version 0.10.0; branch `new-vegas-uncut-nightly`). It adds 33 engine changes so that the code mods of a 344-plugin Mod Organizer 2 mod list run. Each change fixes something a real mod in that list hit, found either headless or in play. The changes are offered upstream in [draft PR #8182](https://github.com/LootJunkieAzza/NVForever/pull/8182).
 
 Every change is written up in [docs/new-vegas-uncut/LOCAL-CHANGES.md](docs/new-vegas-uncut/LOCAL-CHANGES.md): what it does, why, the evidence (tagged [documented], [observed], [hypothesis] or [design]), how it was checked, and the mutation checks. [docs/new-vegas-uncut/CODE-MODS.md](docs/new-vegas-uncut/CODE-MODS.md) lists which mod each change serves and what still doesn't work. In the code, each change is marked with an `NVU-F local change N` comment.
 
@@ -28,12 +28,12 @@ The result is NVForever with the 33 changes, for one job: running the New Vegas 
 - It compiles all 2,025 of the list's script units that use the script extenders from their source. Then it runs them, with the fixes below: the mounts of Um Mounts III and Illyism's rideable creatures, the giant cazador's flight, the NV Animated Portable Bed, climbing, B42 Melee Bash, the FO4 Power Armor Features menu, and the other mods named in the changes.
 - `nvuf-core` is a small Lua code mod that shows NVU-F's code mods run. After a game loads, the log says `NVU-F code mods running (build 1)`, and `NVUF_Build` in the console answers 1.
 
-To play, unpack the Windows zip, or use the Linux folder, outside the game folder, and start `nvforever-launcher`. The first time, point it at your Fallout: New Vegas folder. What has and hasn't been played yet is under [Checks](#checks-after-change-31) and [Still open](#still-open).
+To play, unpack the Windows zip, or use the Linux folder, outside the game folder, and start `nvforever-launcher`. The first time, point it at your Fallout: New Vegas folder. What has and hasn't been played yet is under [Checks](#checks) and [Still open](#still-open).
 
 ## The changes, by area
 
 ### Load order
-- **1. More than 255 plugins.** The load order keeps up to 4,096 plugins, where upstream drops everything past the 255th along with its dependents. With 255 or fewer, nothing changes. Past that, the tail plugins share slot 0xFD, and each tail plugin's new records get FormIDs there in load order.
+- **1. More than 255 plugins.** The load order keeps up to 4,096 plugins, where upstream drops everything past the 255th along with its dependents. With 255 or fewer, nothing changes. Past that, the tail plugins share slot 0xFD, and each tail plugin's new records get FormIDs there in load order. On 0.10.0 this also covers kNVSE's new animation folders by plugin and form (#8075).
 
 ### Script compiler (`fnv-script`)
 - **2.** A comma right after a function's name on a `set` line is read as the argument separator (Universal Item Sorter).
@@ -56,16 +56,16 @@ To play, unpack the Windows zip, or use the Linux folder, outside the game folde
 - **9.** A script's small move of the player (SetPos Z a few units a frame) is made at once, not dropped as "already there" (the Climbing mod, jetpacks, ledge grabs).
 - **10.** Armour with no body slots still runs its OnEquip from the inventory (NV Animated Portable Bed's item).
 - **15.** The player's contacts (`GetContactRefs`) are what a slightly larger capsule touches: floor, wall, a person beside them. Before, the list was always empty (the Climbing mod).
-- **19.** The player can use furniture a script created with PlaceAtMe (the Portable Bed's Sleep button).
+- **19.** The player can use furniture a script created with PlaceAtMe (the Portable Bed's Sleep button). Since 0.10.0 upstream's own `furniture::placed_at` does this.
 - **29.** A reference a script creates (PlaceAtMe) plays its own animation groups, as a placed one does. The Portable Bed set down from the inventory now unfolds, and its Pick up, which waits while the bed folds, gives the item back.
-- **30.** Change 19 looked the bed up in the stand-in world that the script runtime holds outside the scripts' frame, which has no script-made references, so Sleep on a bed set down still did nothing. The bed is now looked up in the played world.
+- **30.** Change 19 looked the bed up in the stand-in world that the script runtime holds outside the scripts' frame, which has no script-made references, so Sleep on a bed set down still did nothing. The bed is now looked up in the played world. Since 0.10.0 upstream's `placed_at` does this too, and its code is used.
 
 ### Menus and the pointer (`fnv-ui`)
 - **32.** A button made as a `<hotrect>` with no `target` of its own takes the mouse when it asks for it, with a click sound, a mouse-over sound or `draggable`. MCM's slider window has three such buttons, Accept, Cancel and Default, so a slider's new value could not be accepted with the mouse (Fallout 4 Power Armor Features' settings, among others).
 
 ### AI and VATS rendering (`nvforever`)
 - **12.** A restrained NPC (SetRestrained 1) no longer breaks out of a script's idle for combat or to walk (Ezekiel Project takedowns).
-- **14.** VATS's target outline no longer panics on a mesh whose data has moved to the render world. Marking a target and firing crashed the game.
+- **14.** VATS's target outline no longer panics on a mesh whose data has moved to the render world. Marking a target and firing crashed the game. Upstream fixed the same crash (#7847); since 0.10.0 its fix is used, and this change's test checks it.
 
 ### Scripted shots and blame (`fnv-combat`, `nvf-play`): B42 Melee Bash
 B42 fires a fan of short "rays" with FireWeapon from a hidden marker at the player's head, and staggers its target from its own OnHit handler. Each of these changes fixed the next failure in that chain:

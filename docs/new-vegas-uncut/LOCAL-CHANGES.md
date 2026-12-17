@@ -1,7 +1,9 @@
 # Local changes to NVForever for New Vegas Uncut Forever
 
-Base: upstream `main` at `82dd533` (2026-12-13, the nightly, version 0.9.2). Changes 1 to 7
-were made on `fed199e` (2026-12-11) and moved over (see "Moved to the nightly" below).
+Base: upstream `main` at `055c39e` (2026-12-16, version 0.10.0). Changes 1 to 7 were made
+on `fed199e` (2026-12-11) and changes 8 to 33 on `82dd533` (2026-12-13, the nightly,
+version 0.9.2); both were moved over (see "Moved to the nightly" and "Moved to 0.10.0"
+below).
 
 Each change gets a number and four things: what was changed (with the file and function),
 why, the evidence (tagged `[documented]`, `[observed]` or `[hypothesis]`, as the charter
@@ -43,7 +45,8 @@ forms, the save's gone slot) and 0xFF the forms made in play.
   icon rules (`ysi_filename.rs`), dialogue voice file paths (`fnv-voice`). Files:
   `fnv-script/src/vm.rs`, `vm/jip.rs`, `fnv-game/src/game.rs`, `nvse_*.rs`, `mod_files.rs`,
   `ui_hudbar.rs`, `sound_extender.rs`, `jip_ccc.rs`, `ysi_filename.rs`, `itr_cover.rs`,
-  `fnv-voice/src/index.rs`, `coverage.rs`.
+  `fnv-voice/src/index.rs`, `coverage.rs`. Since 0.10.0 also kNVSE's folders by plugin and
+  form, new upstream (`nvse_anim_folders::form_folders`, #8075; see "Moved to 0.10.0").
 - Saves: `fnv_save::SaveHeader::packed` lists the packed plugins and their runs (written only
   when there are any); `PluginRemap` turns a saved shared-slot FormID into its plugin and
   object ID and then into the current FormID, so a save survives a changed load order.
@@ -491,6 +494,9 @@ list, the on-equip handling, underwater walking and two pre-activation handlers.
 of the target's shapes that VATS outlines asks whether each mesh still holds its vertices
 in the main world, and reads one that does not as unskinned instead of panicking.
 
+**Since 0.10.0.** Upstream fixed the same crash (#7847), and its fix replaced this one in
+the merge (see "Moved to 0.10.0"). The test below stays and passes on it.
+
 **Why.** Marking a target in VATS and firing crashed the game (the owner's report,
 2026-12-13). The crash file named `mesh_is_skinned` in `put_copy`: a mesh whose data had
 moved to the render world was read for its joint attributes, and Bevy panics on that read.
@@ -622,6 +628,9 @@ yet played.
 **What.** `engine/nvforever/src/furniture.rs` (`created_pose`, `Furnishings::plan`): when the
 load order does not place the furniture the player uses, its base, position, turn and
 scale come from the reference's state in play.
+
+**Since 0.10.0.** Upstream's `furniture::placed_at` does this for any reference the game
+made at run time, and replaced `created_pose` in the merge (see "Moved to 0.10.0").
 
 **Why.** NV Animated Portable Bed's bed, set down from the inventory with PlaceAtMe, shows
 its "Sleep / Pick up" menu. Its Sleep button activates the bed, and the player's use
@@ -1491,6 +1500,10 @@ system takes the simulation (`SimState`) and swaps its world into the script run
 game for the read (`nvf_play::script::with_world`), as the drawn actors' systems do
 (`creature_pace::on_game`). With no simulation, the runtime's own world is read, as before.
 
+**Since 0.10.0.** Upstream's `furniture::placed_at` reads the simulation's world directly,
+and replaced `created_pose` in the merge (see "Moved to 0.10.0"). This change's two tests
+now ask `placed_at` and `drive_player`.
+
 **Why.** The owner's report, 2026-12-14: with change 29, the bed set down "unfolds correctly
 and gets put back in inventory upon selecting pickup, but the sleep function doesn't let
 you sleep in a dropped bed still".
@@ -1904,6 +1917,63 @@ kept: `read_for_load_packed` reads with the repair.
 Upstream's own code at `82dd533` did not build its tests: #7684 added an argument to
 `nvforever` `codemod_projectiles::spawn_projectile_visual` and its test did not pass it.
 The test passes `None` for it here; nothing else changed.
+
+## Moved to 0.10.0 (2026-12-17)
+
+The base moved from `82dd533` (2026-12-13, version 0.9.2) to upstream `main` at `055c39e`
+(2026-12-16, 1,266 commits later, version 0.10.0). It was merged, not rebased, so the
+branch keeps its history and the fork takes it without a forced push. Seventeen files
+conflicted, in 28 places. Most kept both sides:
+
+- `By` (`nvf-play` `combat.rs`): upstream's `vats_weakpoint` beside changes 22 and 23's
+  `not_actor` and `for_player`. A projectile's hit takes upstream's VATS weak-point damage,
+  then change 23's blamed hit and change 22's armour lines with no attacker.
+- The player's step (`player.rs`): upstream's root-motion override and change 25's ride
+  hold, in one `StepHooks`.
+- The script systems (`script.rs`): upstream put them in ordered steps (`ScriptStep`,
+  #7899); change 24's patch sync stays in the input set.
+- `read_for_load_packed` (`save.rs`): upstream's warning for a newer build's save, then
+  change 1's remap for plugins that share a slot.
+- GetLoadedTypeArray's plugin filter (`nvse_gaps.rs`): upstream made it one line; it keeps
+  change 1's `form_is_of_mod_index`.
+- GetOptionalPatch and SetOptionalPatch: change 24's answers over upstream's 0 for both.
+  Upstream moved StopSoundAlt to `nvse_sound.rs`, so the copy here went.
+- Tests and test lists: both sides' (`combat.rs`, `idles.rs`, `phys/tests.rs`,
+  `residents.rs`).
+
+Upstream had fixed two of these problems its own way, and its code was kept:
+
+- Change 14 (`vats_highlight::put_copy`): #7847 reads only a mesh the main world keeps, and
+  takes a copy's layout from the shape's own CPU mesh. Change 14's code went; its test
+  stays and passes on upstream's fix.
+- Changes 19 and 30 (`furniture::created_pose`): upstream's `placed_at` reads a reference
+  the game made at run time from the simulation (`SimState`), for the arm-wrestling table's
+  chairs. That is the played world change 30 read, so `created_pose` went. The created
+  bed's two tests now ask `placed_at` and `drive_player`, and pass.
+- The test fix in `codemod_projectiles` (see "Moved to the nightly"): upstream's test passes
+  the argument now.
+
+Upstream's new code was checked for what change 1 changed, a plugin's load position taken
+as its FormID slot:
+
+- kNVSE's folders by plugin and form (`nvse_anim_folders::form_folders`, #8075) built each
+  form from the plugin's load position. They now go through the plugin's slot
+  (`GameData::form_in_plugin`), as the JSON entries do.
+- The test oracle upstream added for GetLoadedTypeArray's order (`udf_hot_path_tests.rs`)
+  now sorts by the `u16` plugin position change 1 uses; it did not compile.
+- The rest is no load position (`fnv-esm` `nvsd.rs` indexes a plugin's own masters) or
+  only ever the official masters (a co-op guest's story plugins).
+
+What else the merge needed to compile:
+
+- Upstream's new tests build `By` without changes 22 and 23's fields. They give
+  `not_actor: false` and `for_player: false` now (`combat.rs`, `vats_mode.rs`).
+- Upstream made `PhysState::world` a `DeferredWorld` (#2081: the frame's last physics step
+  on a thread of its own, off by default, every way into the world waiting for it). The
+  tests of changes 25, 28 and 31 wrap their world in one (`.into()`).
+- Upstream's combat view holds the physics world and asks for its queries at each use
+  (`PhysView::physics`). Change 18's `bodies_at` asks `queries()`, hit volumes included,
+  for its overlap.
 
 ## The list, checked as a whole
 
