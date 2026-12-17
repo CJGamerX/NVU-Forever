@@ -458,3 +458,25 @@ NVForever uses these defaults; it does not read the player's own INI for them ye
   baseline (`max(max_ascent_0x20_0x7e, font.size * 0.75)`, matching `interface::line_base`)
   for slots `>= 10` so taller extended fonts (such as MAPMO's 76.7-unit fonts) do not
   clip above their tile top. `line_pitch` uses `font.size` for slots `>= 10`.
+
+### 4.2 Caps-only bitmap fonts (`Glow_Futura_Caps_Large`, font 8)
+
+- [observed: `quest-messages.md §4` for font 8 having no small letters; direct
+  inspection of vanilla `Textures\Fonts\Glow_Futura_Caps_Large.fnt`] Font `8`
+  (`Glow_Futura_Caps_Large.fnt`) populates ASCII uppercase `A..=Z` (`65..=90`) and
+  upper-range uppercase slots above `0xC0`, while leaving ASCII lowercase `a..=z`
+  (`97..=122`) at `0 x 0` picture dimensions (`after = 2.0`).
+- [observed: MAPMO - Main and Pause Menus Overhaul (Nexus `#74365`, preset `MAPMOVER=621`),
+  `Main And Pause Menus Overhaul.ini` (`bFontDialogMenuNPCName=1`), and
+  `MAPMOCallbackMenuModeSCRIPT`] Mod setups can switch mixed-case tile `<string>` values
+  (such as `DialogMenu`'s `DM_SpeakerNameLabel`) to `<font>8</font>`; reading unpopulated
+  `a..=z` slots draws only the uppercase initials.
+- [design: `fnv_font::Font::caps_only` / `resolve_display_char`; hypothesis: whether the
+  original bitmap font renderer folds mixed-case strings globally on every caps-only `.fnt`
+  has not been captured directly] Globally across all bitmap `Font` instances whose
+  `A..=Z` glyphs have pictures and none of `a..=z` are drawn (including unmodded vanilla
+  UI if lowercase text reaches such a font), `glyph_of`, `width`, and `lines` fold
+  unpopulated lowercase characters to their uppercase glyph only when that uppercase
+  character maps to a drawn slot in the active code page (`Placed.code` /
+  `bitmap_glyph`), while leaving raw `Font::glyphs` untouched so
+  `nvf_play::interface::x_height` continues to detect caps-only fonts from `0x61..=0x7A`.
