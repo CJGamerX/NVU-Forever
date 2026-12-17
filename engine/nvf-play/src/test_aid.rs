@@ -54,7 +54,8 @@
 //! - `NVF_PLAY_TEST_SHOT_DIFF=1`: each of those shots also logs how far it is from the one before
 //!   and from the one before that ([`picture_difference`]), with the tolerance that gives another
 //!   pair as far apart in time ([`difference_tolerance`]), for a scenario that switches something
-//!   between shots of one still view. Only in tests, debug builds and builds with the `dev-aids`
+//!   between shots of one still view; to three decimals, so a scenario's comparison of the
+//!   printed values is not decided by rounding (#8049). Only in tests, debug builds and builds with the `dev-aids`
 //!   feature (nvforever dev_aids.rs).
 //! - `NVF_PLAY_TEST_SHOTS=<seconds>[:<path.png>][,...]`: save a screenshot at each time,
 //!   to the path given, else as `play-<seconds>s.png` in `NVF_PLAY_TEST_SHOT_DIR`
@@ -89,7 +90,9 @@
 //!   `swap` (Ammo Swap), `aimactor` (turn the view to the nearest actor's aim point: its
 //!   torso, or the middle of its single capsule), `aimflat` (face the nearest actor
 //!   with the view level, as a player looking ahead at a short creature), `aimcorpse` (to the trunk of the
-//!   nearest ragdoll), `aimnpc` (the same, NPCs only),
+//!   nearest ragdoll), `aimmate` (to the nearest other co-op player here, one that is down
+//!   first: where its body lies, else its feet; its stand-in has no hit volume for `aimref`),
+//!   `aimnpc` (the same, NPCs only),
 //!   `aimnpc=<share>` (at that share of the NPC's height, 0 feet to 1 top: the head or
 //!   legs for limb hits; `aimnpc=<share>:<ref>` the same at the placed NPC `<ref>` (FormID hex)
 //!   only, whatever stands nearer; `aimnpc=<share>@<n>` at that height over body part `n`'s centre,
@@ -296,6 +299,8 @@ enum Press {
     AimActor,
     AimFlat,
     AimCorpse,
+    /// `aimmate`: the nearest other co-op player here ([`nearest_mate`]).
+    AimMate,
     AimNpc,
     AimNpcAt(f32),
     /// A share of one named NPC's height (`aimnpc=<share>:<ref>`).
@@ -329,6 +334,7 @@ fn press(rest: &str) -> Result<Press, String> {
         "aimactor" => Press::AimActor,
         "aimflat" => Press::AimFlat,
         "aimcorpse" => Press::AimCorpse,
+        "aimmate" => Press::AimMate,
         "aimnpc" => Press::AimNpc,
         "aimvats" => Press::AimVats,
         _ => {
@@ -353,7 +359,7 @@ fn press(rest: &str) -> Result<Press, String> {
             } else if let Some(Ok((y, p))) = rest.strip_prefix("orbit=").map(look_angles) {
                 Press::Orbit(y, p)
             } else {
-                return Err(format!("{rest:?}: expected sneak, weapon, aim, view, jump, zoom=<units>, orbit=<yaw>:<pitch>, release, fire, reload, swap or aimactor"));
+                return Err(format!("{rest:?}: expected sneak, weapon, aim, view, jump, zoom=<units>, orbit=<yaw>:<pitch>, release, fire, reload, swap, aimactor or aimmate"));
             }
         }
     })
@@ -984,7 +990,7 @@ fn keys_and_controls(
     play: Res<crate::PlayWorld>,
     mut sim: ResMut<SimState>,
     mut flashlight: ResMut<crate::flashlight::Flashlight>,
-    (vats, script): (Res<crate::vats_mode::VatsMode>, Option<Res<crate::script::ScriptState>>),
+    (vats, script, mates): (Res<crate::vats_mode::VatsMode>, Option<Res<crate::script::ScriptState>>, Option<Res<crate::coop_mates::SocialMates>>),
 ) {
     let Some(now) = time.world_secs() else { return };
     for m in take_due(&mut aids.moves, now) {
@@ -1024,6 +1030,7 @@ fn keys_and_controls(
                 player.pitch = 0.0;
             }
             Press::AimCorpse => aim_at_nearest_corpse(&phys, &mut player, cross.as_ref()),
+            Press::AimMate => aim_at_nearest_mate(mates.as_deref().map_or(&[][..], |m| &m.mates), &mut player, cross.as_ref()),
             Press::AimNpc => aim_at_nearest_actor(&phys, &mut player, cross.as_ref(), |id| play.index.refs.get(&id).is_some_and(|e| &e.sig == b"ACHR"), None),
             Press::AimNpcAt(h) => aim_at_nearest_actor(&phys, &mut player, cross.as_ref(), |id| play.index.refs.get(&id).is_some_and(|e| &e.sig == b"ACHR"), Some(Aim::Share(h))),
             Press::AimNpcRef(h, r) => aim_at_nearest_actor(&phys, &mut player, cross.as_ref(), |id| id == r, Some(Aim::Share(h))),
@@ -1127,6 +1134,29 @@ fn aim_at_nearest_corpse(phys: &PhysState, player: &mut Player, cross: Option<&C
     info!("test aid: aiming at the corpse of {id:08X} ({:.0} units away, at ({:.0}, {:.0}, {:.0}))", d2(c).sqrt(), c[0], c[1], c[2]);
 }
 
+/// The other co-op player `aimmate` aims at, and where: of those here and in touch, a down
+/// one first, then the nearest to `eye`; a down one where its body lies
+/// ([`crate::coop_mates::Mate::body`], the point a revive aims at), else its feet.
+pub(crate) fn nearest_mate(mates: &[crate::coop_mates::Mate], eye: [f32; 3]) -> Option<(&crate::coop_mates::Mate, [f32; 3])> {
+    let d2 = |c: [f32; 3]| (c[0] - eye[0]).powi(2) + (c[1] - eye[1]).powi(2) + (c[2] - eye[2]).powi(2);
+    mates
+        .iter()
+        .filter(|m| m.here && !m.lost)
+        .map(|m| (m, if m.down { m.body.unwrap_or(m.feet) } else { m.feet }))
+        .min_by(|a, b| b.0.down.cmp(&a.0.down).then(d2(a.1).total_cmp(&d2(b.1))))
+}
+
+fn aim_at_nearest_mate(mates: &[crate::coop_mates::Mate], player: &mut Player, cross: Option<&Crosshair>) {
+    let eye = player.eye();
+    let Some((m, c)) = nearest_mate(mates, eye) else {
+        warn!("test aid: aimmate: no other player here");
+        return;
+    };
+    (player.heading, player.pitch) = Crosshair::aim_at(cross, eye, c);
+    let d = ((c[0] - eye[0]).powi(2) + (c[1] - eye[1]).powi(2) + (c[2] - eye[2]).powi(2)).sqrt();
+    info!("test aid: aiming at player {} ({}{}) at ({:.0}, {:.0}, {:.0}), {d:.0} units away, from the eye at ({:.0}, {:.0}, {:.0})", m.id, m.name, if m.down { ", down" } else { "" }, c[0], c[1], c[2], eye[0], eye[1], eye[2]);
+}
+
 fn take_shots(time: crate::pause::AidTime, mut aids: ResMut<Aids>, mut commands: Commands) {
     let Some(now) = time.world_secs() else { return };
     for path in take_due(&mut aids.shots, now) {
@@ -1148,7 +1178,9 @@ fn take_shots(time: crate::pause::AidTime, mut aids: ResMut<Aids>, mut commands:
                 for ((was, pixels), which) in last.iter().rev().zip(["the shot before", "two shots before"]) {
                     if *was == shot.0 {
                         let (levels, changed) = picture_difference(pixels, data, was.0 as usize, was.1 as usize);
-                        info!("test aid: {name}: {levels:.2} levels of 255 from {which} (tolerance {:.2}), {changed:.1} % of the view changed", difference_tolerance(levels));
+                        // Three decimals: a scenario compares these printed values, and at two a tie
+                        // decided its strict comparisons (#8049).
+                        info!("test aid: {name}: {levels:.3} levels of 255 from {which} (tolerance {:.3}), {changed:.1} % of the view changed", difference_tolerance(levels));
                     }
                 }
                 if last.len() == 2 {
@@ -1356,6 +1388,28 @@ fn goto_and_look(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn aimmate_takes_a_down_player_first_at_its_body_and_skips_the_absent() {
+        use crate::coop_mates::Mate;
+        let mate = |id, feet: [f32; 3], down, body, here, lost| Mate { id, feet, down, body, here, lost, ..Default::default() };
+        let eye = [0.0, 0.0, 120.0];
+        let near_up = mate(2, [50.0, 0.0, 0.0], false, None, true, false);
+        let far_down = mate(1, [200.0, 0.0, 0.0], true, Some([210.0, 30.0, 10.0]), true, false);
+        let mates = [near_up.clone(), far_down];
+        let (m, at) = super::nearest_mate(&mates, eye).unwrap();
+        assert_eq!((m.id, at), (1, [210.0, 30.0, 10.0]));
+        // Down with its body not known yet: its feet.
+        let feet_only = [mate(1, [80.0, 0.0, 0.0], true, None, true, false)];
+        assert_eq!(super::nearest_mate(&feet_only, eye).unwrap().1, [80.0, 0.0, 0.0]);
+        // Up players only: the nearest, at its feet.
+        let ups = [mate(3, [300.0, 0.0, 0.0], false, None, true, false), near_up];
+        assert_eq!(super::nearest_mate(&ups, eye).map(|(m, at)| (m.id, at)), Some((2, [50.0, 0.0, 0.0])));
+        // Elsewhere or out of touch: no one.
+        let gone = [mate(1, [10.0, 0.0, 0.0], true, None, false, false), mate(2, [10.0, 0.0, 0.0], true, None, true, true)];
+        assert!(super::nearest_mate(&gone, eye).is_none());
+        assert!(super::nearest_mate(&[], eye).is_none());
+    }
+
     #[test]
     fn a_flat_view_is_one_colour_and_a_varied_one_is_not() {
         let (w, h) = (64, 40);
@@ -1609,6 +1663,7 @@ mod tests {
         assert_eq!(press("weapon").unwrap(), Press::Weapon);
         assert_eq!(press("fire").unwrap(), Press::Fire);
         assert_eq!(press("aimactor").unwrap(), Press::AimActor);
+        assert_eq!(press("aimmate").unwrap(), Press::AimMate);
         assert_eq!(press("aimflat").unwrap(), Press::AimFlat);
         assert_eq!(press("aimnpc=0.9").unwrap(), Press::AimNpcAt(0.9));
         assert_eq!(press("aimnpc=0.95@0").unwrap(), Press::AimNpcOver(0.95, 0));

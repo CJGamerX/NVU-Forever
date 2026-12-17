@@ -42,14 +42,17 @@ mod quality_governor;
 mod gpu_choice;
 mod gpu_occlusion;
 mod texture_size;
-// Physical keyboard and mouse on iPad (UIKit through ios_input.m, built by build.rs).
-#[cfg(target_os = "ios")]
-mod ios_input;
+// What macOS and iPadOS share (MetalFX) and iPad's UIKit input (apple/).
+#[cfg(apple_metal)]
+mod apple;
 mod fos_start;
 mod reports;
 mod native_crash;
 mod exit_watch;
 mod log_queue;
+// Android ends a lost device through its own GPU stop (crash.rs `stop_android_gpu`).
+#[cfg_attr(target_os = "android", allow(dead_code))]
+mod lost_exit;
 mod run_end;
 mod stall_watch;
 #[cfg(target_os = "linux")]
@@ -60,6 +63,7 @@ mod codemod_anim;
 mod codemod_anim_ik;
 mod codemod_motion;
 mod codemod_motion_debug;
+mod codemod_destruct;
 mod codemod_rig;
 mod codemod_ui_menus;
 mod codemod_devtools;
@@ -337,8 +341,6 @@ mod ffx_api;
 mod fg_ui_layer;
 mod frame_gen;
 mod fsr;
-#[cfg(target_os = "macos")]
-mod metalfx;
 mod upscaler;
 mod speech_look;
 mod stream_pace;
@@ -443,10 +445,14 @@ struct Args {
     #[arg(long, value_name = "NAME")]
     profile: Option<String>,
     /// An enabled mod folder, lowest priority first. Repeat for each folder. The launcher
-    /// passes these. The game does not read `mod-order.txt`. With none, every mod folder
-    /// is a layer in name order, and folder on/off is not applied.
+    /// passes these. The game does not read `mod-order.txt`. With neither this nor
+    /// `--no-mod-layers`, every mod folder is a layer in name order, and folder on/off is
+    /// not applied.
     #[arg(long = "mod-layer")]
     mod_layers: Vec<PathBuf>,
+    /// Layer none of the launcher's mod folders (used when the launcher has all folders off).
+    #[arg(long)]
+    no_mod_layers: bool,
     /// Disable all code mods for this run.
     #[arg(long)]
     no_codemods: bool,
@@ -1128,6 +1134,12 @@ struct Args {
     /// this file is written for the old run to end.
     #[arg(long, requires = "play", hide = true)]
     handoff: Option<PathBuf>,
+    /// With --handoff: the old run's window, `<windowed|borderless|exclusive>,X,Y,WxH`,
+    /// the area it covers on the desktop in physical pixels (its display's in full
+    /// screen), for the cover over the change of program and this run's window's place
+    /// before the cover goes (handoff.rs, #8040).
+    #[arg(long, requires = "handoff", hide = true, value_parser = |s: &str| handoff::OldWindow::parse(s).ok_or("expected <windowed|borderless|exclusive>,X,Y,WxH"))]
+    handoff_window: Option<handoff::OldWindow>,
     /// With --play: close message boxes that ask nothing (an OK button only, such as the
     /// add-on packs' start-up boxes) as soon as a script shows them; boxes with a choice
     /// stay open. For testing; the box's text is still logged.
@@ -1533,6 +1545,26 @@ fn with_schemas_beside(mut args: Vec<String>, dir: &std::path::Path) -> Vec<Stri
     args
 }
 
+/// The commit the `nvforever` executable was built from, as its stamp says (#7894); unset
+/// when another entry point (Android) starts the engine.
+static BUILT_FROM: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+
+/// Tell the engine which commit its executable was built from (the `nvforever` bin's stamp,
+/// build.rs `commit_file`), before [`run`]: the first log line says it.
+pub fn built_from(commit: Option<&'static str>) {
+    let _ = BUILT_FROM.set(commit);
+}
+
+/// The first log line: `nvforever: built from commit <sha>`, which the smoke runner and a
+/// reader of the log match with the checkout (#7894).
+fn built_from_line(commit: Option<Option<&str>>) -> String {
+    match commit {
+        Some(Some(c)) => format!("nvforever: built from commit {c}"),
+        Some(None) => "nvforever: built from an unknown commit".into(),
+        None => "nvforever: build commit not recorded by this entry point".into(),
+    }
+}
+
 /// The command line this run acts on (`with_default_mode`, `with_schemas_beside`); a run
 /// taking over a load starts from it (handoff.rs).
 static COMMAND_LINE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -1596,7 +1628,7 @@ pub fn run() -> AppExit {
     crash::tune_allocator();
     // [design] iOS has no desktop folder picker. The user's own game files are copied
     // into Documents/Game; settings and saves stay outside that read-only input tree.
-    #[cfg(target_os = "ios")]
+    #[cfg(uikit)]
     if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
         if std::env::var_os("NVFOREVER_DATA").is_none() {
             std::env::set_var("NVFOREVER_DATA", home.join("Documents/Game/Data"));
@@ -1622,6 +1654,33 @@ pub fn run_android() {
         }
         Err(e) => { eprintln!("Android startup failed: {e}"); android::stopped(&e); }
     }
+}
+
+fn register_codemod_asset_consumers(app: &mut App) {
+    app.add_systems(
+        Update,
+        codemod_vfx::drive_vfx
+            .after(nvf_play::PlaySet::Scripts)
+            .after(codemod_devtools::CodemodHotReloadEvictSet)
+            .before(imagespace::update_grade)
+            .run_if(nvf_play::codemods::host_active),
+    )
+    .add_systems(
+        Update,
+        (
+            codemod_hud::drive_codemod_hud,
+            (
+                codemod_projectiles::drive_codemod_projectiles,
+                codemod_projectiles::attach_form_models.run_if(resource_exists::<GameData>),
+            )
+                .chain()
+                .after(codemod_devtools::CodemodHotReloadEvictSet),
+            codemod_content::drive_codemod_content.after(codemod_devtools::CodemodHotReloadEvictSet),
+            codemod_vehicles::drive_vehicles.after(codemod_devtools::CodemodHotReloadEvictSet),
+        )
+            .after(nvf_play::PlaySet::Scripts)
+            .run_if(nvf_play::codemods::host_active),
+    );
 }
 
 fn register_codemod_devtools(app: &mut App, dev_cfg: codemod_devtools::CodemodDevToolsConfig) {
@@ -1651,6 +1710,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     #[cfg(windows)]
     launch_console::init(parsed.as_ref().is_ok_and(|args| args.console));
     let mut args = parsed.unwrap_or_else(|error| error.exit());
+    // The first line of the log (help, version and parse errors have exited above).
+    eprintln!("{}", built_from_line(BUILT_FROM.get().copied()));
     let pilot_batch = match args.pilot_batch.as_deref().map(|path| pilot::batch::Manifest::read(path, args.pilot_known.as_deref())).transpose() {
         Ok(manifest) => manifest,
         Err(why) => {
@@ -1892,17 +1953,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // turned-off folder's plugin is not opened and the list order picks between two copies.
     let t0 = std::time::Instant::now();
     let mods_dir = mods.first().cloned().unwrap_or_default();
-    let launcher_layers: Vec<PathBuf> = if mo2.is_some() {
-        Vec::new()
-    } else if !args.mod_layers.is_empty() {
-        args.mod_layers.clone()
-    } else if mods_dir.is_dir() {
-        fnv_install::plugins::mod_folder_layers(&mods_dir)
-    } else {
-        Vec::new()
-    };
+    let launcher_layers = setup::resolve_launcher_layers(mo2.is_some(), &args.mod_layers, args.no_mod_layers, &mods_dir);
     if mo2.is_none() && !stock_benchmark {
-        eprintln!("{}", setup::launcher_mods_line(launcher_mods, mo2_start, !args.mod_layers.is_empty(), launcher_layers.len()));
+        let mod_layers_given = !args.mod_layers.is_empty() || args.no_mod_layers;
+        eprintln!("{}", setup::launcher_mods_line(launcher_mods, mo2_start, mod_layers_given, launcher_layers.len()));
     }
     let mut opened = if stock_benchmark {
         world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &[], n))
@@ -2463,7 +2517,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // A handoff's new run: the old run ends before this one's GPU device opens
     // (handoff.rs).
     if let Some(file) = args.handoff.as_deref() {
-        handoff::before_gpu(file);
+        handoff::before_gpu(file, args.handoff_window);
     }
     let pilot_speed = args.pilot_speed.filter(|speed| *speed > 1.0);
     let pace_pilot = pilot_speed.is_some() || args.pilot_low_render;
@@ -2713,12 +2767,12 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             // density (iPad: its native Retina scale for the full drawable).
             primary_window: Some(Window {
                 title: "NVForever".into(),
-                mode: if cfg!(target_os = "ios") {
+                mode: if cfg!(uikit) {
                     bevy::window::WindowMode::BorderlessFullscreen(bevy::window::MonitorSelection::Primary)
                 } else {
                     args.window.mode()
                 },
-                resolution: if cfg!(any(target_os = "android", target_os = "ios")) {
+                resolution: if cfg!(any(target_os = "android", uikit)) {
                     bevy::window::WindowResolution::new(w, h)
                 } else {
                     bevy::window::WindowResolution::new(w, h).with_scale_factor_override(1.0)
@@ -2747,6 +2801,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         });
     // Android handles controllers natively via ControllerDevices.java; gilrs does not support Android.
     #[cfg(target_os = "android")]
+    let default_plugins = default_plugins.disable::<bevy::gilrs::GilrsPlugin>();
+    // UIKit: gilrs has no iOS backend either; controllers come through GameController
+    // (apple/gamepad.rs).
+    #[cfg(uikit)]
     let default_plugins = default_plugins.disable::<bevy::gilrs::GilrsPlugin>();
     pre_window.total = pre_window_start.elapsed().as_secs_f64();
     eprintln!("{}", pre_window.line());
@@ -2906,24 +2964,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .before(sky::update_sky)
             .run_if(nvf_play::codemods::host_active),
     )
-    .add_systems(
-        Update,
-        codemod_vfx::drive_vfx
-            .after(nvf_play::PlaySet::Scripts)
-            .before(imagespace::update_grade)
-            .run_if(nvf_play::codemods::host_active),
-    )
-    .add_systems(
-        Update,
-        (
-            codemod_hud::drive_codemod_hud,
-            (codemod_projectiles::drive_codemod_projectiles, codemod_projectiles::attach_form_models.run_if(resource_exists::<GameData>)).chain(),
-            codemod_content::drive_codemod_content,
-            codemod_vehicles::drive_vehicles,
-        )
-            .after(nvf_play::PlaySet::Scripts)
-            .run_if(nvf_play::codemods::host_active),
-    )
+    .add_plugins(register_codemod_asset_consumers)
     .add_systems(
         PostUpdate,
         (
@@ -2972,7 +3013,14 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .run_if(nvf_play::photo_mode::view_live),
     )
     // [design, #2685] Manager morphs follow the active rig, including restored groups.
-    .add_systems(Update, nvf_assets::morph::play_sequence_morphs.after(advance_animations))
+    // [design, #5231] Like the free morphs: only shapes visible this frame, and only when
+    // their weights moved, after visibility propagation and before the asset events.
+    .add_systems(
+        PostUpdate,
+        nvf_assets::morph::play_sequence_morphs
+            .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
+            .before(bevy::asset::AssetEventSystems),
+    )
     .init_resource::<activators::ActivatorStats>()
     .add_systems(
         Update,
@@ -2997,6 +3045,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .init_resource::<locomotion::ActorAnimCost>()
     .add_systems(PreUpdate, actors::take_background_work)
     .init_resource::<world::LateMeshes>()
+    .init_resource::<world::AndroidLoadDrain>()
     .add_systems(PreUpdate, (world::take_cell_work, world::respecialize_late_meshes).chain())
     .add_systems(Last, world::report)
     .add_systems(Update, (locomotion::walk_test, locomotion::script_turns, locomotion::turn_to, locomotion::drive, weapons::reparent).chain())
@@ -3588,7 +3637,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
                 Some(Err(e)) => warn!("handoff: started as the new run, but cannot tell the old run so ({}: {e}); it ends after {} s", handoff::started_marker(&file).display(), handoff::JOIN_WAIT_SECS),
                 _ => info!("handoff: started as the new run (ready file {})", file.display()),
             }
-            app.insert_resource(handoff::Hidden::new(file, args.window_maximized)).add_systems(First, handoff::watch_old_run);
+            app.insert_resource(handoff::Hidden::new(file, args.window_maximized).with_old(args.handoff_window)).add_systems(First, handoff::watch_old_run);
             // The save waits from the first frame, not only once `hold_restore` has run:
             // the first frame's Update takes seconds (7.2 s observed), long enough for the
             // script data to come in during it, and `run_scripts` took it, putting the
@@ -3632,14 +3681,27 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Test aid `NVF_PLAY_TEST_UPDATE_EXECUTOR`: `multi` puts Bevy's default back everywhere;
     // `update-only` keeps only `Update` single-threaded (#2059 baseline) for A/B checks.
     // Measurements: docs/design/frame-rate-audit.md, section 9.
+    // Android unified-RAM mesh slab cap (#7981): keep MeshAllocator slabs <= 64 MiB so
+    // exterior loads never trigger 86.5 MiB / 129.8 MiB dedicated slab reallocations and
+    // synchronous GPU copy stalls under mobile memory pressure. Desktop defaults stay untouched.
+    if cfg!(target_os = "android") {
+        if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
+            render_app.insert_resource(android_mesh_allocator_settings());
+            info!(
+                "mesh allocator: Android slab cap {} MiB (large threshold {} MiB)",
+                ANDROID_MAX_MESH_SLAB_BYTES >> 20,
+                ANDROID_LARGE_MESH_THRESHOLD_BYTES >> 20,
+            );
+        }
+    }
     app.add_plugins(SingleThreadedSchedulesPlugin(ScheduleExecutorMode::from_env()));
     if let Some(job) = benchmark {
         benchmark::install(&mut app, job, launched);
     }
     #[cfg(not(target_os = "android"))]
     deferred_present::install(&mut app);
-    #[cfg(target_os = "ios")]
-    app.add_plugins(ios_input::IosInputPlugin);
+    #[cfg(uikit)]
+    app.add_plugins((apple::ios_input::IosInputPlugin, apple::gamepad::GamepadPlugin));
     let exit = app.run();
     // The device-polling thread ended and waited for before anything else (gpu_poll.rs, #1825):
     // on Linux a thread still polling while `main` returns faults inside the GPU driver's
@@ -3733,7 +3795,7 @@ impl Plugin for SingleThreadedSchedulesPlugin {
                     // default executor honours, so `Render` keeps the default there. It is the
                     // only system pinned to the main thread in the render sub-app's schedules.
                     use bevy::ecs::schedule::ScheduleLabel;
-                    let keep_default = cfg!(any(target_os = "macos", target_os = "ios")).then(|| bevy::render::Render.intern());
+                    let keep_default = cfg!(apple_metal).then(|| bevy::render::Render.intern());
                     set_all_schedules_single_threaded(render.world_mut(), keep_default);
                 }
             }
@@ -3941,6 +4003,10 @@ fn install_code_mods(
         app.insert_resource(bridge4a);
         app.add_plugins(codemod_motion::CodemodMotionPlugin);
         app.add_plugins(codemod_rig::CodemodRigPlugin);
+        let bridge4b = nvf_play::codemod_p4b::Phase4bBridge::new();
+        launch.set_phase4b_bridge(bridge4b.clone());
+        app.insert_resource(bridge4b);
+        app.add_plugins(codemod_destruct::CodemodDestructPlugin);
         codemod_visual::install(app, &mut launch);
         app.insert_resource(launch);
     }
@@ -3962,7 +4028,7 @@ fn restart_args(args: &[String]) -> Vec<String> {
         "--load", "--load-refused", "--cell", "--pos", "--heading", "--pitch", "--hour", "--weather",
         #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
         "--preview-weather",
-        "--world", "--eye-height", "--size", "--window-at", "--handoff", "--host", "--join",
+        "--world", "--eye-height", "--size", "--window-at", "--handoff", "--handoff-window", "--host", "--join",
     ];
     let follower = args.iter().any(|arg| arg == "--pilot-follow");
     let mut out = Vec::new();
@@ -4045,6 +4111,10 @@ fn setup(mut commands: Commands, start: Res<StartPose>) {
         // On the current seamless doors place's slot (place_layers.rs).
         place_layers::SlotAware,
     )).id();
+    // Android's main path uses the prepass depth snapshot and resolved color after
+    // transparency. Terrain wireframe is an opaque material, not a late attachment pass.
+    #[cfg(target_os = "android")]
+    commands.entity(cam).insert(bevy::core_pipeline::core_3d::DiscardUnusedMainPassAttachments);
     if start.play {
         commands.entity(cam).insert(nvf_play::PlayerCamera);
     }
@@ -4444,6 +4514,13 @@ mod tests {
 
     /// #5092: the text overlay starts with the build's tag while the version row is on.
     #[test]
+    fn the_first_log_line_names_the_commit() {
+        assert_eq!(super::built_from_line(Some(Some("3aa1dff5"))), "nvforever: built from commit 3aa1dff5");
+        assert_eq!(super::built_from_line(Some(None)), "nvforever: built from an unknown commit");
+        assert!(super::built_from_line(None).starts_with("nvforever: "));
+    }
+
+    #[test]
     fn the_text_overlay_names_the_build_while_the_version_row_is_on() {
         assert_eq!(super::overlay_build_line(true), format!("{}\n", nvf_build::tag()));
         assert!(super::overlay_build_line(true).starts_with(&format!("NVForever {} (", nvf_build::describe())));
@@ -4650,7 +4727,7 @@ End)"#, Default::default()).unwrap();
 
     #[test]
     fn a_restart_for_a_load_drops_what_the_save_decides() {
-        let a: Vec<String> = ["--data", "D", "--cell", "Goodsprings", "--play", "--menu", "--pos=-1,2,3", "--new-game", "--hour", "9", "--preview-weather=Rain", "--no-music", "--load", "old", "--load-refused=old: why", "--size", "1600x900", "--window-at=-8,0", "--window-maximized", "--handoff", "f"].map(String::from).to_vec();
+        let a: Vec<String> = ["--data", "D", "--cell", "Goodsprings", "--play", "--menu", "--pos=-1,2,3", "--new-game", "--hour", "9", "--preview-weather=Rain", "--no-music", "--load", "old", "--load-refused=old: why", "--size", "1600x900", "--window-at=-8,0", "--window-maximized", "--handoff", "f", "--handoff-window=borderless,-1920,0,1920x1080"].map(String::from).to_vec();
         assert_eq!(restart_args(&a), ["--data", "D", "--play", "--no-music"]);
     }
 
@@ -4780,7 +4857,7 @@ End)"#, Default::default()).unwrap();
         // On macOS and iOS `Render` keeps Bevy's default (its own test below), so it is left
         // out of this one there.
         pool_has_workers();
-        let render_labels = if cfg!(any(target_os = "macos", target_os = "ios")) { vec![RenderGraph.intern()] } else { vec![Render.intern(), RenderGraph.intern()] };
+        let render_labels = if cfg!(apple_metal) { vec![RenderGraph.intern()] } else { vec![Render.intern(), RenderGraph.intern()] };
         let caller = std::thread::current().id();
         let seen = Arc::new(Mutex::new(Vec::new()));
 
@@ -4860,6 +4937,26 @@ End)"#, Default::default()).unwrap();
             assert!(!ran_on(&kept, caller), "Render, named to keep the default, must keep the multi-threaded executor");
         }
     }
+
+    #[test]
+    fn android_mesh_allocator_caps_slab_size_at_64_mib() {
+        let s = super::android_mesh_allocator_settings();
+        assert!(s.slab_allocator_settings.max_slab_size <= 64 * 1024 * 1024);
+        assert_eq!(s.slab_allocator_settings.max_slab_size, 64 * 1024 * 1024);
+        assert!(s.slab_allocator_settings.large_threshold <= s.slab_allocator_settings.max_slab_size);
+    }
+}
+
+/// Android MeshAllocator slab caps (#7981): prevents `1.5^11` (86.5 MiB) and `1.5^12`
+/// (129.8 MiB) dedicated vertex-slab reallocations and synchronous `vkCmdCopyBuffer` stalls.
+const ANDROID_MAX_MESH_SLAB_BYTES: u64 = 64 * 1024 * 1024;
+const ANDROID_LARGE_MESH_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+
+fn android_mesh_allocator_settings() -> bevy::render::mesh::allocator::MeshAllocatorSettings {
+    let mut settings = bevy::render::mesh::allocator::MeshAllocatorSettings::default();
+    settings.slab_allocator_settings.max_slab_size = ANDROID_MAX_MESH_SLAB_BYTES;
+    settings.slab_allocator_settings.large_threshold = ANDROID_LARGE_MESH_THRESHOLD_BYTES;
+    settings
 }
 
 #[cfg(test)]

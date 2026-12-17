@@ -57,12 +57,20 @@
 //!   revive of another guest reach the host alone; the host passes each on
 //!   (`Link::relay_door`, `relay_unlock`, `relay_revive`) once its check passes
 //!   (`super::take_events`).
+//! - **Destroyed references are the host's [design].** A door or activator the host's game
+//!   destroyed (`SetDestroyed 1`, or a destruction stage with the Destroy flag) cannot be
+//!   activated ([`Value::Destroyed`]). A guest's quest scripts do not destroy references,
+//!   so without this the guest's copy stayed usable: after the Hoover Dam battle the
+//!   tower door the host's story destroyed still let the guest through [observed: a co-op
+//!   play session on 2026-12-06]. Every destroyed reference goes to every guest whatever
+//!   its place ([`destroyed_changes`]), so a guest that joins, or comes back, has them all;
+//!   one the host makes whole again goes as not destroyed.
 //! - **Perf.** Every [`PERF_EVERY`] a `replication perf:` line on each side.
 //!
 //! Solo: every system returns at once without a lobby (R1).
 
 use super::*;
-use nvf_coop::repl::{self, comp, ActorPose, Blast, Change, Digest, Effect, ItemData, Loose, PoseBone, Shadow, Shot, ShotGate, Value};
+use nvf_coop::repl::{self, comp, ActorPose, Blast, Change, Digest, Effect, Impact, ItemData, Loose, PoseBone, Shadow, Shot, ShotGate, Value};
 use std::collections::BTreeSet;
 use std::time::Instant;
 use bevy::text::FontSize;
@@ -74,6 +82,18 @@ const SUMMON_NEAR: f32 = 64.0;
 /// How long a guest that was summoned counts as being at the summon's place, though it
 /// still reports the old one while it loads (`settled_guests`) [design].
 const SUMMON_SETTLE: f32 = 15.0;
+
+/// What the guests are told of shared faction standing (`Effect::Standing`,
+/// `fnv_game::coop_standing`): whether it is on, and the host's real reputations
+/// (infamy, fame) by reputation form; off, nothing.
+type Standing = (bool, Vec<(u32, [f32; 2])>);
+
+fn standing_of(g: &fnv_game::game::Game) -> Standing {
+    if !g.coop_standing.on {
+        return (false, Vec::new());
+    }
+    (true, g.standing_to_share().into_iter().map(|(rep, [infamy, fame])| (rep.0, [infamy as f32, fame as f32])).collect())
+}
 
 /// Whether two summons go to the same place.
 fn same_summon(a: &Effect, b: &Effect) -> bool {
@@ -118,7 +138,7 @@ pub const HUD_ENV: &str = "NVF_REPLICATION_HUD";
 /// host's numbers are compared with. Without it solo runs none of this module.
 pub const PERF_ENV: &str = "NVF_REPLICATION_PERF";
 
-fn solo_perf() -> bool {
+pub(super) fn solo_perf() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var(PERF_ENV).is_ok_and(|v| v == "1"))
 }
@@ -142,6 +162,14 @@ pub(super) struct Repl {
     games_sent: Option<bool>,
     /// The lobby settings last sent to the guests (`games::sync_lobby_settings`).
     lobby_sent: Option<Vec<(String, String)>>,
+    /// The shared faction standing last sent to the guests (`fnv_game::coop_standing`).
+    standing_sent: Option<Standing>,
+    /// The host's: each guest's perks as its game last told them, until the guest's actor
+    /// holds them (`fnv_game::Game::set_coop_perks`).
+    perks_in: HashMap<u8, Vec<u32>>,
+    /// A guest's: the perks it last told the host, and when (resent when they change, when
+    /// the stream starts again and now and then).
+    perks_sent: Option<(f32, Vec<u32>)>,
     /// The host's: guests whose stream started again, to be told the animation group
     /// each reference was last asked to play (a rocket bay a script opened before they
     /// joined stays open for them).
@@ -161,6 +189,11 @@ pub(super) struct Repl {
     blasts: Vec<(Option<u8>, Option<u8>, Blast)>,
     /// Explosions the other players' games sent, to show and sound here ([`blasts_in`]).
     blasts_in: Vec<Blast>,
+    /// The host's: impacts to send on, with the guest each came from (None: this game's
+    /// own) so it is not sent back; a guest's: none ([`impacts_out`] sends at once).
+    impacts: Vec<(Option<u8>, Impact)>,
+    /// Impacts the other players' games sent, to show and sound here ([`impacts_in`]).
+    impacts_in: Vec<Impact>,
     /// Mine messages the other side sent (the sender's id: a guest's on the host, 0 on a
     /// guest), with where the sender stood, to act on once the game's checks pass
     /// ([`super::traps::traps`]).
@@ -437,6 +470,29 @@ fn in_area(world: &fnv_sim::World, r: FormId, place: Place, feet: [f32; 3]) -> b
         Place::Interior(c) => cell.is_some_and(|x| x.0 == c),
         Place::Exterior(w) => cell.and_then(|c| world.placed.world_of(c)).is_some_and(|x| x.0 == w) && (pos[0] - feet[0]).hypot(pos[1] - feet[1]) <= REACH,
     }
+}
+
+/// The host's destroyed references as a guest must hold them: each one destroyed that the
+/// guest was not sent (a guest that joins, or comes back, was sent none: all of them go), and
+/// each one sent as destroyed that is not any more (`SetDestroyed 0`). Not by area: the set
+/// is small, and a door destroyed on the far side of a load door must be dead on this side
+/// of it too when the guest gets there.
+fn destroyed_changes(shadow: &mut Shadow, destroyed: &BTreeSet<u32>) -> Vec<Change> {
+    let mut changes = Vec::new();
+    let restored: Vec<u32> = shadow.holding(comp::DESTROYED).filter(|(r, v)| **v == Value::Destroyed(true) && !destroyed.contains(r)).map(|(r, _)| r).collect();
+    for reference in restored {
+        let value = Value::Destroyed(false);
+        if shadow.take(reference, &value) {
+            changes.push(Change { reference, value });
+        }
+    }
+    for &reference in destroyed {
+        let value = Value::Destroyed(true);
+        if shadow.take(reference, &value) {
+            changes.push(Change { reference, value });
+        }
+    }
+    changes
 }
 
 /// Whether reference `r` belongs to the area of a player at `place`, `feet`: it is in it,
@@ -753,14 +809,20 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         r.dirty.clear();
         r.blasts.clear();
         r.blasts_in.clear();
+        r.impacts.clear();
+        r.impacts_in.clear();
         r.traps_in.clear();
         r.shots.clear();
         if let Some(g) = game {
             g.coop_effects = None;
+            g.coop_notices.clear();
         }
         return moved;
     }
     sim.world.set_tracking(true);
+    // Each guest's actor in this world, for the perks it told and the messages and sounds
+    // that are its alone.
+    let actors_of: HashMap<u8, FormId> = coop.peers.iter().filter_map(|(&id, p)| Some((id, p.actor?))).collect();
     // The script effects the host's scripts asked for go to every guest (§7, phase 4).
     let mut summons: Vec<(Effect, Vec<u8>)> = Vec::new();
     if let Some(g) = game {
@@ -845,6 +907,15 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             info!("replication: the lobby settings go to the guests: {} row(s)", coop.lobby_rows.len());
             effects.push(Effect::Lobby { rows: coop.lobby_rows.clone() });
         }
+        // Shared faction standing: the host's real reputations, for the guests' Pip-Boys.
+        let standing = standing_of(g);
+        if r.standing_sent.as_ref() != Some(&standing) {
+            if r.standing_sent.as_ref().is_none_or(|(was, _)| *was != standing.0) {
+                info!("replication: shared faction standing goes to the guests: {}", if standing.0 { "on" } else { "off" });
+            }
+            effects.push(Effect::Standing { shared: standing.0, reps: standing.1.clone() });
+            r.standing_sent = Some(standing);
+        }
         // The body parts gone on the host.
         effects.append(&mut r.dismembered);
         if !effects.is_empty() {
@@ -873,6 +944,30 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                 }
             }
         }
+        // What the host's scripts showed or played for one player alone (a trigger that
+        // player walked into) goes to that player.
+        for n in g.take_coop_notices() {
+            let (to, effect) = match n {
+                fnv_game::coop::CoopNotice::Shown { to, message } => (to, Effect::Shown { message: message.0 }),
+                fnv_game::coop::CoopNotice::Heard { to, sound, system } => (to, Effect::Heard { sound: sound.0, system }),
+            };
+            let Some((&id, _)) = actors_of.iter().find(|(_, a)| **a == to) else { continue };
+            info!("replication: player {} is shown or played a thing a script asked for it alone: {effect:?}", id + 1);
+            r.effects_sent += 1;
+            for item in repl::pack_effects(std::slice::from_ref(&effect), ITEM) {
+                let _ = link.send_reliable(Some(id), item);
+            }
+        }
+        // The perks each guest's game told, once its actor is in this world.
+        let told: Vec<u8> = r.perks_in.keys().copied().filter(|id| actors_of.contains_key(id)).collect();
+        for id in told {
+            if let Some(list) = r.perks_in.remove(&id) {
+                let n = g.set_coop_perks(actors_of[&id], &list);
+                info!("replication: player {} holds {n} perks and traits the host knows", id + 1);
+            }
+        }
+        // A guest that left before its actor was made takes its perks with it.
+        r.perks_in.retain(|id, _| coop.peers.contains_key(id));
         for (summon, to) in summons {
             r.effects_sent += 1;
             for &id in &to {
@@ -901,6 +996,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                 r.rules_sent = None;
                 r.games_sent = None;
                 r.lobby_sent = None;
+                r.standing_sent = None;
                 if !r.anims_for.contains(&id) {
                     r.anims_for.push(id);
                 }
@@ -971,6 +1067,18 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                         r.blasts_in.push(b);
                     }
                     r.blasts.push((Some(id), None, b));
+                } else if let Some(i) = repl::unpack_impact(&item) {
+                    // A guest's impact: as its explosion, to the other guests in sight of
+                    // it, and shown here when the host is (its damage came as hits).
+                    let from = guests.iter().find(|g| g.0 == id).map(|g| g.1);
+                    if from.zip(r.host_was).is_some_and(|(at, (here, feet))| at == here && near_point(i.pos, feet)) {
+                        r.impacts_in.push(i);
+                    }
+                    r.impacts.push((Some(id), i));
+                } else if let Some(perks) = repl::unpack_perks(&item) {
+                    // The perks and traits of a guest's character: the newest list is the
+                    // guest's (its actor takes them once it is in this world).
+                    r.perks_in.insert(id, perks);
                 } else if let Some(effects) = repl::unpack_effects(&item) {
                     // A guest behind its syncing screen: its whole area again,
                     // at a sweep now, and then the answer.
@@ -1007,6 +1115,19 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             let _ = link.send_reliable(Some(id), item.clone());
         }
     }
+    // The impacts of this game and of the guests, the same way.
+    for (from, i) in std::mem::take(&mut r.impacts) {
+        let at = blast_place(from, None, r.host_was.map(|(p, _)| p), &guests);
+        let to = impact_audience(i.pos, from, at, &guests);
+        if to.is_empty() {
+            continue;
+        }
+        let item = repl::pack_impact(&i);
+        r.effects_sent += to.len() as u64;
+        for id in to {
+            let _ = link.send_reliable(Some(id), item.clone());
+        }
+    }
     // The shots of this game that left, to the guests in sight of them (their flights are
     // drawn there for show; the damage is this world's).
     let shot_at = r.host_was.map(|(p, _)| p);
@@ -1032,6 +1153,9 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         r.last_sweep = now;
     }
     let dead = |x: FormId| script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(x));
+    // What the host's game has destroyed (`SetDestroyed`, a destruction stage): the guests
+    // must refuse it too (module notes).
+    let destroyed: BTreeSet<u32> = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.destroyed_refs().into_iter().map(|r| r.0).collect()).unwrap_or_default();
     let rolls = aw.and_then(|w| w.rolls.lock().ok().map(|m| m.clone())).unwrap_or_default();
     let children = super::enable_children(sim.world.placed);
     for &(id, place, feet, yaw) in &guests {
@@ -1045,6 +1169,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             r.dirty.iter().copied().filter(|&k| k != FormId::PLAYER_REF && in_area_or_enabling(&sim.world, &children, k, place, feet)).collect()
         };
         let mut changes = guest_changes(shadow, &area, &forced, |rf| world_values(&sim.world, rf), |rf, v| is_authored(&sim.world, rf, v));
+        changes.extend(destroyed_changes(shadow, &destroyed));
         // The actors the host draws: Life and Anim each tick, Look on a sweep.
         for n in &r.host_npcs {
             let rf = FormId(n.reference);
@@ -1092,7 +1217,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         let mut poses = Vec::new();
         let eye = [feet[0], feet[1], feet[2] + 120.0];
         for n in &r.host_npcs {
-            let pose = ActorPose { reference: n.reference, feet: n.feet, heading: n.heading, pitch: n.pitch, flags: n.flags, attacks: n.attacks }.quantised();
+            let pose = ActorPose { reference: n.reference, feet: n.feet, heading: n.heading, pitch: n.pitch, flags: n.flags, attacks: n.attacks, blocks: n.blocks }.quantised();
             let d = (n.feet[0] - feet[0]).hypot(n.feet[1] - feet[1]);
             let hz = repl::pose_hz(d, repl::in_view(eye, yaw, n.feet));
             let go = match sent.get(&n.reference) {
@@ -1116,6 +1241,32 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
     moved
 }
 
+/// How often a guest tells the host its perks when they have not changed (seconds): the
+/// host may have missed it (a stream that started again, a guest that came back) [design].
+const PERKS_EVERY: f32 = 15.0;
+
+/// The item that tells the host the guest's perks, when they changed since `sent` or it
+/// is time again (`sent`: what went last, and when); notes it as sent. Compares without
+/// allocating when unchanged.
+fn perks_due<I>(sent: &mut Option<(f32, Vec<u32>)>, perks: I, now: f32) -> Option<Vec<u8>>
+where
+    I: IntoIterator<Item = u32>,
+    I::IntoIter: Clone,
+{
+    let iter = perks.into_iter();
+    let due = match sent {
+        None => true,
+        Some((at, last)) => now - *at >= PERKS_EVERY || !last.iter().copied().eq(iter.clone()),
+    };
+    if !due {
+        return None;
+    }
+    let list: Vec<u32> = iter.collect();
+    let item = repl::pack_perks(&list);
+    *sent = Some((now, list));
+    Some(item)
+}
+
 /// A round's snapshot lag (ms) for the perf line: the (here - host) clock difference over
 /// the lowest seen (`floor`), which it lowers. A host started again resets `floor`
 /// (`Event::RelReset`).
@@ -1136,6 +1287,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
         match e {
             Event::RelReset { .. } => {
                 info!("replication: the host's stream starts again");
+                r.perks_sent = None;
                 // A host started again counts its clock from zero: the lag is measured over
                 // the new run's lowest (124204 ms read after a load's handoff, 2-6 ms
                 // before, otherwise [observed: buckallobill, in game, FNV 1.4.0.525]). Only the perf line reads it.
@@ -1167,6 +1319,14 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         if let Value::Pose { bones } = &c.value {
                             r.poses_in.push((c.reference, bones.clone()));
                         }
+                        // The host's destroyed door or activator stays unusable here too.
+                        if let (Value::Destroyed(on), Some(g)) = (&c.value, script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game)) {
+                            if g.follow_host_destroyed(FormId(c.reference), *on) {
+                                r.corrections += 1;
+                                *r.corrected.entry((c.reference, comp::DESTROYED)).or_default() += 1;
+                                info!("replication: {:#010X} is {} in the host's world: here too", c.reference, if *on { "destroyed" } else { "not destroyed" });
+                            }
+                        }
                         // This player's own pickup of the item, in this very frame, before the
                         // host's word that it took it: both took it, and the host's player has
                         // it. The pickup is asked of the host like any other (and refused).
@@ -1188,9 +1348,10 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                             }
                         }
                         // The host's verdict on whether it is hostile to the players,
-                        // for this game's compass.
+                        // this game's view of it (`Game::would_attack_player_in_view`).
                         if let (Value::Anim { hostile, .. }, Some(g)) = (&c.value, script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game)) {
                             let rf = FormId(c.reference);
+                            g.coop_verdicts.insert(rf);
                             if *hostile {
                                 g.coop_hostile.insert(rf);
                             } else {
@@ -1232,6 +1393,8 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                     guest_loose(link, r, sim, l, &mut moved);
                 } else if let Some(b) = repl::unpack_blast(&item) {
                     r.blasts_in.push(b);
+                } else if let Some(i) = repl::unpack_impact(&item) {
+                    r.impacts_in.push(i);
                 } else if let Some(t) = repl::unpack_trap(&item) {
                     // A thrown mine the host gave back, or a mine's fuse.
                     r.traps_in.push((0, t, None));
@@ -1280,12 +1443,23 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                                     }
                                     coop.host_extra = Some(extra);
                                 }
+                                Effect::Standing { shared, reps } => {
+                                    let heard: Option<std::collections::BTreeMap<FormId, [f64; 2]>> = shared.then(|| reps.iter().map(|&(rep, [infamy, fame])| (FormId(rep), [f64::from(infamy), f64::from(fame)])).collect());
+                                    if g.coop_standing.host_reputation.is_some() != heard.is_some() {
+                                        info!("replication: the host's faction standing: {}", if shared { "shared" } else { "this player's own" });
+                                    }
+                                    g.coop_standing.host_reputation = heard;
+                                }
                                 Effect::Lobby { rows } => {
                                     if coop.host_lobby.as_ref() != Some(&rows) {
                                         info!("replication: the host's lobby settings: {} row(s)", rows.len());
                                     }
                                     coop.host_lobby = Some(rows);
                                 }
+                                Effect::Shown { message } => {
+                                    g.coop_notice_message(FormId(message));
+                                }
+                                Effect::Heard { sound, system } => g.sound_requests.push(fnv_game::sound::SoundRequest { sound: FormId(sound), at: None, system, id: 0, point: None }),
                                 Effect::Rules { friendly_fire } => {
                                     if coop.friendly_fire != friendly_fire {
                                         info!("replication: the host's rules: friendly fire {}", if friendly_fire { "on" } else { "off" });
@@ -1311,6 +1485,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         flags,
                         weapon: s.weapon,
                         attacks: p.attacks,
+                        blocks: p.blocks,
                         furniture: s.furniture,
                         base: s.base,
                         level: s.level,
@@ -1333,6 +1508,13 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
         }
     }
     guest_drops(link, r, sim, phys, now);
+    // The perks and traits of this game's character, for the host's scripts that run for
+    // it (a perk trigger it walks into that asks `player.HasPerk`).
+    if let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) {
+        if let Some(item) = perks_due(&mut r.perks_sent, rt.game.player.perks.keys().map(|p| p.0), now) {
+            let _ = link.send_reliable(None, item);
+        }
+    }
     // The digest of what this game holds near its player.
     if now - r.last_digest >= DIGEST_EVERY {
         r.last_digest = now;
@@ -1477,6 +1659,8 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
         }
         // Laid down by [`corpses_in`].
         Value::Pose { .. } => false,
+        // Taken into the game's own state by [`guest_side`].
+        Value::Destroyed(_) => false,
         Value::Look { base, level, all_levels, rolls, worn } => {
             let s = slow.entry(c.reference).or_default();
             (s.base, s.level, s.all_levels, s.rolls) = (*base, *level, *all_levels, *rolls);
@@ -2035,6 +2219,80 @@ fn blast_goes(host: bool, gore: bool, remote: bool, shared: bool, own: bool) -> 
     shared && !gore && !remote && (host || own)
 }
 
+/// The impacts this game showed ([`nvf_play::combat::CombatStats::shared_impacts`]) go to the
+/// other players' games, which show and sound them where they struck. Each game decides its
+/// own shots, so an impact has one source and nothing is shown twice [design]: the host
+/// sends those it showed of its player's and its NPCs' shots, but not where a flight it sends
+/// whole landed ([`shots_out`]: the guests draw that landing themselves) nor a guest's
+/// stand-in's (that guest showed its own, and sends it); a guest sends those its own player's
+/// shots made, to the host, which shows them and passes them on to the other guests in sight
+/// of them, never back to the sender ([`impact_goes`]). Their damage already reaches the host as hits, so only
+/// the spark, decal, blood and sound go. The queue is kept only in a session that has
+/// someone to send to, and is bounded.
+pub(super) fn impacts_out(mut coop: ResMut<Coop>, mut stats: ResMut<nvf_play::combat::CombatStats>) {
+    let host = coop.link.as_ref().map(|l| l.is_host());
+    let sharing = match host {
+        Some(true) => coop.peers.values().any(|p| !p.lost),
+        Some(false) => true,
+        None => false,
+    };
+    if !sharing {
+        stats.shared_impacts = None;
+        return;
+    }
+    if stats.shared_impacts.is_none() {
+        stats.shared_impacts = Some(Vec::new());
+    }
+    let host = host == Some(true);
+    let theirs: Vec<u32> = if host { coop.peers.values().filter_map(|p| p.actor.map(|a| a.0)).collect() } else { Vec::new() };
+    let shared = stats.take_shared_impacts();
+    for i in shared.into_iter().filter(|s| impact_goes(host, s.fx.shooter.0, s.flown, &theirs)).filter_map(|s| wire_impact(s.fx)) {
+        if host {
+            coop.repl.impacts.push((None, i));
+        } else if let Some(link) = coop.link.as_ref() {
+            let _ = link.send_reliable(None, repl::pack_impact(&i));
+        }
+    }
+}
+
+/// Whether this game sends on an impact of `shooter`'s shot (see [`impacts_out`]); `flown`:
+/// it is where a flight sent whole landed ([`nvf_play::combat::SharedImpact::flown`]);
+/// `theirs`: the guests' stand-ins' references (the host's).
+fn impact_goes(host: bool, shooter: u32, flown: bool, theirs: &[u32]) -> bool {
+    if host {
+        !flown && !theirs.contains(&shooter)
+    } else {
+        shooter == FormId::PLAYER_REF.0
+    }
+}
+
+/// An impact as the item carries it (None: its place or its normal is not one the wire
+/// takes).
+fn wire_impact(fx: nvf_play::combat::ImpactFx) -> Option<Impact> {
+    let len = fx.normal.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if !fx.point.iter().all(|v| v.is_finite()) || !(0.9..=1.1).contains(&len) {
+        return None;
+    }
+    let flags = if fx.no_spray { Impact::NO_SPRAY } else { 0 } | if fx.no_decal { Impact::NO_DECAL } else { 0 };
+    Some(Impact { ipct: fx.impact.0, pos: fx.point, normal: fx.normal, actor: fx.actor.unwrap_or(0), flags })
+}
+
+/// The impacts the other players' games sent: shown and sounded as this game's own are, with
+/// no shooter (nobody here fired, so no detection event). Not stored: they go on while the
+/// game is in play and are dropped with their message otherwise.
+pub(super) fn impacts_in(mut coop: ResMut<Coop>, mut shown: MessageWriter<nvf_play::combat::RemoteImpact>) {
+    for i in std::mem::take(&mut coop.repl.impacts_in) {
+        shown.write(nvf_play::combat::RemoteImpact {
+            impact: FormId(i.ipct),
+            point: i.pos,
+            normal: i.normal,
+            actor: Some(i.actor).filter(|a| *a != 0),
+            no_spray: i.flags & Impact::NO_SPRAY != 0,
+            no_decal: i.flags & Impact::NO_DECAL != 0,
+        });
+    }
+}
+
 /// How an explosion is drawn, as the item carries it (every look goes, the water's thrown-up
 /// surface as any other).
 fn wire_look(look: nvf_play::combat::ExplosionLook) -> u8 {
@@ -2239,6 +2497,7 @@ fn comp_name(c: u8) -> &'static str {
         comp::EXISTS => "exists",
         comp::ANIM => "anim",
         comp::ITEM => "item",
+        comp::DESTROYED => "destroyed",
         _ => "?",
     }
 }
@@ -2248,7 +2507,12 @@ const BLAST_SIGHT: f32 = REACH;
 
 /// Whether `b` went off within [`BLAST_SIGHT`] of `feet`.
 fn near_blast(b: &Blast, feet: [f32; 3]) -> bool {
-    (0..3).map(|i| (b.pos[i] - feet[i]).powi(2)).sum::<f32>() <= BLAST_SIGHT * BLAST_SIGHT
+    near_point(b.pos, feet)
+}
+
+/// Whether `pos` is within [`BLAST_SIGHT`] of `feet`.
+fn near_point(pos: [f32; 3], feet: [f32; 3]) -> bool {
+    (0..3).map(|i| (pos[i] - feet[i]).powi(2)).sum::<f32>() <= BLAST_SIGHT * BLAST_SIGHT
 }
 
 /// The place a blast went off in, for [`blast_audience`]: its sender's (`from`, a guest),
@@ -2267,8 +2531,13 @@ fn blast_place(from: Option<u8>, by: Option<u8>, host_at: Option<Place>, guests:
 /// sender's, not the blast's own cell: a blast far from the host's player in another cell
 /// is taken to be in the host's [design].
 fn blast_audience(b: &Blast, from: Option<u8>, at: Option<Place>, guests: &[GuestAt]) -> Vec<u8> {
+    impact_audience(b.pos, from, at, guests)
+}
+
+/// The same for anything that took place at `pos` (a blast, an impact).
+fn impact_audience(pos: [f32; 3], from: Option<u8>, at: Option<Place>, guests: &[GuestAt]) -> Vec<u8> {
     let Some(at) = at else { return Vec::new() };
-    guests.iter().filter(|g| Some(g.0) != from && g.1 == at && near_blast(b, g.2)).map(|g| g.0).collect()
+    guests.iter().filter(|g| Some(g.0) != from && g.1 == at && near_point(pos, g.2)).map(|g| g.0).collect()
 }
 
 /// The guests a shot that left the host's game in `at` (None: not known, so to nobody) is
@@ -2561,6 +2830,26 @@ mod tests {
     }
 
     #[test]
+    fn an_impact_goes_to_the_guests_in_its_place_and_in_sight_not_back_to_its_sender() {
+        let here = Place::Exterior(0xDA726);
+        let guests: Vec<GuestAt> = vec![(0, here, [100.0, 0.0, 0.0], 0.0), (1, here, [REACH + 1.0, 0.0, 0.0], 0.0), (2, Place::Interior(0x1555FD), [100.0, 0.0, 0.0], 0.0), (3, here, [0.0, -2000.0, 0.0], 0.0)];
+        assert_eq!(impact_audience([0.0; 3], None, Some(here), &guests), vec![0, 3], "the host's: in place and in sight");
+        assert_eq!(impact_audience([0.0; 3], Some(0), Some(here), &guests), vec![3], "a guest's: not itself");
+        assert!(impact_audience([0.0; 3], None, None, &guests).is_empty(), "no place known: nobody");
+    }
+
+    #[test]
+    fn an_impact_goes_on_the_wire_only_as_one_the_wire_takes() {
+        use nvf_play::combat::ImpactFx;
+        let fx = ImpactFx { impact: FormId(0x1234), shooter: FormId::PLAYER_REF, point: [1.0, 2.0, 3.0], normal: [0.0, 0.0, 1.0], dir: [0.0, 0.0, -1.0], actor: Some(0x10_2030), no_spray: true, no_decal: false, splatter: false, shot: None };
+        let i = wire_impact(fx).unwrap();
+        assert_eq!((i.ipct, i.actor, i.flags), (0x1234, 0x10_2030, Impact::NO_SPRAY));
+        assert_eq!(wire_impact(ImpactFx { actor: None, no_decal: true, ..fx }).map(|i| (i.actor, i.flags)), Some((0, Impact::NO_SPRAY | Impact::NO_DECAL)));
+        assert!(wire_impact(ImpactFx { normal: [0.0; 3], ..fx }).is_none(), "no normal");
+        assert!(wire_impact(ImpactFx { point: [f32::NAN, 0.0, 0.0], ..fx }).is_none(), "not finite");
+    }
+
+    #[test]
     fn a_guests_meltdown_follows_the_guests_place_and_reaches_the_guest_itself() {
         let b = Blast { explosion: 0x0001_540D, pos: [0.0, 0.0, 0.0], look: Blast::OWN };
         let (hosts, elsewhere) = (Place::Exterior(0xDA726), Place::Interior(0x1555FD));
@@ -2575,6 +2864,19 @@ mod tests {
         assert_eq!(blast_place(None, None, Some(hosts), &guests), Some(hosts), "the host's own: the host's place");
         assert_eq!(blast_place(Some(2), None, Some(hosts), &guests), Some(elsewhere), "a guest's own: its place");
         assert_eq!(blast_place(None, Some(9), Some(hosts), &guests), None, "a guest gone: nobody");
+    }
+
+    #[test]
+    fn an_impact_goes_on_once_where_no_other_game_draws_it() {
+        let npc = 0x0010_0A01;
+        let stand_in = 0xFF00_0801;
+        let theirs = [stand_in];
+        assert!(impact_goes(true, FormId::PLAYER_REF.0, false, &theirs) && impact_goes(true, npc, false, &theirs), "the host sends its player's and its NPCs' bullets'");
+        assert!(!impact_goes(true, npc, true, &theirs), "...not where a flame, beam or missile it sends whole landed: the guests draw that landing");
+        assert!(!impact_goes(true, FormId::PLAYER_REF.0, true, &theirs), "its player's flight neither");
+        assert!(!impact_goes(true, stand_in, false, &theirs), "...nor a guest's stand-in's: that guest showed its own and sends it");
+        assert!(impact_goes(false, FormId::PLAYER_REF.0, false, &[]) && impact_goes(false, FormId::PLAYER_REF.0, true, &[]), "a guest sends its own player's, a flight's too (the host sends no stand-in's shot)");
+        assert!(!impact_goes(false, npc, false, &[]), "...and not another actor's");
     }
 
     #[test]
@@ -3612,5 +3914,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The host's destroyed references reach a guest once, and every one of them reaches
+    /// a guest that joins (an empty shadow); one made whole goes as not destroyed.
+    #[test]
+    fn destroyed_references_reach_every_guest_once_and_a_late_one_whole() {
+        let mut early = Shadow::default();
+        let mut now: BTreeSet<u32> = [0x0013_3881].into_iter().collect();
+        assert_eq!(destroyed_changes(&mut early, &now), vec![Change { reference: 0x0013_3881, value: Value::Destroyed(true) }]);
+        assert!(destroyed_changes(&mut early, &now).is_empty(), "sent once");
+        now.insert(0x0013_3899);
+        assert_eq!(destroyed_changes(&mut early, &now), vec![Change { reference: 0x0013_3899, value: Value::Destroyed(true) }]);
+        // A guest that joins now holds nothing yet: both go.
+        let mut late = Shadow::default();
+        let mut both: Vec<u32> = destroyed_changes(&mut late, &now).iter().map(|c| c.reference).collect();
+        both.sort_unstable();
+        assert_eq!(both, vec![0x0013_3881, 0x0013_3899]);
+        // The host's game has one whole again.
+        now.remove(&0x0013_3881);
+        for shadow in [&mut early, &mut late] {
+            assert_eq!(destroyed_changes(shadow, &now), vec![Change { reference: 0x0013_3881, value: Value::Destroyed(false) }]);
+            assert!(destroyed_changes(shadow, &now).is_empty());
+        }
+        // Destroyed again: it goes again.
+        now.insert(0x0013_3881);
+        assert_eq!(destroyed_changes(&mut early, &now), vec![Change { reference: 0x0013_3881, value: Value::Destroyed(true) }]);
+    }
+
+    /// A guest tells the host its perks when they change, when the stream starts again
+    /// and now and then; not on every tick.
+    #[test]
+    fn a_guest_tells_the_host_its_perks_when_they_change_and_now_and_then() {
+        let mut sent = None;
+        let perks = vec![0x000E_D568, 0x0001_5A2C];
+        let first = perks_due(&mut sent, perks.iter().copied(), 1.0).expect("the first time");
+        assert_eq!(repl::unpack_perks(&first), Some(perks.clone()));
+        assert!(perks_due(&mut sent, perks.iter().copied(), 2.0).is_none(), "unchanged");
+        assert!(perks_due(&mut sent, perks.iter().copied(), 1.0 + PERKS_EVERY - 0.1).is_none());
+        assert!(perks_due(&mut sent, perks.iter().copied(), 1.0 + PERKS_EVERY).is_some(), "again, in case it was missed");
+        let more = vec![0x000E_D568, 0x0001_5A2C, 0x0100_0801];
+        assert_eq!(repl::unpack_perks(&perks_due(&mut sent, more.iter().copied(), 17.0).expect("changed")), Some(more));
+        // The stream started again: nothing sent yet.
+        sent = None;
+        assert!(perks_due(&mut sent, std::iter::empty(), 18.0).is_some(), "a character with none says so");
     }
 }

@@ -70,6 +70,8 @@ pub enum Kind {
     Full,
     Who,
     Kicked,
+    /// The host's game starts again for a load (`Msg::Restarting`): from the host only.
+    Restarting,
     State,
     Ping,
     Bye,
@@ -142,12 +144,17 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Rel => r(300.0, 1.5 * REL_PACKETS as f32 * TICKS),
         Kind::Hello => r(10.0, 5.0),
         Kind::Look => r(10.0, 5.0),
-        Kind::Bye | Kind::Welcome | Kind::Full | Kind::Who | Kind::Kicked | Kind::Names => r(10.0, 10.0),
+        Kind::Bye | Kind::Welcome | Kind::Full | Kind::Who | Kind::Kicked | Kind::Restarting | Kind::Names => r(10.0, 10.0),
         Kind::Item(repl_kind::CARRY) => r(60.0, 30.0),
         Kind::Item(repl_kind::LOOSE) => r(20.0, 10.0),
         Kind::Item(repl_kind::DIGEST) => r(16.0, 4.0),
         Kind::Item(repl_kind::EFFECTS) => r(1.0, 0.2),
         Kind::Item(repl_kind::BLAST) => r(24.0, 12.0),
+        // An automatic weapon's shots, a few a second each with its spark, decal and blood
+        // [design: a burst of 40, 30 a second, as a hit's].
+        Kind::Item(repl_kind::IMPACT) => r(40.0, 30.0),
+        // A perk list is small and changes seldom: a burst of 4, one a second [design].
+        Kind::Item(repl_kind::PERKS) => r(4.0, 1.0),
         Kind::Item(repl_kind::TRAP) => r(16.0, 8.0),
         Kind::Item(crate::codemod_net::CODEMOD_REL) => r(128.0, 96.0),
         Kind::CodemodUnreliable => r(96.0, 64.0),
@@ -214,6 +221,11 @@ pub trait FormCheck: Send + Sync {
         let _ = form;
         true
     }
+    /// An impact record (IPCT). By default every form passes.
+    fn impact(&self, form: u32) -> bool {
+        let _ = form;
+        true
+    }
     /// Whether `data` (a dropped item's condition, mods, saved magazine and owner) is
     /// possible for `form`: mods only in slots the weapon has, none on anything else, an
     /// owner that is a form the host knows. By default every one passes.
@@ -228,6 +240,11 @@ pub trait FormCheck: Send + Sync {
     }
     /// An explosion record (EXPL). By default every form passes.
     fn explosion(&self, form: u32) -> bool {
+        let _ = form;
+        true
+    }
+    /// An ammunition record (AMMO). By default every form passes.
+    fn ammo(&self, form: u32) -> bool {
         let _ = form;
         true
     }
@@ -479,7 +496,7 @@ impl Guard {
             return Err(Reason::Rate);
         }
         match msg {
-            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => Err(Reason::HostOnly),
+            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Restarting | Msg::Names { .. } => Err(Reason::HostOnly),
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => Err(Reason::HostOnly),
             Msg::Revive { perks, .. } => {
                 *perks &= revive_perk::KNOWN;
@@ -607,6 +624,9 @@ fn bounded(ok: bool) -> Result<Option<LastState>, Reason> {
     }
 }
 
+/// All [`PlayerState::more`] bits defined by this protocol revision.
+const KNOWN_MORE: u8 = more_flag::SWIMMING | more_flag::COMBAT | more_flag::NO_TRAVEL | more_flag::IN_MENU | more_flag::MELTDOWN | more_flag::LOADING | more_flag::BLOCKING;
+
 /// Finite, within the world, the angles wrapped, the worn list within its bound.
 fn state_bounds(s: &mut PlayerState) -> Result<(), Reason> {
     if !s.feet.iter().chain([&s.yaw, &s.pitch, &s.emote.t]).all(|v| v.is_finite()) {
@@ -617,8 +637,7 @@ fn state_bounds(s: &mut PlayerState) -> Result<(), Reason> {
         return Err(Reason::Bounds);
     }
     // The small enumerations and bit sets stay within what the protocol defines.
-    let known_more = more_flag::SWIMMING | more_flag::COMBAT | more_flag::NO_TRAVEL | more_flag::IN_MENU | more_flag::MELTDOWN;
-    if s.pipboy > 2 || s.attack_kind > attack::POWER_RIGHT || s.emote.phase > emote::ONCE || !(0.0..=EMOTE_T_MAX).contains(&s.emote.t) || s.more & !known_more != 0 {
+    if s.pipboy > 2 || s.attack_kind > attack::POWER_RIGHT || s.emote.phase > emote::ONCE || !(0.0..=EMOTE_T_MAX).contains(&s.emote.t) || s.more & !KNOWN_MORE != 0 {
         return Err(Reason::Bounds);
     }
     if s.has(flag::LIGHT) {
@@ -856,14 +875,32 @@ mod tests {
             PlayerState { emote: EmoteState { phase: emote::ONCE + 1, ..EmoteState::default() }, ..at(0.0, 0.0) },
             PlayerState { emote: EmoteState { t: -1.0, ..EmoteState::default() }, ..at(0.0, 0.0) },
             PlayerState { emote: EmoteState { t: EMOTE_T_MAX + 1.0, ..EmoteState::default() }, ..at(0.0, 0.0) },
-            PlayerState { more: 0x20, ..at(0.0, 0.0) },
             PlayerState { more: 0x80, ..at(0.0, 0.0) },
         ];
         for s in bad {
             assert_eq!(check(&mut g, &mut state(s), now), refused(Reason::Bounds), "{s:?}");
         }
-        let good = PlayerState { pipboy: 2, attack_kind: attack::POWER_RIGHT, emote: EmoteState { phase: emote::ONCE, t: EMOTE_T_MAX, ..EmoteState::default() }, more: 31, ..at(0.0, 0.0) };
+        // Reject every unassigned `more` bit dynamically (stays parallel-safe when LOADING 0x20 lands
+        // alongside BLOCKING 0x40, while 0x80 remains unassigned).
+        assert_ne!(KNOWN_MORE & more_flag::BLOCKING, 0);
+        assert_ne!(KNOWN_MORE & more_flag::LOADING, 0);
+        assert_eq!(KNOWN_MORE & 0x80, 0);
+        for bit in (0u8..8).map(|i| 1u8 << i).filter(|&b| b & KNOWN_MORE == 0) {
+            let s = PlayerState { more: bit, ..at(0.0, 0.0) };
+            assert_eq!(check(&mut g, &mut state(s), now), refused(Reason::Bounds), "unknown more bit {bit:#04x}");
+        }
+        let good = PlayerState { pipboy: 2, attack_kind: attack::POWER_RIGHT, emote: EmoteState { phase: emote::ONCE, t: EMOTE_T_MAX, ..EmoteState::default() }, more: KNOWN_MORE, ..at(0.0, 0.0) };
         assert_eq!(check(&mut g, &mut state(good), now), Verdict::Accept);
+    }
+
+    #[test]
+    fn loading_more_flag_is_accepted_and_unknown_high_bit_is_dropped() {
+        let now = Instant::now();
+        let mut g = Guard::default();
+        let all_known = more_flag::SWIMMING | more_flag::COMBAT | more_flag::NO_TRAVEL | more_flag::IN_MENU | more_flag::MELTDOWN | more_flag::LOADING;
+        assert_eq!(check(&mut g, &mut state(PlayerState { more: more_flag::LOADING, ..at(0.0, 0.0) }), now), Verdict::Accept);
+        assert_eq!(check(&mut g, &mut state(PlayerState { more: all_known, ..at(0.0, 0.0) }), now), Verdict::Accept);
+        assert_eq!(check(&mut g, &mut state(PlayerState { more: 0x80, ..at(0.0, 0.0) }), now), refused(Reason::Bounds));
     }
 
     #[test]

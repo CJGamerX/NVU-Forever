@@ -59,12 +59,14 @@ pub mod codemod_p3g;
 pub mod codemod_p3h;
 pub mod codemod_audio_live;
 pub mod codemod_p4a;
+pub mod codemod_p4b;
 pub mod console;
 pub mod soft_keyboard;
 pub mod editor;
 pub mod container_anim;
 pub mod control;
 pub mod controller_aim;
+pub mod coop_chat;
 pub mod coop_companions;
 pub mod coop_downed;
 pub mod coop_hold;
@@ -325,6 +327,52 @@ pub enum PlayState {
     /// Behind a loading screen ([`loading`]): nothing happens in the world until the
     /// destination is loaded.
     Loading,
+}
+
+/// The steps of [`PlaySet::Scripts`], in this order (#7899). Every system of the set that
+/// touches the script runtime (`script::ScriptState`) is in one, so no two of them run in
+/// whichever order Bevy's executor picks; the test `tests/play_schedule.rs` checks it.
+/// `script::ScriptPlugin` chains them.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScriptStep {
+    /// The player's state the scripts read, handed over (`script_input`).
+    Handover,
+    /// A new game taken over, then the keys of the scripts' own screens (the script HUD's
+    /// menus, the tutorial and book menus): they take the frame's keys first.
+    Keys,
+    /// The Pip-Boy's lowering, which scripts read this frame (`pipboy`).
+    PipBoy,
+    /// Character creation's Vigor Tester screen (`chargen::vigor`).
+    Chargen,
+    /// The code mods' world changes, before scripts see the world: forms, references and
+    /// their dialogue (Phase 2C), then recipes, vendors and notes (2C.1), then the
+    /// vehicles' telemetry after physics (2D) [design].
+    CodeModForms,
+    CodeModWorld,
+    CodeModVehicles,
+    /// The dialogue screen's input (touch first) and what it publishes to the menu tiles.
+    Dialogue,
+    /// The tutorial menu's tiles, after its keys.
+    Tutorial,
+    /// The player's heading handed to the simulation, the scripts' frame
+    /// (`script::run_scripts`) and the heading they set handed back.
+    Run,
+    /// The code mods' hooks on what the scripts did this frame (Phase 2B).
+    CodeModHooks,
+    /// Phase 4B runtime bridge (cutscenes, VATS weakpoints, radio, destructibles) [design].
+    CodeModPhase4b,
+    /// What follows from the scripts' frame: world aids, control locks, the player walked or
+    /// held, the clock's rate, exits.
+    After,
+}
+
+impl ScriptStep {
+    /// Puts this step in [`PlaySet::Scripts`]: done by each plugin that adds a system to
+    /// it, so the system stays in the set in apps built without `script::ScriptPlugin`
+    /// (tests), which chains the steps.
+    pub(crate) fn configure(self, app: &mut App) {
+        app.configure_sets(Update, self.in_set(PlaySet::Scripts));
+    }
 }
 
 /// Order of the play systems within `Update`.
@@ -614,6 +662,8 @@ impl Plugin for PlayPlugin {
             .add_plugins(pipboy::PipBoyPlugin)
             .add_plugins(terminal::TerminalPlugin)
             .add_plugins((coop_hold::CoopHoldPlugin, coop_downed::CoopDownedPlugin, coop_mates::CoopMatesPlugin, coop_subtitles::CoopSubtitlesPlugin, coop_skip::CoopSkipPlugin))
+            // Co-op text chat: the line, the host's checks, the bubbles' text (#8124).
+            .add_plugins(coop_chat::CoopChatPlugin)
             .add_plugins(tutorial_menu::TutorialMenuPlugin)
             .add_plugins(book_menu::BookMenuPlugin)
             .add_plugins(credits::CreditsPlugin)
@@ -680,7 +730,8 @@ impl Plugin for PlayPlugin {
             .add_plugins(codemod_p2b1::CodemodPhase2b1Plugin)
             .add_plugins(codemod_p2c::Phase2cPlugin)
             .add_plugins(codemod_p2c1::CodemodPhase2c1Plugin)
-            .add_plugins(codemod_p2d::CodemodPhase2dPlugin);
+            .add_plugins(codemod_p2d::CodemodPhase2dPlugin)
+            .add_plugins(codemod_p4b::CodemodPhase4bPlugin);
         test_aid::setup(app);
         stress::setup(app);
         if benchmark {

@@ -33,8 +33,15 @@ pub mod kind {
     pub const BLAST: u8 = 0x13;
     /// Both ways: mines and traps ([`super::Trap`]).
     pub const TRAP: u8 = 0x14;
+    /// Guest to host: the perks and traits the guest's character holds ([`super::pack_perks`]),
+    /// for the scripts the host runs on its behalf (a trigger it walked into that asks
+    /// `player.HasPerk`).
+    pub const PERKS: u8 = 0x15;
     /// Host to guest: a shot whose flight the guest draws, for show only ([`super::Shot`]).
     pub const SHOT: u8 = 0x16;
+    /// Both ways: an impact (a bullet's spark, decal, blood and sound) that took place in the
+    /// sender's world ([`super::Impact`]).
+    pub const IMPACT: u8 = 0x18;
 }
 
 /// What an inventory entry carries beyond its base form, as the game's inventory keeps it
@@ -129,7 +136,9 @@ pub mod comp {
     pub const ANIM: u8 = 7;
     pub const ITEM: u8 = 8;
     pub const POSE: u8 = 9;
-    pub const COUNT: usize = 10;
+    /// Destroyed (`SetDestroyed`: a door or activator that can no longer be activated).
+    pub const DESTROYED: u8 = 10;
+    pub const COUNT: usize = 11;
 }
 
 /// A component's value.
@@ -167,6 +176,11 @@ pub enum Value {
     /// bodies knelt upright, or fell from the sky one by one, on a guest that came by
     /// after the deaths].
     Pose { bones: Vec<Option<PoseBone>> },
+    /// Destroyed in the host's world: a door or activator the host's scripts (or a
+    /// destruction stage) destroyed can no longer be activated, here either. Only the
+    /// host's world decides it (`Game::set_destroyed`'s co-op rule: a guest's quest scripts
+    /// do not destroy references).
+    Destroyed(bool),
 }
 
 /// One ragdoll body of a [`Value::Pose`]: its bone's place (game units, game space) and
@@ -213,6 +227,7 @@ impl Value {
             Value::Anim { .. } => comp::ANIM,
             Value::Item { .. } => comp::ITEM,
             Value::Pose { .. } => comp::POSE,
+            Value::Destroyed(_) => comp::DESTROYED,
         }
     }
 
@@ -231,6 +246,7 @@ impl Value {
                 b.push(*level);
             }
             Value::Life { dead } => b.push(u8::from(*dead)),
+            Value::Destroyed(d) => b.push(u8::from(*d)),
             Value::Look { base, level, all_levels, rolls, worn } => {
                 b.extend_from_slice(&base.to_le_bytes());
                 b.extend_from_slice(&level.to_le_bytes());
@@ -304,6 +320,7 @@ impl Value {
                 Value::Lock { has: f & 1 != 0, locked: f & 2 != 0, level: r.u8()? }
             }
             comp::LIFE => Value::Life { dead: r.u8()? != 0 },
+            comp::DESTROYED => Value::Destroyed(r.u8()? != 0),
             comp::LOOK => {
                 let base = r.u32()?;
                 let level = r.u16()?;
@@ -619,6 +636,92 @@ pub fn unpack_blast(item: &[u8]) -> Option<Blast> {
     r.0.is_empty().then_some(b)
 }
 
+/// An impact that took place in the sender's game: a shot's spark or dust, its decal, its
+/// blood and its sound, where the shot met a surface or an actor. The other players see
+/// and hear it there. As with [`Blast`], each game decides its own shots (a hit's damage
+/// reaches the host's world as hits), so this carries the look and the sound only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Impact {
+    /// The IPCT's form id.
+    pub ipct: u32,
+    pub pos: [f32; 3],
+    /// The surface's normal (a unit vector, within a tenth).
+    pub normal: [f32; 3],
+    /// The reference of the actor it struck (0: a surface), for the decal on its body.
+    pub actor: u32,
+    /// [`Impact::NO_SPRAY`], [`Impact::NO_DECAL`].
+    pub flags: u8,
+}
+
+impl Impact {
+    /// The impact shows no model (an actor flagged No Blood Spray).
+    pub const NO_SPRAY: u8 = 1;
+    /// The impact leaves no decal.
+    pub const NO_DECAL: u8 = 2;
+    /// Every bit a game may set.
+    pub const KNOWN: u8 = 3;
+}
+
+pub fn pack_impact(i: &Impact) -> Vec<u8> {
+    let mut out = vec![kind::IMPACT];
+    out.extend_from_slice(&i.ipct.to_le_bytes());
+    for v in i.pos.into_iter().chain(i.normal) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&i.actor.to_le_bytes());
+    out.push(i.flags);
+    out
+}
+
+/// A [`kind::IMPACT`] item (None: it does not parse, a float is not finite, the normal is
+/// not a unit vector or a flag is unknown).
+pub fn unpack_impact(item: &[u8]) -> Option<Impact> {
+    let (&k, rest) = item.split_first()?;
+    if k != kind::IMPACT {
+        return None;
+    }
+    let mut r = Reader(rest);
+    let i = Impact { ipct: r.u32()?, pos: r.finite3()?, normal: r.finite3()?, actor: r.u32()?, flags: r.u8().filter(|f| f & !Impact::KNOWN == 0)? };
+    let len = i.normal.iter().map(|v| v * v).sum::<f32>().sqrt();
+    ((0.9..=1.1).contains(&len) && r.0.is_empty()).then_some(i)
+}
+
+/// The most perks and traits a [`pack_perks`] item carries [design: a character holds a
+/// few dozen at most; far above that is a broken or hostile sender].
+pub const MAX_PERKS: usize = 256;
+
+/// The perks and traits (PERK FormIDs) a guest's character holds, for the host to answer
+/// `player.HasPerk` of the scripts it runs on that guest's behalf ([`kind::PERKS`]). Sent
+/// when they change and when the stream starts; the newest list replaces the last.
+pub fn pack_perks(perks: &[u32]) -> Vec<u8> {
+    let n = perks.len().min(MAX_PERKS);
+    let mut out = vec![kind::PERKS];
+    out.extend_from_slice(&(n as u16).to_le_bytes());
+    for p in &perks[..n] {
+        out.extend_from_slice(&p.to_le_bytes());
+    }
+    out
+}
+
+/// A [`kind::PERKS`] item (None: it does not parse, names more than [`MAX_PERKS`], names
+/// the form 0, or has bytes left over).
+pub fn unpack_perks(item: &[u8]) -> Option<Vec<u32>> {
+    let (&k, rest) = item.split_first()?;
+    if k != kind::PERKS {
+        return None;
+    }
+    let mut r = Reader(rest);
+    let n = usize::from(r.u16()?);
+    if n > MAX_PERKS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(r.u32().filter(|p| *p != 0)?);
+    }
+    r.0.is_empty().then_some(out)
+}
+
 /// Mines and traps. The host's world holds the one set of them and runs them (who sets
 /// one off, its fuse, its blast). The host alone creates disarm rewards.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -855,7 +958,23 @@ pub enum Effect {
     /// kept text (a switch's 1 or 0, a choice's name): sent when one changes and when a
     /// guest's stream starts, shown to a guest read-only. A new row needs no new message.
     Lobby { rows: Vec<(String, String)> },
+    /// Shared faction standing (the host's `shared-faction-standing` lobby row,
+    /// `fnv_game::coop_standing`): `shared` on, the host's real reputations (REPU FormID,
+    /// infamy, fame), at most [`STANDING_MAX`], for a guest's Pip-Boy to show; `shared`
+    /// off, the guest shows its own again. Sent when the row or a value changes and when a
+    /// guest's stream starts.
+    Standing { shared: bool, reps: Vec<(u32, [f32; 2])> },
+    /// A message (MESG) a host script showed for one player alone (`ShowMessage` run on
+    /// that player's behalf, a trigger it walked into): sent to that guest only, shown as
+    /// the script's own message is, in the corner.
+    Shown { message: u32 },
+    /// A sound (SOUN) a host script played for one player alone (`PlaySound`, not placed,
+    /// run on that player's behalf): sent to that guest only; `system`: PlaySound's flag.
+    Heard { sound: u32, system: bool },
 }
+
+/// Reputations an [`Effect::Standing`] carries at most (FalloutNV.esm has 13 REPU records; the add-ons and mods add more).
+pub const STANDING_MAX: usize = 32;
 
 pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
@@ -905,6 +1024,15 @@ pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
                 rec.extend_from_slice(&except.to_le_bytes());
                 rec.push(u8::from(*back));
             }
+            Effect::Shown { message } => {
+                rec.push(16);
+                rec.extend_from_slice(&message.to_le_bytes());
+            }
+            Effect::Heard { sound, system } => {
+                rec.push(17);
+                rec.extend_from_slice(&sound.to_le_bytes());
+                rec.push(u8::from(*system));
+            }
             Effect::Dismember { actor, data, part, location, exploded, point, dir } => {
                 rec.push(7);
                 rec.extend_from_slice(&actor.to_le_bytes());
@@ -924,6 +1052,17 @@ pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
             Effect::Games { extra } => {
                 rec.push(12);
                 rec.push(u8::from(*extra));
+            }
+            Effect::Standing { shared, reps } => {
+                rec.push(18);
+                rec.push(u8::from(*shared));
+                let reps: Vec<&(u32, [f32; 2])> = reps.iter().filter(|(_, v)| v.iter().all(|x| x.is_finite())).take(STANDING_MAX).collect();
+                rec.push(reps.len() as u8);
+                for (rep, [infamy, fame]) in reps {
+                    rec.extend_from_slice(&rep.to_le_bytes());
+                    rec.extend_from_slice(&infamy.to_le_bytes());
+                    rec.extend_from_slice(&fame.to_le_bytes());
+                }
             }
             Effect::Lobby { rows } => {
                 rec.push(11);
@@ -951,7 +1090,8 @@ pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
 
 /// The effects of a [`kind::EFFECTS`] item (None: it does not parse, or a float is not
 /// finite). Codes 9 and 10 are kept for the grass fire's effects, which this build does
-/// not read. Code 11 is the lobby settings and code 12 the extra-games choice.
+/// not read. Code 11 is the lobby settings, code 12 the extra-games choice and code 18 the
+/// shared faction standing.
 pub fn unpack_effects(item: &[u8]) -> Option<Vec<Effect>> {
     let (&k, rest) = item.split_first()?;
     if k != kind::EFFECTS {
@@ -971,6 +1111,18 @@ pub fn unpack_effects(item: &[u8]) -> Option<Vec<Effect>> {
             7 => Effect::Dismember { actor: r.u32()?, data: r.u32()?, part: r.u16()?, location: r.i32()?, exploded: r.u8()? != 0, point: r.finite3()?, dir: r.finite3()? },
             8 => Effect::Sync { serial: r.u32()?, done: r.u8()? != 0 },
             12 => Effect::Games { extra: r.u8()? != 0 },
+            18 => {
+                let shared = r.u8()? != 0;
+                let n = r.u8()? as usize;
+                if n > STANDING_MAX {
+                    return None;
+                }
+                let mut reps = Vec::with_capacity(n);
+                for _ in 0..n {
+                    reps.push((r.u32()?, [r.finite()?, r.finite()?]));
+                }
+                Effect::Standing { shared, reps }
+            }
             11 => {
                 let n = r.u8()?;
                 let mut rows = Vec::with_capacity(n as usize);
@@ -981,6 +1133,8 @@ pub fn unpack_effects(item: &[u8]) -> Option<Vec<Effect>> {
                 }
                 Effect::Lobby { rows }
             }
+            16 => Effect::Shown { message: r.u32()? },
+            17 => Effect::Heard { sound: r.u32()?, system: r.u8()? != 0 },
             _ => return None,
         });
     }
@@ -1018,6 +1172,11 @@ impl Shadow {
         self.held.iter().filter(move |((r, _), _)| *r == reference).map(|(_, v)| v)
     }
 
+    /// The references the guest holds a value of component `comp` for, as sent.
+    pub fn holding(&self, comp: u8) -> impl Iterator<Item = (u32, &Value)> {
+        self.held.iter().filter(move |((_, c), _)| *c == comp).map(|((r, _), v)| (*r, v))
+    }
+
     pub fn clear(&mut self) {
         self.held.clear();
     }
@@ -1033,7 +1192,7 @@ impl Shadow {
 
 // ---- the compact actor stream ---------------------------------------------------------
 
-/// One moving actor's pose, [`ACTOR_BYTES`] on the wire (against 45 for
+/// One moving actor's pose, [`ACTOR_BYTES`] on the wire (against 46 for
 /// `crate::net::NpcState`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActorPose {
@@ -1048,9 +1207,11 @@ pub struct ActorPose {
     pub flags: u8,
     /// Attacks begun (wrapping).
     pub attacks: u8,
+    /// `crate::net::NpcState::blocks`: blocking, and the blows its block took.
+    pub blocks: u8,
 }
 
-pub const ACTOR_BYTES: usize = 18;
+pub const ACTOR_BYTES: usize = 19;
 /// Actor poses per packet (fits the 1200-byte budget with the header).
 pub const ACTORS_PER_PACKET: usize = 60;
 const QUARTER: f32 = 4.0;
@@ -1080,6 +1241,7 @@ impl ActorPose {
         b.push(((self.pitch / std::f32::consts::FRAC_PI_2).clamp(-1.0, 1.0) * 127.0).round() as i8 as u8);
         b.push(self.flags);
         b.push(self.attacks);
+        b.push(self.blocks);
     }
 
     /// A pose as [`ActorPose::write`] wrote it; every value read is finite.
@@ -1089,7 +1251,7 @@ impl ActorPose {
         let heading = f32::from(r.u16()?) / 65536.0 * std::f32::consts::TAU;
         // -128 is past straight down; `write` never sends it (#4948).
         let pitch = f32::from((r.u8()? as i8).max(-127)) / 127.0 * std::f32::consts::FRAC_PI_2;
-        Some(ActorPose { reference, feet, heading, pitch, flags: r.u8()?, attacks: r.u8()? })
+        Some(ActorPose { reference, feet, heading, pitch, flags: r.u8()?, attacks: r.u8()?, blocks: r.u8()? })
     }
 
     /// The same pose as the guest will draw it (quantised), to compare with the last sent.
@@ -1193,7 +1355,7 @@ mod tests {
     fn item_kinds_are_unique() {
         // Each reliable item kind byte names one item: two pieces of co-op sharing a byte
         // (the shot and the mines once did) would read each other's items.
-        let kinds = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::SHOT, kind::TRAP];
+        let kinds = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT, kind::IMPACT];
         for (i, a) in kinds.iter().enumerate() {
             assert!(!kinds[i + 1..].contains(a), "item kind {a:#x} is used twice");
         }
@@ -1205,7 +1367,7 @@ mod tests {
     /// guard lets through, and none shares a number.
     #[test]
     fn the_kinds_are_ones_the_guard_lets_through() {
-        let all = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::SHOT];
+        let all = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT, kind::IMPACT];
         for k in all {
             assert!(k <= crate::guard::ITEM_KIND_MAX);
         }
@@ -1300,6 +1462,20 @@ mod tests {
         assert_eq!(unpack_blast(&pack_blast(&Blast { look: 3, ..b })), None, "a look there is not");
     }
 
+    #[test]
+    fn an_impact_round_trips_and_refuses_what_is_not_one() {
+        let i = Impact { ipct: 0x0001_540D, pos: [-12000.5, 300.0, 64.25], normal: [0.0, 0.0, 1.0], actor: 0x0010_2030, flags: Impact::NO_DECAL };
+        assert_eq!(unpack_impact(&pack_impact(&i)), Some(i));
+        let mut bad = pack_impact(&i);
+        bad.push(0);
+        assert_eq!(unpack_impact(&bad), None, "trailing bytes");
+        assert_eq!(unpack_impact(&pack_impact(&i)[..8]), None, "short");
+        assert_eq!(unpack_impact(&pack_impact(&Impact { pos: [f32::NAN, 0.0, 0.0], ..i })), None, "not finite");
+        assert_eq!(unpack_impact(&pack_impact(&Impact { normal: [0.0, 0.0, 3.0], ..i })), None, "a normal that is not a unit one");
+        assert_eq!(unpack_impact(&pack_impact(&Impact { flags: 0x80, ..i })), None, "a flag there is not");
+        assert_eq!(unpack_impact(&pack_blast(&Blast { explosion: 1, pos: [0.0; 3], look: 0 })), None, "another kind");
+    }
+
     fn every_kind() -> Vec<Change> {
         vec![
             Change { reference: 0x00AB_C001, value: Value::Enabled { enabled: true, deleted: false } },
@@ -1307,6 +1483,7 @@ mod tests {
             Change { reference: 0x6, value: Value::Open(true) },
             Change { reference: 0x7, value: Value::Lock { has: true, locked: false, level: 50 } },
             Change { reference: 0x8, value: Value::Life { dead: true } },
+            Change { reference: 0x0013_3881, value: Value::Destroyed(true) },
             Change { reference: 0x9, value: Value::Look { base: 0x1F, level: 12, all_levels: true, rolls: 2, worn: vec![0x10, 0x11, 0x12] } },
             Change { reference: 0xFF00_0001, value: Value::Exists { base: 0x22, cell: 0x33, pos: [1.0; 3], rot: [0.5; 3] } },
             Change { reference: 0xA, value: Value::Anim { furniture: 0x44, weapon: 0x55, hostile: true, space: 0x0010_4C00 } },
@@ -1512,6 +1689,27 @@ mod tests {
     }
 
     #[test]
+    fn a_guests_perks_round_trip_and_refuse_what_is_not_a_list() {
+        let perks = vec![0x000E_D568, 0x0001_5A2C, 0x0100_0801];
+        assert_eq!(unpack_perks(&pack_perks(&perks)), Some(perks.clone()));
+        assert_eq!(unpack_perks(&pack_perks(&[])), Some(Vec::new()), "a character with none");
+        let mut long = pack_perks(&perks);
+        long.push(0);
+        assert_eq!(unpack_perks(&long), None, "trailing bytes");
+        assert_eq!(unpack_perks(&pack_perks(&perks)[..6]), None, "short");
+        assert_eq!(unpack_perks(&pack_perks(&[0x10, 0])), None, "the form 0");
+        assert_eq!(unpack_perks(&[kind::BLAST, 0, 0]), None, "another kind");
+        // A count past the bound does not parse, whatever follows it.
+        let mut many = vec![kind::PERKS];
+        many.extend_from_slice(&((MAX_PERKS + 1) as u16).to_le_bytes());
+        many.extend(std::iter::repeat_n(1u8, 4 * (MAX_PERKS + 1)));
+        assert_eq!(unpack_perks(&many), None);
+        // Packing keeps to the bound.
+        let all: Vec<u32> = (1..=(MAX_PERKS as u32 + 10)).collect();
+        assert_eq!(unpack_perks(&pack_perks(&all)).map(|p| p.len()), Some(MAX_PERKS));
+    }
+
+    #[test]
     fn effects_round_trip() {
         let e = vec![
             Effect::Sound { sound: 0x1, at_ref: 0x2, pos: [3.0, 4.0, 5.0] },
@@ -1532,6 +1730,11 @@ mod tests {
             Effect::Sync { serial: 7, done: true },
             Effect::Games { extra: true },
             Effect::Games { extra: false },
+            Effect::Standing { shared: true, reps: vec![(0x0011_E662, [80.0, 2.5]), (0x0012_9A7A, [0.0, 0.0])] },
+            Effect::Standing { shared: false, reps: Vec::new() },
+            Effect::Shown { message: 0x0017_4AC6 },
+            Effect::Heard { sound: 0x0016_1FC6, system: false },
+            Effect::Heard { sound: 0x0016_1FC6, system: true },
         ];
         let items = pack_effects(&e, 1100);
         assert_eq!(unpack_effects(&items[0]).unwrap(), e);
@@ -1545,8 +1748,8 @@ mod tests {
     }
 
     #[test]
-    fn a_pose_is_18_bytes_and_close_enough() {
-        let p = ActorPose { reference: 0x0010_2030, feet: [-123_456.3, 98_765.6, -1_234.9], heading: 5.0, pitch: -0.4, flags: 0x15, attacks: 200 };
+    fn a_pose_is_19_bytes_and_close_enough() {
+        let p = ActorPose { reference: 0x0010_2030, feet: [-123_456.3, 98_765.6, -1_234.9], heading: 5.0, pitch: -0.4, flags: 0x15, attacks: 200, blocks: 0x83 };
         let mut b = Vec::new();
         p.write(&mut b);
         assert_eq!(b.len(), ACTOR_BYTES);
@@ -1557,7 +1760,7 @@ mod tests {
         }
         assert!((q.heading - p.heading).abs() < 1e-3);
         assert!((q.pitch - p.pitch).abs() < 0.013);
-        assert_eq!((q.flags, q.attacks), (p.flags, p.attacks));
+        assert_eq!((q.flags, q.attacks, q.blocks), (p.flags, p.attacks, p.blocks));
         // Quantising twice changes nothing (what is compared with the last sent).
         assert_eq!(q.quantised(), q);
         // Not finite on the way in: finite on the way out.

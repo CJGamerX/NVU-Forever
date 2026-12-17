@@ -93,5 +93,18 @@ mod tests {
         }
         assert!(!include_str!("sky.rs").contains(&[&read, "(\"NVF_PLAY_DEBUG_FAIR_SUN"].concat()));
         assert!(!include_str!("cloud_shadows.rs").contains(&[&read, "(\"NVF_PLAY_DEBUG_CLOUD_SHADOWS_SOURCE"].concat()));
+        // The Physical sky's dawn and dusk steps (#8403, `NVF_PLAY_DEBUG_SKY_STEPS`, read once in
+        // sky.rs `SkyStepsAid::get`): neither the file that reads it nor the files whose terms it
+        // switches look at the environment themselves (cloud_archetypes.rs reads its preview
+        // export folder directly, so only the aid's own name is checked there).
+        for (name, text) in [
+            ("sky.rs", include_str!("sky.rs")),
+            ("atmo_luts.rs", include_str!("atmo_luts.rs")),
+            ("physical_aerial.rs", include_str!("physical_aerial.rs")),
+        ] {
+            assert!(!text.contains(&read), "{name}: use crate::dev_aids::var");
+        }
+        assert!(!include_str!("cloud_archetypes.rs").contains(&[&read, "(\"NVF_PLAY_DEBUG_SKY_STEPS"].concat()));
+        assert!(include_str!("sky.rs").contains("crate::dev_aids::var(SKY_STEPS_AID)"), "the aid comes through this module");
     }
 }

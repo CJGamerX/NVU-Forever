@@ -142,6 +142,23 @@ pub fn dispatch_event_v031(
     });
 }
 
+/// Dispatch an API 0.4 extension event (`events-v04`) to loaded API 0.4 mods.
+pub fn dispatch_event_v04(
+    rt: &mut crate::script::Runtime,
+    sim: &mut crate::sim::SimState,
+    event: fnv_codemod::phase4b::EventV04,
+) {
+    let Some(host) = rt.codemods.as_deref().and_then(|s| s.host.as_ref()).cloned() else {
+        return;
+    };
+    let Ok(mut guard) = host.try_lock() else {
+        return;
+    };
+    crate::script::with_world(rt, sim, |rt| {
+        guard.dispatch_event_v04(event, Some(&mut rt.game));
+    });
+}
+
 mod preferences;
 mod ui_xml;
 pub(crate) use preferences::display as config_value_text;
@@ -188,6 +205,7 @@ pub struct Launch {
     phase3h: Option<crate::codemod_p3h::Phase3hBridge>,
     audio_live: Option<crate::codemod_audio_live::AudioLiveBridge>,
     phase4a: Option<crate::codemod_p4a::Phase4aBridge>,
+    phase4b: Option<crate::codemod_p4b::Phase4bBridge>,
 }
 
 impl Launch {
@@ -299,6 +317,7 @@ impl Launch {
             phase3h: None,
             audio_live: None,
             phase4a: None,
+            phase4b: None,
         };
         launch.resolve();
         Some(launch)
@@ -458,6 +477,17 @@ impl Launch {
 
     pub fn phase4a_bridge(&self) -> Option<&crate::codemod_p4a::Phase4aBridge> {
         self.phase4a.as_ref()
+    }
+
+    pub fn set_phase4b_bridge(&mut self, bridge: crate::codemod_p4b::Phase4bBridge) {
+        for (id, package) in &self.discovery.packages {
+            bridge.register_package_root(id.clone(), package.folder().to_path_buf());
+        }
+        self.phase4b = Some(bridge);
+    }
+
+    pub fn phase4b_bridge(&self) -> Option<&crate::codemod_p4b::Phase4bBridge> {
+        self.phase4b.as_ref()
     }
 
     pub(crate) fn phase2d_bridge(&self) -> Option<&crate::codemod_p2d::Phase2dBridge> {
@@ -876,6 +906,10 @@ impl Session {
                             host.set_phase4a_host(Arc::new(bridge.clone()))
                                 .expect("fresh code-mod host has no guests");
                         }
+                        if let Some(bridge) = &launch.phase4b {
+                            host.set_phase4b_host(Arc::new(bridge.clone()))
+                                .expect("fresh code-mod host has no guests");
+                        }
                         host.begin_frame(game_time(game, &game.world));
                         match host.restore(session.parked.clone()) {
                             Ok(()) => {
@@ -1061,6 +1095,7 @@ impl Session {
                 status.version = package.manifest.version;
                 status.state = PlannedState::Enabled;
                 if let Some(p3g) = &self.phase3g {
+                    p3g.note_reload(id);
                     p3g.push_log(
                         fnv_codemod::phase3g::DevLogLevel::Reload,
                         id,
@@ -1279,8 +1314,12 @@ pub(crate) fn console_command(
     None
 }
 
+/// [`begin_frame`]'s set: before the frame's script input (`crate::script_input`, #7899).
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FrameBegin;
+
 pub(crate) fn schedule_frame_begin(app: &mut App) {
-    app.add_systems(PreUpdate, begin_frame);
+    app.add_systems(PreUpdate, begin_frame.in_set(FrameBegin));
 }
 
 /// Roll over before gameplay systems in Update can invoke inline hooks.

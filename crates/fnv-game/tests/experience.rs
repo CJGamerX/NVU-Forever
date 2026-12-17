@@ -303,3 +303,22 @@ fn educated_adds_two_skill_points_a_level() {
     let sheet = fnv_game::levelup::SkillSheet::of_player(&mut g, 3);
     assert_eq!(sheet.points, base + 2);
 }
+
+/// #8353: a skill a worn item or a chem raises for now (its temporary modifier) opens the
+/// level-up menu at the boosted value, but its "+" and the points it keeps go by its
+/// permanent value.
+#[test]
+fn a_temporarily_boosted_skill_still_takes_points() {
+    let f = fixture();
+    let mut g = game(&f);
+    let sheet = fnv_game::levelup::SkillSheet::of_player(&mut g, 3);
+    let (i, skill) = sheet.skills.iter().copied().enumerate().next().expect("a skill row");
+    let before = sheet.start[i];
+    assert_eq!(sheet.permanent[i], before, "nothing boosts it yet");
+    g.extra.entry(FormId::PLAYER_REF).or_default().av_temporary.insert(skill, 10.0);
+    let mut sheet = fnv_game::levelup::SkillSheet::of_player(&mut g, 3);
+    assert_eq!((sheet.start[i], sheet.permanent[i]), (before + 10, before));
+    assert!(sheet.raise(i));
+    assert_eq!(sheet.value(i), (before + 11).min(100));
+    assert_eq!(sheet.gains(), vec![(skill, 1)]);
+}

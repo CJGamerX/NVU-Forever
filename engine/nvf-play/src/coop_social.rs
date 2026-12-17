@@ -308,6 +308,7 @@ pub struct CoopSocialPlugin;
 
 impl Plugin for CoopSocialPlugin {
     fn build(&self, app: &mut App) {
+        crate::player::MoveStep::SocialHold.configure(app);
         app.init_resource::<Social>()
             .init_resource::<Tables>()
             .init_resource::<SocialMates>()
@@ -316,7 +317,7 @@ impl Plugin for CoopSocialPlugin {
             .add_systems(Update, sweep_shots)
             .add_systems(Update, social_aid_trigger.in_set(PlaySet::Input).after(crate::control::read_controls))
             .add_systems(Update, input.in_set(PlaySet::Input).after(crate::weapon_wheel::WheelRead).after(crate::flashlight::menu_key).before(crate::control::read_controls))
-            .add_systems(Update, hold.after(crate::control::enforce_locks).after(PlaySet::Input).before(PlaySet::Physics))
+            .add_systems(Update, hold.in_set(crate::player::MoveStep::SocialHold).after(crate::control::enforce_locks))
             .add_systems(Update, target.in_set(PlaySet::Activation).after(crate::activate::find_target).before(crate::activate::activate))
             .add_systems(Update, (talk, duel_step, trade_step, caravan_bridge).chain().in_set(PlaySet::Ui))
             .add_systems(Update, trade_screen.in_set(PlaySet::Ui).after(crate::menu::MenuSystems).after(trade_step))
@@ -1675,7 +1676,7 @@ mod caravan_link_tests {
         let rt = script.rt.as_ref().unwrap();
         let (forms, refs) = (rt.game.world.forms, rt.game.world.placed);
         let sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) };
-        let mate = |id| Mate { id, name: format!("P{id}"), reference: 0x1000 + u32::from(id), here: true, feet: [0.0; 3], yaw: 0.0, down: false, body: None, lost: false };
+        let mate = |id| Mate { id, name: format!("P{id}"), reference: 0x1000 + u32::from(id), here: true, feet: [0.0; 3], yaw: 0.0, down: false, body: None, lost: false, ..Mate::default() };
         let mut app = App::new();
         app.init_resource::<Time<Real>>()
             .init_resource::<Social>()

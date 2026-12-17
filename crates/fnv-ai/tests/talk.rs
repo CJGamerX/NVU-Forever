@@ -502,6 +502,27 @@ fn an_actor_walks_up_to_a_player_who_enters_its_trigger_box_and_greets() {
     assert_eq!(s.events().len(), 4, "{:?}", s.events());
 }
 
+/// A co-op host with Party mode on: the package's force greet waits at the activate
+/// distance while another player is far, and starts once they are near (`fnv_game`'s
+/// `Game::story_gate_npc`) [design, 2026-12-11; Vulpes's Nipton greet, PACK
+/// vNiptonVulpesDialogueForce, started with the guest far away].
+#[test]
+fn a_hosts_greeter_waits_for_a_far_player_in_party_mode() {
+    let f = fixture();
+    let mut s = sim(&f, R_GREET, [600.0, 300.0, 0.0]);
+    let other = s.game.world.place(FormId::PLAYER_BASE, Some(FormId(CELL)), [5000.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+    s.game.coop_actors.insert(other, "P2".into());
+    s.game.party.on = true;
+    s.run(10.0);
+    assert_eq!(s.talks(), 0, "{:?}", s.events());
+    assert!(s.game.dialogue.is_none());
+    assert!(s.game.coop_story_wait.as_ref().is_some_and(|w| w.actor == FormId(R_GREET)));
+    // The other player comes near: the greet goes on.
+    s.game.world.get(other).unwrap().pos = [500.0, 300.0, 0.0];
+    s.run(2.0);
+    assert_eq!(s.talks(), 1, "{:?}", s.events());
+}
+
 /// A pistol (WEAP animation type 3, Pistol - Ballistic [documented: xEdit
 /// wbWeaponAnimTypeEnum]) for the drawn walk (#2124, `fnv_ai::carry::drawn_walk_share`).
 const PISTOL: u32 = 0xA00;
@@ -1739,4 +1760,91 @@ fn a_find_package_after_a_player_off_the_navmesh_keeps_its_package() {
     let ev = s.events();
     assert!(ev.iter().any(|e| matches!(e, AiEvent::Found { object, act: Act::Greets, .. } if *object == FormId::PLAYER_REF)), "{ev:?}");
     assert!(flat(s.agent(R_FINDER).walker.feet, back) < 200.0, "it went up to the player");
+}
+
+/// A Dialogue package with a trigger box and `OnTrigger DisablePlayerControls`
+/// (Angela Williams's `V22WilliamsTalkToPlayerPackage` + `V22AngelaWilliamsTalkTriggerREF`
+/// shape): `script_trigger` fires when the player's 22-unit capsule enters the box's
+/// outer shell (18 units outside its face), so `Trigger::holds_actor` must agree and start
+/// the force greet instead of waiting with controls locked forever. Also verifies
+/// `holds_actor` vs `holds` at the box boundary, `SetScale`, and `SetPrimitiveBound`.
+#[test]
+fn a_dialogue_trigger_box_greets_when_player_capsule_grazes_outer_edge() {
+    use fnv_ai::goal::Trigger;
+    use fnv_nav::Place;
+
+    let f = fixture();
+    // TriggerBox covers y in [250, 950]. At y = 227 (23 units outside), even the 22-unit
+    // capsule does not touch it: HolderRef (at y = 900, within 1200 activate distance) waits.
+    let mut s = sim(&f, R_HOLD, [600.0, 227.0, 0.0]);
+    let trigger = Trigger::NearReference { reference: FormId(TRIGGER), radius: 0.0 };
+    let actor_place = Place { space: ROOM, pos: GREETER };
+    let at = |pos| Place { space: ROOM, pos };
+    assert!(!trigger.holds_actor(&s.game, actor_place, FormId(PLAYER), at([600.0, 227.0, 0.0])));
+    assert!(trigger.holds_actor(&s.game, actor_place, FormId(PLAYER), at([600.0, 232.0, 0.0])));
+    assert!(!trigger.holds(&s.game, actor_place, at([600.0, 232.0, 0.0])));
+
+    // Without live physics capsule, SetScale 0.5 scales the player fallback capsule to 11.0
+    // (excluding y = 232, 18u away), while SetPrimitiveBound Y 360 expands the box edge to
+    // y = 240 so 232 is within 11u. With live physics capsule supplied (`[22.0, 128.9]`),
+    // SetScale on the player does not shrink its collider (matching script_trigger).
+    s.game.extra.entry(FormId(PLAYER)).or_default().scale = Some(0.5);
+    assert!(!trigger.holds_actor(&s.game, actor_place, FormId(PLAYER), at([600.0, 232.0, 0.0])));
+    s.game.player.live_capsule = Some([22.0, 128.9]);
+    assert!(trigger.holds_actor(&s.game, actor_place, FormId(PLAYER), at([600.0, 232.0, 0.0])));
+    // Crouching shrinks live capsule height (128.9 * 0.62 = 79.918): below TriggerBox's
+    // bottom z = -10 at feet z = -100, standing (-100 + 128.9 = 28.9) overlaps while crouched
+    // (-100 + 79.918 = -20.082) stays clear beneath it.
+    assert!(trigger.holds_actor(&s.game, actor_place, FormId(PLAYER), at([600.0, 600.0, -100.0])));
+    s.game.player.live_capsule = Some([22.0, 128.9 * 0.62]);
+    assert!(!trigger.holds_actor(&s.game, actor_place, FormId(PLAYER), at([600.0, 600.0, -100.0])));
+    s.game.player.live_capsule = None;
+
+    // Ordinary NPCs keep SetScale scaling (`0.5` halves radius to 11.0).
+    assert!(trigger.holds_actor(&s.game, actor_place, FormId(R_COME), at([600.0, 232.0, 0.0])));
+    s.game.extra.entry(FormId(R_COME)).or_default().scale = Some(0.5);
+    assert!(!trigger.holds_actor(&s.game, actor_place, FormId(R_COME), at([600.0, 232.0, 0.0])));
+    s.game.extra.get_mut(&FormId(R_COME)).unwrap().scale = None;
+
+    s.game.run_source("TriggerBox.SetPrimitiveBound Y 360", Default::default()).unwrap();
+    assert!(trigger.holds_actor(&s.game, actor_place, FormId(PLAYER), at([600.0, 232.0, 0.0])));
+    s.game.other.jip14.primitives.remove(&FormId(TRIGGER));
+    s.game.extra.get_mut(&FormId(PLAYER)).unwrap().scale = None;
+
+    // Shape 3 (collision plane) in JIP14 primitives must not act as a trigger box.
+    let marker_trig = Trigger::NearReference { reference: FormId(MARK_WAIT), radius: 0.0 };
+    assert!(!marker_trig.has_room(&s.game));
+    s.game.other.jip14.primitives.insert(FormId(MARK_WAIT), fnv_game::nvse_jip14::ScriptPrimitive { shape: 3, bounds: [500.0, 500.0, 500.0] });
+    assert!(!marker_trig.has_room(&s.game));
+    assert!(!marker_trig.holds_actor(&s.game, actor_place, FormId(PLAYER), at([200.0, 1000.0, 0.0])));
+    s.game.other.jip14.primitives.remove(&FormId(MARK_WAIT));
+
+    s.run(2.0);
+    assert_eq!(s.talks(), 0, "{:?}", s.events());
+    assert_eq!(s.agent(R_HOLD).talk, Some(Talking::Waiting));
+
+    // Stepping to y = 232 (18 units outside y = 250) overlaps the 22-unit capsule: mimic
+    // V22AngelaWilliamsTalkTriggerREF's OnTrigger DisablePlayerControls firing there.
+    s.player_to([600.0, 232.0, 0.0]);
+    s.game.player.controls_disabled = [true, true, true, false, false, false, false];
+    s.run(7.0);
+    assert_eq!(s.talks(), 1, "capsule grazed box, must greet: {:?}", s.events());
+    assert_eq!(s.game.dialogue.as_ref().map(|c| c.actor), Some(FormId(R_HOLD)));
+    assert!(s.game.end_dialogue());
+    s.run(0.5);
+    assert_eq!(s.agent(R_HOLD).talk, Some(Talking::Done));
+
+    // Near-target case matching CampMCTermInt02 (4923, 136, 18241): HolderRef is already
+    // within activate distance (68 <= 256) at y = 900, and the player stands at y = 968
+    // (18 units outside the box's y = 950 face) with controls locked: must greet at once
+    // without logging AwaitsTrigger.
+    let mut near = sim(&f, R_HOLD, [600.0, 973.0, 0.0]);
+    near.run(1.0);
+    assert_eq!(near.talks(), 0);
+    assert!(near.events().iter().any(|e| matches!(e, AiEvent::AwaitsTrigger { .. })), "{:?}", near.events());
+    near.player_to([600.0, 968.0, 0.0]);
+    near.game.player.controls_disabled = [true, true, true, false, false, false, false];
+    near.run(1.0);
+    assert_eq!(near.talks(), 1, "near target grazing outer edge must greet immediately: {:?}", near.events());
+    assert_eq!(near.game.dialogue.as_ref().map(|c| c.actor), Some(FormId(R_HOLD)));
 }

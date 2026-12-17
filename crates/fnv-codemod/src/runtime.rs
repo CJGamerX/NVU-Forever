@@ -99,7 +99,13 @@ const GAMEPLAY_HOSTCALL_FUEL: usize = 2 * 1024 * 1024;
 /// uploaded feature matrices (docs/design/code-mods-0.4-animation.md §5.2).
 pub const MOTION_HOSTCALL_FUEL: usize = 4 * 1024 * 1024;
 pub const EPOCH_PERIOD: Duration = Duration::from_micros(500);
-const VISUAL_EPOCHS: u64 = 2;
+/// A visual tick's target (about 1 ms): the frame's visual budget starts a mod's
+/// tick only with this much left.
+const VISUAL_TARGET_EPOCHS: u64 = 2;
+/// Where a visual tick is stopped (about 8 ms of wall time). Wall time includes time
+/// the OS runs other work, so a tick past the target on a busy machine is not stopped:
+/// only a runaway one (#8093).
+const VISUAL_EPOCHS: u64 = 16;
 /// Cooperative epoch budget (`4 * 500 us`, guaranteed `>= 1.5 ms`, max `2 ms`) in `AudioDecideSet`
 /// so a 50-sound batch completes even at phase boundary while infinite loops trap promptly.
 const AUDIO_EPOCHS: u64 = 4;
@@ -433,23 +439,7 @@ fn finish_interop_linker(mut linker: Linker<Data>) -> Result<Linker<Data>> {
 fn v04_linker(engine: &Engine) -> Result<Linker<Data>> {
     let mut linker = Linker::new(engine);
     v04::CodeModHostV04::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
-    linker.allow_shadowing(true);
-    linker
-        .instance("nvforever:api/mod-interop@0.3.0")?
-        .func_wrap_async(
-            "call-mod",
-            |mut store: wasmtime::StoreContextMut<'_, Data>,
-             (target_mod_id, fn_name, payload): (String, String, Vec<u8>)| {
-                Box::new(async move {
-                    let result =
-                        v03::call_mod_with_fuel(&mut store, target_mod_id, fn_name, payload).await;
-                    Ok((result,))
-                })
-            },
-        )?;
-    linker.allow_shadowing(false);
-    wasi::link(&mut linker)?;
-    Ok(linker)
+    finish_interop_linker(linker)
 }
 
 /// A linked, export-checked component for one manifest API version.
@@ -491,6 +481,7 @@ pub struct Host {
     linker_v02: Linker<Data>,
     linker_v03: Linker<Data>,
     script_linker_v031: Linker<Data>,
+    script_linker_v04: Linker<Data>,
     linker_v031: Linker<Data>,
     linker_v04: Linker<Data>,
     cache: Option<Cache>,
@@ -512,7 +503,8 @@ pub struct Host {
     /// other than time raises it, as the tests share one engine whose epoch every
     /// parallel test's frame advances (#7120).
     visual_epochs: u64,
-    #[cfg(test)]
+    /// Epochs an audio-decide pass may run ([`AUDIO_EPOCHS`]); raised the same way, by a
+    /// test that checks something other than time (#8394).
     audio_epochs: u64,
     #[cfg(test)]
     audio_epoch_gate: Option<Arc<AtomicBool>>,
@@ -663,6 +655,7 @@ impl Host {
         let linker_v03 = v03_linker(engine)?;
         let script_engine = script_host_engine()?;
         let script_linker_v031 = v031_linker(script_engine)?;
+        let script_linker_v04 = v04_linker(script_engine)?;
         let linker_v031 = v031_linker(engine)?;
         let linker_v04 = v04_linker(engine)?;
         let cache = cache_trust.and_then(|trust| match Cache::open(trust) {
@@ -680,6 +673,7 @@ impl Host {
             linker_v02,
             linker_v03,
             script_linker_v031,
+            script_linker_v04,
             linker_v031,
             linker_v04,
             cache,
@@ -698,7 +692,6 @@ impl Host {
             saved: BTreeMap::new(),
             visual_start: 0,
             visual_epochs: VISUAL_EPOCHS,
-            #[cfg(test)]
             audio_epochs: AUDIO_EPOCHS,
             #[cfg(test)]
             audio_epoch_gate: None,
@@ -910,6 +903,19 @@ impl Host {
         Ok(())
     }
 
+    /// Attach the engine's 0.4 Cut 4A bridge (radio/stems, VATS/cinematics, destructibles).
+    pub fn set_phase4b_host(
+        &mut self,
+        adapter: Arc<dyn crate::phase4b::Phase4bHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "phase 4B host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_phase4b(adapter);
+        Ok(())
+    }
+
     pub fn set_phase3h_host(
         &mut self,
         adapter: Arc<dyn crate::phase3h::Phase3hHost>,
@@ -1029,7 +1035,7 @@ impl Host {
         // Trusted bundled script hosts import the unified 0.3 world and gate 0.2/0.3
         // APIs at runtime on `codemod.api-version()` (with host defense-in-depth).
         // Untrusted Wasm components are strictly checked against their manifest API.
-        let import_api = if is_script_host { ApiVersion::V031 } else { api };
+        let import_api = if is_script_host { ApiVersion::V04 } else { api };
         let ty = component.component_type();
         let mut imports = Vec::new();
         let mut legacy_remove = false;
@@ -1184,9 +1190,13 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V04, false) => {
-                let pre = self
-                    .linker_v04
+            (ApiVersion::V04, is_script_host) => {
+                let linker = if is_script_host {
+                    &self.script_linker_v04
+                } else {
+                    &self.linker_v04
+                };
+                let pre = linker
                     .instantiate_pre(&component)
                     .map_err(|e| e.context("link component imports"))?;
                 Prepared::V04(
@@ -1194,7 +1204,6 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V04, true) => bail!("api = \"0.4\" requires a compiled component"),
         };
         Ok((
             pre,
@@ -1712,6 +1721,10 @@ impl Host {
             .get_func(&mut store, "on-event-v031")
             .map(|f| f.typed(&store))
             .transpose()?;
+        let on_event_v04 = instance
+            .get_func(&mut store, "on-event-v04")
+            .map(|f| f.typed(&store))
+            .transpose()?;
         let on_interop_call = instance
             .get_func(&mut store, "on-interop-call")
             .map(|f| f.typed(&store))
@@ -1818,6 +1831,7 @@ impl Host {
             on_event_v02,
             on_event_v03,
             on_event_v031,
+            on_event_v04,
             on_interop_call,
             on_pre_damage,
             on_dialogue_choice,
@@ -2383,6 +2397,43 @@ impl Host {
         }
     }
 
+    /// Deliver an API 0.4 extension event (`events-v04`) to its subscribed owning mod.
+    pub fn dispatch_event_v04(
+        &mut self,
+        event: crate::phase4b::EventV04,
+        game: Option<&mut Game<'_>>,
+    ) {
+        if !self.call_stack.is_empty() {
+            return;
+        }
+        let kind_bit = event.kind().bit();
+        let owner_mod = event.owner_mod_id();
+        let mut game = game;
+        for index in 0..self.mods.len() {
+            let Some(tier) = self.mods[index].gameplay.as_ref() else {
+                continue;
+            };
+            if tier.on_event_v04.is_none() {
+                continue;
+            }
+            let data = tier.store.data();
+            if data.api < ApiVersion::V04 || !data.permissions.contains("events") {
+                continue;
+            }
+            if data.id != owner_mod {
+                continue;
+            }
+            if (data.extensions.events_v04_mask & kind_bit) == 0 {
+                continue;
+            }
+            let _ = self.run_gameplay(
+                index,
+                game.as_deref_mut(),
+                GuestCall::EventV04(v04::to_wit_event_v04(&event)),
+            );
+        }
+    }
+
     /// Drain committed interop pub-sub topic deliveries and deliver each to its
     /// subscribed API 0.3 mod (`events` + `interop.call`).
     pub fn drain_interop_topic_events(&mut self, mut game: Option<&mut Game<'_>>) {
@@ -2608,6 +2659,16 @@ impl Host {
     #[cfg(any(test, feature = "test-support"))]
     pub fn lift_visual_time_limit(&mut self) {
         self.visual_epochs = u64::MAX / 2;
+    }
+
+    /// Lets every audio-decide pass run without its wall-clock limit ([`AUDIO_EPOCHS`]),
+    /// for a test in another crate that checks something other than time: as with
+    /// [`Host::lift_visual_time_limit`], every parallel test advances the one engine's
+    /// epoch, so a busy runner stopped a test mod's `on-sounds-start` and the test read
+    /// its sound unchanged (`voice::tests` in nvf-play, #8394).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lift_audio_time_limit(&mut self) {
+        self.audio_epochs = u64::MAX / 2;
     }
 
     #[cfg(test)]
@@ -3144,7 +3205,7 @@ impl Host {
             let Some(tier) = visual.as_mut() else {
                 continue;
             };
-            if budget.saturating_sub(elapsed()) < EPOCH_PERIOD * VISUAL_EPOCHS as u32 {
+            if budget.saturating_sub(elapsed()) < EPOCH_PERIOD * VISUAL_TARGET_EPOCHS as u32 {
                 break;
             }
             tier.set_time(self.time);
@@ -3211,7 +3272,6 @@ impl Host {
                 continue;
             }
 
-            #[cfg(test)]
             let audio_epochs = self.audio_epochs;
             #[cfg(test)]
             let epoch_gate = self.audio_epoch_gate.clone();
@@ -3233,7 +3293,7 @@ impl Host {
                     tier.store.set_epoch_deadline(audio_epochs);
                 }
                 #[cfg(not(test))]
-                tier.store.set_epoch_deadline(AUDIO_EPOCHS);
+                tier.store.set_epoch_deadline(audio_epochs);
                 tier.store.data_mut().in_audio_decide = true;
                 tier.store.data().scope.begin();
                 let outcome = contain_host_panic(|| {
@@ -3348,6 +3408,7 @@ struct Tier {
     on_event_v02: Option<TypedFunc<(v02::events_v02::EventV02,), ()>>,
     on_event_v03: Option<TypedFunc<(v03::events_v03::EventV03,), ()>>,
     on_event_v031: Option<TypedFunc<(v031::events_v031::ExtensionEvent,), ()>>,
+    on_event_v04: Option<v04::EventV04Func>,
     on_interop_call: Option<InteropCallFunc>,
     on_pre_damage: Option<
         TypedFunc<
@@ -3490,6 +3551,8 @@ mod phase3g_tests;
 mod phase3h_tests;
 #[cfg(test)]
 mod phase4a_tests;
+#[cfg(test)]
+mod phase4b_tests;
 #[cfg(test)]
 mod motion_bench_tests;
 
