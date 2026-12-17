@@ -447,6 +447,10 @@ pub struct Console {
     completion: Option<Completion>,
     history: Vec<String>,
     runs: VecDeque<(String, CommandOrigin)>,
+    /// Statements of a line already entered that a change of state (a `SetPos` travel)
+    /// closed the console with, held to run when it reopens (#8482). A hand close clears
+    /// them instead [design: the issue's "a line already entered runs to its end"].
+    held: VecDeque<(String, CommandOrigin)>,
     batches: usize,
     /// The history line being shown (Up/Down), counted from the newest.
     recall: Option<usize>,
@@ -1699,7 +1703,7 @@ fn toggle(
         let world = *state.get() == PlayState::Playing || (free_cam.holds_world() && *state.get() == PlayState::Menu);
         let free = world && active.0.is_none() && !loading.active();
         if free && (pressed || by_aid || c.open_asked) {
-            set_console_open(&mut c, true, script.as_deref_mut(), sim.as_deref_mut(), reach.get());
+            set_console_open(&mut c, true, false, script.as_deref_mut(), sim.as_deref_mut(), reach.get());
             c.open_asked = false;
             // Already `Menu` under the free camera: no change of state, which would close it.
             NextState::set_if_different(&mut *next, PlayState::Menu);
@@ -1713,15 +1717,23 @@ fn toggle(
     }
 }
 
-fn set_console_open(c: &mut Console, open: bool, script: Option<&mut ScriptState>, sim: Option<&mut SimState>, reach: Option<crate::script::WorldReach<'_>>) {
+fn set_console_open(c: &mut Console, open: bool, held: bool, script: Option<&mut ScriptState>, sim: Option<&mut SimState>, reach: Option<crate::script::WorldReach<'_>>) {
     if c.open == open {
         return;
     }
     c.open = open;
     if !open {
         c.completion = None;
-        c.runs.clear();
+        // A change of state holds what is waiting so the line runs to its end (#8482);
+        // a hand close drops it.
+        if held {
+            c.held = std::mem::take(&mut c.runs);
+        } else {
+            c.runs.clear();
+        }
         c.batches = 0;
+    } else if !c.held.is_empty() {
+        c.runs.extend(c.held.drain(..));
     }
     let (key, event) = if open { ("itr:onconsoleopen", "ITR:OnConsoleOpen") } else { ("itr:onconsoleclose", "ITR:OnConsoleClose") };
     if let (Some(rt), Some(sim)) = (script.and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.handled(key)), sim) {
@@ -1736,7 +1748,7 @@ fn close(
     roots: &Query<Entity, With<ConsoleRoot>>,
     (script, sim, reach): (Option<&mut ScriptState>, Option<&mut SimState>, Option<crate::script::WorldReach<'_>>),
 ) {
-    set_console_open(c, false, script, sim, reach);
+    set_console_open(c, false, false, script, sim, reach);
     c.input.clear();
     c.cursor = None;
     c.anchor = None;
@@ -1772,7 +1784,7 @@ fn close_on_exit(
     mut reach: crate::script::ScriptReach,
 ) {
     if c.open {
-        set_console_open(&mut c, false, script.as_deref_mut(), sim.as_deref_mut(), reach.get());
+        set_console_open(&mut c, false, true, script.as_deref_mut(), sim.as_deref_mut(), reach.get());
         c.anchor = None;
         c.output_sel = None;
         c.output_focused = false;
@@ -4674,5 +4686,28 @@ mod tests {
 
         submit_line(&mut app, "repl off");
         assert!(!app.world().resource::<Console>().repl_mode);
+    }
+
+    /// #8482: a change of state holds the statements of a line already entered so the
+    /// line runs to its end when the console reopens; a hand close drops them.
+    #[test]
+    fn a_state_change_holds_a_line_and_a_hand_close_drops_it() {
+        // A change of state (a travel) holds what is waiting, so the line is not lost.
+        let mut c = Console { open: true, ..Default::default() };
+        c.runs.push_back(("player.setpos x 1".into(), CommandOrigin::Typed));
+        c.runs.push_back(("player.setpos y 2".into(), CommandOrigin::Typed));
+        set_console_open(&mut c, false, true, None, None, None);
+        assert!(!c.open);
+        assert!(c.runs.is_empty(), "the change of state takes the waiting statements");
+        assert_eq!(c.held.len(), 2, "they are held, not lost");
+        // Reopening runs the held line to its end.
+        set_console_open(&mut c, true, false, None, None, None);
+        assert!(c.open);
+        assert_eq!(c.runs, [("player.setpos x 1".to_string(), CommandOrigin::Typed), ("player.setpos y 2".to_string(), CommandOrigin::Typed)]);
+        assert!(c.held.is_empty(), "the held line drained into the queue");
+        // A hand close drops what is waiting.
+        c.runs.push_back(("player.setpos z 3".into(), CommandOrigin::Typed));
+        set_console_open(&mut c, false, false, None, None, None);
+        assert!(c.runs.is_empty() && c.held.is_empty(), "a hand close drops the waiting statements");
     }
 }
