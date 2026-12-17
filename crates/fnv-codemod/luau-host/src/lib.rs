@@ -124,6 +124,8 @@ thread_local! {
 fn api_version_tuple() -> (u32, u32, u32) {
     let v = nvforever_codemod::codemod::api_version();
     let mut parts = v.split('.');
+    // A part that does not parse falls to 0; the manifest only admits API_VERSIONS, so
+    // this is a safety net, not a path a real manifest reaches (#8471 review).
     let major = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
     let minor = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
     let patch = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
@@ -139,7 +141,7 @@ fn is_v03_or_newer() -> bool {
 }
 
 fn is_v031() -> bool {
-    nvforever_codemod::codemod::api_version() == "0.3.1"
+    api_version_tuple() >= (0, 3, 1)
 }
 
 impl ScriptHost {

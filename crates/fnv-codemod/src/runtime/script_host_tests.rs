@@ -1010,3 +1010,48 @@ end
     assert!(h.gameplay_active("v04-content"));
     assert_eq!(h.snapshot()["v04-content"].storage["defined"], b"1");
 }
+
+
+#[test]
+fn luau_v04_inherits_v031_bindings() {
+    // #8471: `api = "0.4"` is newer than 0.3.1, so the 0.3.1 bindings (installed on
+    // "0.3.1 or newer") must be present. `audio.play_voice_with_lip` is added only by
+    // the 0.3.1 install, so a 0.4 mod losing it is the exact-match bug this fixes.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("codemod.toml"),
+        r#"id = "v04-v031"
+name = "V04 V031"
+version = "0.1.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "0.4 inherits the 0.3.1 bindings"
+permissions = ["save"]
+function-prefix = "V4V31_"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.luau"),
+        r#"
+function on_init()
+    assert(type(audio) == "table", "audio must be bound on 0.4")
+    assert(type(audio.play_voice_with_lip) == "function",
+        "play_voice_with_lip (0.3.1) must be bound on 0.4")
+    storage.set("v031", "1")
+end
+"#,
+    )
+    .unwrap();
+    let pkg = Package::open(dir.path()).unwrap();
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let mut h = host();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    assert!(h.gameplay_active("v04-v031"));
+    assert_eq!(h.snapshot()["v04-v031"].storage["v031"], b"1");
+}
