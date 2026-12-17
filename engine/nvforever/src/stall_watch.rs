@@ -20,8 +20,8 @@
 //! log line can wait on such a lock too; then only this thread waits.
 //!
 //! [design] Save restoration and scripts can take more than ten seconds at startup.
-//! Allow a minute before the first frame, after the first two frames and while the
-//! loading screen is active. A hard hang still gets a dump.
+//! Start watching only once the first frame arrives. Allow a minute after frames
+//! one and two and while loading is active.
 //!
 //! A run that dumped on a stall and later crashes natively has one dump file for both (the
 //! same `crash-<stamp>-<pid>.dmp` path): the crash's wins. native_crash.rs opens the path
@@ -38,10 +38,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// How long the main loop may draw no frame before it is a stall [our choice: longer than
-/// any frame a running game has (the loading screen draws), well under the 30 s report].
+/// Seconds without a frame before reporting a stall during normal gameplay.
 pub const STALL_SECS: f32 = 10.0;
 
+/// [design] Allow a minute after frames one and two or during an active load.
 const LOAD_STALL_SECS: f32 = 60.0;
 
 /// Publish the count and loading flag together so the watch sees one complete frame.
@@ -88,7 +88,8 @@ impl Watch {
             let lasted = self.since.replace(now).map(|t| now.duration_since(t).as_secs_f32());
             return std::mem::take(&mut self.stalled).then(|| Turn::Over(lasted.unwrap_or(0.0)));
         }
-        let since = *self.since.get_or_insert(now);
+        // The first observed frame starts the clock.
+        let since = self.since?;
         let limit = if frames <= 2 || loading { LOAD_STALL_SECS } else { STALL_SECS };
         let gap = now.duration_since(since).as_secs_f32();
         (!self.stalled && gap >= limit).then(|| {
@@ -153,9 +154,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cold_start_has_no_timeout_before_the_first_frame() {
+        let start = Instant::now();
+        let mut w = Watch::default();
+        assert_eq!(w.look(0, false, start), None);
+        assert_eq!(w.look(0, false, start + Duration::from_secs(120)), None);
+        assert_eq!(w.look(1, false, start + Duration::from_secs(121)), None);
+    }
+
+    #[test]
     fn startup_and_loading_allow_slow_frames_but_report_hard_hangs() {
         let start = Instant::now();
-        for (frames, loading) in [(0, false), (1, false), (2, false), (80, true)] {
+        for (frames, loading) in [(1, false), (2, false), (80, true)] {
             let mut w = Watch::default();
             assert_eq!(w.look(frames, loading, start), None);
             assert_eq!(w.look(frames, loading, start + Duration::from_secs(11)), None);
