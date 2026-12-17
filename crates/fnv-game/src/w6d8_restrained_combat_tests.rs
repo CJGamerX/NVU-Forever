@@ -62,8 +62,9 @@ fn restrained_actor_ignores_startcombat_until_unrestrained() {
 }
 
 /// #7048: SetUnconscious 1 blocks StartCombat the way SetRestrained 1 does — an
-/// unconscious actor takes no combat target (Game::begin_combat rejects e.out_cold(),
-/// matching Game::hostility) — and SetUnconscious 0 lets it engage normally again.
+/// unconscious actor takes no combat target (Game::begin_combat rejects e.unconscious)
+/// — and SetUnconscious 0 lets it engage normally again. A knockout alone (out_cold but
+/// not SetUnconscious) leaves the existing rules: a knocked-out actor keeps its fight.
 #[test]
 fn unconscious_actor_ignores_startcombat_until_awake() {
     let (data, forms, refs) = game_fixture();
@@ -79,4 +80,24 @@ fn unconscious_actor_ignores_startcombat_until_awake() {
     assert_eq!(q(&mut g, "SetFunctionValue (GuardRef.GetUnconscious)"), XVal::Num(0.0));
     q(&mut g, "GuardRef.StartCombat Player");
     assert_eq!(q(&mut g, "SetFunctionValue (GuardRef.IsInCombat)"), XVal::Num(1.0));
+}
+
+/// #7362 [observed: captures run15b_t1 and run15b_t2]: SetRestrained 1 on a combatant
+/// ends its combat by the next settling, its StartCombat order with it, with no detection
+/// round between; unrestrained, it does not fight again until told.
+#[test]
+fn restraining_a_fighter_ends_its_combat() {
+    let (data, forms, refs) = game_fixture();
+    let world = World::new(&forms, &refs, SimConfig::default());
+    let mut g = Game::new(&data, world, GameConfig { strict: true, ..GameConfig::default() });
+    q(&mut g, "GuardRef.StartCombat Player");
+    g.settle_awareness();
+    assert_eq!(q(&mut g, "SetFunctionValue (GuardRef.IsInCombat)"), XVal::Num(1.0));
+    q(&mut g, "GuardRef.SetRestrained 1");
+    g.settle_awareness();
+    assert_eq!(q(&mut g, "SetFunctionValue (GuardRef.IsInCombat)"), XVal::Num(0.0));
+    assert!(g.awareness.forced.is_empty(), "its StartCombat order went too");
+    q(&mut g, "GuardRef.SetRestrained 0");
+    g.settle_awareness();
+    assert_eq!(q(&mut g, "SetFunctionValue (GuardRef.IsInCombat)"), XVal::Num(0.0));
 }

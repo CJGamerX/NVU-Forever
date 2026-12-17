@@ -4,7 +4,7 @@ use super::{none, yes, Args, Ctx};
 use crate::game::{menus, Game, LineLook, MessageBox};
 use crate::trace::EventKind;
 use fnv_script::vm::{ArgValue, Value};
-use fnv_sim::clock;
+use fnv_sim::{clock, FormId};
 use rand_core::RngCore;
 
 /// `ShowMessage msg [vars…] [duration]`: traced with the message text, its format
@@ -42,6 +42,17 @@ pub fn show_message(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
         None => None,
     };
     let hidden = g.hidden_buttons(m, ctx.self_ref);
+    // Run on another player's behalf (a perk trigger it walked into): a corner message
+    // without buttons or format arguments is that player's alone, shown on its screen
+    // (`crate::coop`, the trigger notes). Message boxes, messages with buttons, and
+    // messages with format arguments are out of scope and dropped instead of leaking onto
+    // the host's screen.
+    if let Some(p) = g.coop_acting.filter(|p| g.is_coop_actor(*p)) {
+        if buttons.is_empty() && !is_box && vars.is_empty() {
+            g.coop_notices.push(crate::coop::CoopNotice::Shown { to: p, message: m });
+        }
+        return none();
+    }
     // A box without buttons shows a default OK button [documented: GECK wiki ShowMessage
     // notes], which answers button 0 (#2925) [hypothesis: the default button counts as
     // index 0, as GetButtonPressed numbers the buttons from zero; inferred from SCPT
@@ -282,6 +293,8 @@ pub fn menu_mode(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// his radio call in the McCarran tower (#2796) is then his package's or idle's, not the
 /// flag's (still open in the check). The subtitle flag shows the subtitle even out of
 /// hearing, as Say's ForceSubtitles.
+/// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+/// contested-rule: say-to-no-target-look [observed: o31_218_sayto_flag, o31_218b_sayto_flag] [documented: GECK wiki SayTo, the target not made to look]
 pub fn say_to(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let speaker = ctx.subject()?;
     let (target, topic) = (a.form(0)?, a.form(1)?);
@@ -392,6 +405,25 @@ pub fn get_talked_to_pc(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Str
     Ok(Value::bool(g.extra.get(&who).is_some_and(|e| e.talked_to_pc)))
 }
 
+fn is_actor_ref(g: &Game, who: FormId) -> bool {
+    who == FormId::PLAYER_REF
+        || super::base_of(g, who)
+            .and_then(|base| g.data.sig(g.unclone(base)))
+            .is_some_and(|sig| matches!(&sig, b"NPC_" | b"CREA" | b"LVLN" | b"LVLC"))
+}
+
+/// 1 once the actor given as `param 0` has been in a conversation with the player
+/// [documented: GECK wiki GetTalkedToPCParam
+/// (`https://geckwiki.com/index.php?title=GetTalkedToPCParam`), "Same as GetTalkedToPC
+/// but takes the NPC as an argument instead of a calling reference"].
+/// [hypothesis] Returns 0 for null, missing, non-actor, or base forms. `SayTo` does not count.
+pub fn get_talked_to_pc_param(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    let Some(who) = a.opt_form(0).filter(|&who| is_actor_ref(g, who)) else {
+        return Ok(Value::bool(false));
+    };
+    Ok(Value::bool(g.extra.get(&who).is_some_and(|e| e.talked_to_pc)))
+}
+
 /// The emotion type code (0 Neutral … 7 Pained) of the response the actor is saying
 /// (`Game::dialogue_emotion`) [documented: GECK wiki GetDialogueEmotion, owner export].
 pub fn get_dialogue_emotion(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
@@ -482,6 +514,16 @@ pub fn show_recipe_menu(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
     }
     let station = ctx.subject().ok();
     g.recipe_requests.push(crate::crafting::RecipeRequest { station, category });
+    // Sync the recipe menu category before `open_menu` fires `OnMenuOpen 1077` so
+    // handlers calling `GetRecipeMenuCategory` see the opening category immediately,
+    // preserving any existing selection when re-opening the same category [design].
+    let selection = g
+        .other
+        .jip12
+        .recipe_menu
+        .and_then(|(cat, sel)| (cat == Some(category)).then_some(sel))
+        .flatten();
+    g.set_recipe_menu(Some((Some(category), selection)));
     open(g, crate::crafting::RECIPE_MENU)
 }
 

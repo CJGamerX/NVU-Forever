@@ -109,7 +109,7 @@ impl Game<'_> {
             }
             let args = subject.map(|s| vec![XVal::Ref(s.0)]).unwrap_or_default();
             if let Err(error) = self.run_function_with_seconds(&f, None, args, None, (RunCtx::default(), seconds)) {
-                self.handler_failed("JohnnyGuitar event handler".into(), error);
+                self.handler_failed(self.handler_unit(&format!("JohnnyGuitar {ev:?} handler"), &f), error);
             }
         }
     }
@@ -526,6 +526,8 @@ fn pick_val(g: &mut Game, p: Option<crate::game::MenuPick>) -> XVal {
 /// `GetAnglesBetweenPoints` `(pitch, heading)` in degrees: pitch up-positive (`+Z`),
 /// heading counter-clockwise from north (`+Y`) in `(-180, 180]` [observed:
 /// `w6_t1_01_angles_between_points`, `docs/spec-notes/jip-angles-ex.md`].
+/// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+/// contested-rule: angles-between-points-heading [observed: w6_t1_01_angles_between_points]
 pub fn angles_between_points(p0: [f64; 3], p1: [f64; 3]) -> [f64; 2] {
     let (dx, dy, dz) = (p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]);
     let pitch = dz.atan2(dx.hypot(dy)).to_degrees() + 0.0;
@@ -563,6 +565,8 @@ pub fn local_euler_degrees(rot: [f32; 3]) -> [f64; 3] {
 mod tests {
     use super::*;
 
+    // Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+    // contested-rule: angles-between-points-heading [observed: w6_t1_01_angles_between_points]
     #[test]
     fn angles_between_points_matches_observed_jip_vectors() {
         let cases: [([f64; 3], [f64; 3], [f64; 2]); 14] = [

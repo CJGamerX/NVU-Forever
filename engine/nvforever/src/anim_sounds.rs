@@ -9,13 +9,19 @@
 //!   key, except one just started.
 //!   - `Sound: <editor ID>` plays that SOUN: reloads, swings, swimming, sitting down,
 //!     an idle's claps.
+//!   - `SoundPath: <relative path>` (kNVSE, `docs/spec-notes/ext-knvse.md` §8) plays a
+//!     `.wav`/`.ogg` file or a random file from a folder under `Data\Sound\` via
+//!     [`PlaySoundPath`]: 2D at the listener in player 1st person, 3D at the actor's
+//!     position in player 3rd person and for NPCs within [`ACTOR_RANGE`].
 //!   - `Enum: Left` / `Right` play a footstep for the ground under the feet: the
 //!     Havok material of what a ray down from the feet hits (a placed object's
 //!     triangle, or the landscape texture showing most at that point: LTEX HNAM),
 //!     taken to an `FST<family><gait><side>` record. The gait is the clip's (its
 //!     `Armor…`/`Foley…` keys, else its name). Swimming is water. Ground with no
 //!     material (a placed object's box or capsule) is concrete; nothing under the
-//!     feet, or the default landscape texture, is dirt [design].
+//!     feet, or the default landscape texture, is dirt [design]. Each footfall of the
+//!     player's body in view is told as [`PlayerFootstep`] too, whatever its sound: the
+//!     third-person body motion bobs the camera on it (`third_motion.rs`).
 //!   - `Enum: ArmorWalk` … `FoleySneak` play the rustle of the armour worn (ARMO SNAM,
 //!     its own or its template's), at its chance.
 //! - **Doors** that open in place (`nvf_play::doors`): the sound keys their sequences
@@ -55,7 +61,7 @@ use crate::player_body::PlayerBody;
 use crate::world::bevy_to_game;
 use bevy::prelude::*;
 use fnv_actor::anim_sounds::{
-    Side, armour_foley, armour_step, clip_gait, footstep_candidates, footstep_family, foley_for, land_texture_material, parse, parse_script_line, passed, worn_foley, ArmourStep, FoleySound, KeySound,
+    Gait, Side, armour_foley, armour_step, clip_gait, footstep_candidates, footstep_family, foley_for, land_texture_material, normalize_sound_path, parse, parse_script_line, passed, worn_foley, ArmourStep, FoleySound, KeySound,
 };
 use fnv_combat::rng::SplitMix;
 use fnv_phys::{layers, Filter, Key, Owner};
@@ -69,7 +75,7 @@ use nvf_play::phys::PhysState;
 use nvf_play::player::{Player, BodySet};
 use nvf_play::combat::{is_dead, is_out_cold, ActorHit};
 use nvf_play::script::ScriptState;
-use nvf_play::sfx::{ActorSound, KeyedSound, PlaySound, SecondListener, Sfx, SoundSource};
+use nvf_play::sfx::{ActorSound, KeyedSound, PlaySound, PlaySoundPath, SecondListener, Sfx, SoundSource};
 use fnv_actor::anim_sounds::{creature_key_type, creature_sound, creature_sound_type_name, creature_sounds, pick_creature_sound, CreatureSound};
 use nvf_play::sim::SimState;
 use nvf_play::{Location, PlayWorld};
@@ -120,6 +126,13 @@ const RUSTLE: u32 = 101;
 const CONSCIOUS: u8 = 2;
 const MOVEMENT: u8 = 3;
 
+/// A footfall of the player's body in view landed: one of its clips' `Left`/`Right` keys
+/// passed and was due (spaced as its footsteps are, [`MIN_STEP_GAP`]), whether or not a
+/// sound was found for the ground. At most one a frame. The third-person body motion bobs
+/// the camera on it (`player_body.rs`, `third_motion.rs`).
+#[derive(Message, Clone, Copy, Debug)]
+pub struct PlayerFootstep;
+
 /// Whose clips: the player's rig (true: the first-person one) or an actor's.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Who {
@@ -140,6 +153,8 @@ struct Counts {
     armour_steps: u32,
     reload_keys: u32,
     other_keys: u32,
+    /// kNVSE `SoundPath:` keys dispatched.
+    sound_path_keys: u32,
     door_sounds: u32,
     door_record_sounds: u32,
     /// Sound keys of groups scripts play on objects.
@@ -296,7 +311,7 @@ fn ground(s: &mut AnimSounds, phys: &mut PhysState, d: &PlayWorld, world: u32, f
     if phys.world.water_surface_for(feet).is_some_and(|w| w > feet[2] + WADE_DEPTH) {
         return ("Water", false);
     }
-    let filter = Filter { exclude, exclude_layers: layers::character_ignores(), ..Default::default() };
+    let filter = Filter { exclude, exclude_layers: layers::object_ignores(), ..Default::default() };
     let from = [feet[0], feet[1], feet[2] + 30.0];
     let Some(hit) = phys.world.queries().ray(from, [0.0, 0.0, -1.0], 90.0, &filter) else { return ("Dirt", false) };
     match hit.owner {
@@ -367,6 +382,7 @@ fn sound_heard(
     s: &mut AnimSounds,
     out: &mut MessageWriter<PlaySound>,
     mut actor: Option<&mut MessageWriter<ActorSound>>,
+    path_out: &mut MessageWriter<PlaySoundPath>,
     phys: &mut Option<ResMut<PhysState>>,
     d: &PlayWorld,
     world: u32,
@@ -390,6 +406,19 @@ fn sound_heard(
                 play_key(out, actor, sound, at);
                 s.told.push((sound, source, true));
             }
+        }
+        KeySound::SoundPath(raw) => {
+            let Some(path) = normalize_sound_path(raw) else { return };
+            s.counts.sound_path_keys += 1;
+            // kNVSE SoundPath: 2D (non-positional) for player 1st person, 3D at the
+            // actor's position for player 3rd person and NPCs [documented: kNVSE Text
+            // keys reference, docs/spec-notes/ext-knvse.md §8].
+            let sound_at = match h.who {
+                Who::Player(true) => None,
+                Who::Player(false) | Who::Actor(_) => at.or(Some(feet)),
+            };
+            debug!("anim sounds: {:?} soundpath {path}", h.who);
+            path_out.write(PlaySoundPath { path, at: sound_at });
         }
         KeySound::Foot(side) => {
             if !s.step_due(h.who, FOOT) {
@@ -452,8 +481,10 @@ fn player_keys(
     mut phys: Option<ResMut<PhysState>>,
     d: Res<PlayWorld>,
     location: Res<Location>,
-    mut out: MessageWriter<PlaySound>,
+    (mut out, mut path_sounds): (MessageWriter<PlaySound>, MessageWriter<PlaySoundPath>),
+    mut footsteps: MessageWriter<PlayerFootstep>,
     mut seen: Local<Vec<(Playing, f32)>>,
+    mut p2b_hooks: Option<ResMut<nvf_play::codemod_p2b::Phase2bEventQueue>>,
 ) {
     let (Some(sfx), Some(body), Some(player)) = (sfx, body, player) else { return };
     let s = &mut *s;
@@ -486,14 +517,30 @@ fn player_keys(
     let swimming = phys.as_deref().and_then(|p| p.player.as_ref()).is_some_and(|c| c.swimming);
     let exclude: Vec<Key> = phys.as_deref().and_then(|p| p.player.as_ref()).map(|c| c.key()).into_iter().collect();
     let mut stepped = HashSet::new();
+    // A footfall due marks its time ([`AnimSounds::step_due`]): a new mark is a step.
+    let last_step = s.steps.get(&(who, FOOT)).copied();
     for (clip, key) in heard {
         // One footfall a side a frame, whatever the clips.
         if let KeySound::Foot(side) = key {
             if !stepped.insert(side) {
                 continue;
             }
+            if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(nvf_play::codemod_p2b::Phase2bHook::Footstep)) {
+                let gait = clip_gait(&clip.text_keys, &clip.name);
+                let surface_material = phys.as_deref().and_then(|p| p.player.as_ref()).and_then(|c| c.ground_info().surface_material);
+                q.push(nvf_play::codemod_p2b::Phase2bEvent::Footstep {
+                    actor: FormId::PLAYER_REF,
+                    feet: player.feet,
+                    left: side == Side::Left,
+                    surface_material,
+                    running: gait == Gait::Run,
+                });
+            }
         }
-        sound_heard(s, &mut out, None, &mut phys, &d, location.world, Heard { who, clip, key }, None, player.feet, exclude.clone(), &foley, swimming, FormId::PLAYER_REF);
+        sound_heard(s, &mut out, None, &mut path_sounds, &mut phys, &d, location.world, Heard { who, clip, key }, None, player.feet, exclude.clone(), &foley, swimming, FormId::PLAYER_REF);
+    }
+    if s.steps.get(&(who, FOOT)).copied() != last_step {
+        footsteps.write(PlayerFootstep);
     }
 }
 
@@ -657,7 +704,9 @@ fn actor_sound_sources<'a>(bp: &'a BlendPlayer, lo: Option<&'a crate::locomotion
 /// What `actor_keys` reads per animated actor.
 type ActorKeysItem<'a> = (Entity, &'a BlendPlayer, &'a GlobalTransform, Option<&'a ActorRig>, Option<&'a crate::locomotion::Locomotion>);
 
-/// [design: actor_sound_sources] Consume the actors' regular clips and real idle owner.
+/// [design: actor_sound_sources] Consume the actors' regular clips and real idle owner. The
+/// staged place's actors (behind a seamless door, `world::in_staged_place`) are not heard,
+/// as an unloaded place's are not: their own coordinates can lie near the listener's.
 #[allow(clippy::too_many_arguments)]
 fn actor_keys(
     time: Res<Time>,
@@ -670,10 +719,12 @@ fn actor_keys(
     location: Res<Location>,
     actor_world: Option<Res<crate::actors::ActorWorld>>,
     actors: Query<ActorKeysItem>,
+    staged: crate::world::StagedHold,
     script: Option<Res<ScriptState>>,
-    (mut out, mut by_actors): (MessageWriter<PlaySound>, MessageWriter<ActorSound>),
-    mut loops: MessageWriter<SoundSource>,
+    (mut out, mut by_actors, mut path_sounds): (MessageWriter<PlaySound>, MessageWriter<ActorSound>, MessageWriter<PlaySoundPath>),
+    (mut loops, mut moved): (MessageWriter<SoundSource>, Local<HashMap<Entity, Vec3>>),
     mut seen: Local<Vec<(Playing, f32)>>,
+    mut p2b_hooks: Option<ResMut<nvf_play::codemod_p2b::Phase2bEventQueue>>,
 ) {
     let (Some(sfx), Some(player)) = (sfx, player) else { return };
     let s = &mut *s;
@@ -682,13 +733,50 @@ fn actor_keys(
     let dt = time.delta_secs();
     seen.clear();
     let listener = Vec3::from_array(player.feet);
-    let mut moved: HashMap<Entity, Vec3> = HashMap::new();
+    // Built here, then swapped with `s.last_pos` (the map's memory is
+    // reused; last frame's comes back to be cleared next frame).
+    moved.clear();
+    let wants_footstep_hook = p2b_hooks
+        .as_deref()
+        .is_some_and(|q| q.wants(nvf_play::codemod_p2b::Phase2bHook::Footstep));
     for (e, bp, gt, rig, lo) in &actors {
+        if crate::world::in_staged_place(&staged, e) {
+            continue;
+        }
         let feet = bevy_to_game(gt.translation());
-        if out_of_range(feet, listener, second.as_deref()) {
+        let audible = !out_of_range(feet, listener, second.as_deref());
+        if !audible && !wants_footstep_hook {
             continue;
         }
         let who = Who::Actor(e);
+        if !audible {
+            // Deterministic gameplay footstep cue ahead of listener culling (Code Mods 0.2 Phase 2B).
+            let mut stepped = HashSet::new();
+            for (clip, phase) in actor_sound_sources(bp, lo) {
+                let now = clip.start + phase.clamp(0.0, 1.0) * clip.length();
+                for k in keys_of(&s.last, &mut seen, (who, Arc::as_ptr(clip) as usize, 0), clip, now, false) {
+                    if let Some(KeySound::Foot(side)) = parse(k) {
+                        if stepped.insert(side) {
+                            if let (Some(r), Some(q)) = (rig, p2b_hooks.as_deref_mut()) {
+                                let gait = clip_gait(&clip.text_keys, &clip.name);
+                                let surface_material = phys
+                                    .as_deref()
+                                    .and_then(|p| p.npcs.get(&r.reference))
+                                    .and_then(|n| n.ch.ground_info().surface_material);
+                                q.push(nvf_play::codemod_p2b::Phase2bEvent::Footstep {
+                                    actor: FormId(r.reference),
+                                    feet: feet.to_array(),
+                                    left: side == Side::Left,
+                                    surface_material,
+                                    running: gait == Gait::Run,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         // A creature's sounds, and its loops while it lives and is awake: an out-cold one
         // (a robot switched off by SetUnconscious or the perk's Deactivate, #5519) sounds no
         // Conscious Loop [hypothesis: the type's name].
@@ -751,22 +839,36 @@ fn actor_keys(
         let mut stepped = HashSet::new();
         for (clip, key) in heard {
             if let KeySound::Foot(side) = key {
-                // The player's tweak keeps teammates' feet quiet [design: docs/design/tweaks.md].
-                if quiet_team {
+                if !stepped.insert(side) {
                     continue;
                 }
-                if !stepped.insert(side) {
+                if let (Some(r), Some(q)) = (reference, p2b_hooks.as_deref_mut().filter(|q| q.wants(nvf_play::codemod_p2b::Phase2bHook::Footstep))) {
+                    let gait = clip_gait(&clip.text_keys, &clip.name);
+                    let surface_material = phys
+                        .as_deref()
+                        .and_then(|p| p.npcs.get(&r))
+                        .and_then(|n| n.ch.ground_info().surface_material);
+                    q.push(nvf_play::codemod_p2b::Phase2bEvent::Footstep {
+                        actor: FormId(r),
+                        feet: feet.to_array(),
+                        left: side == Side::Left,
+                        surface_material,
+                        running: gait == Gait::Run,
+                    });
+                }
+                // The player's tweak keeps teammates' feet quiet [design: docs/design/tweaks.md].
+                if quiet_team {
                     continue;
                 }
             }
             let at = feet.to_array();
             let source = FormId(reference.unwrap_or(0));
-            sound_heard(s, &mut out, Some(&mut by_actors), &mut phys, &d, location.world, Heard { who, clip, key }, Some(at), at, exclude.clone(), &foley, swimming, source);
+            sound_heard(s, &mut out, Some(&mut by_actors), &mut path_sounds, &mut phys, &d, location.world, Heard { who, clip, key }, Some(at), at, exclude.clone(), &foley, swimming, source);
         }
     }
     s.last.retain(|(w, _, _), _| matches!(w, Who::Player(_)));
     s.last.extend(seen.drain(..));
-    s.last_pos = moved;
+    std::mem::swap(&mut s.last_pos, &mut *moved);
 }
 
 /// The sounds a creature lists, by reference (see the module notes); `None` for one
@@ -930,12 +1032,15 @@ fn actor_jumps(
     }
 }
 
-/// Doors' sounds, where the door is drawn.
+/// Doors' sounds, where the door is drawn; not a door of the place staged behind a seamless
+/// door, whose coordinates the listener's place can share (`world::in_staged_place`): an
+/// unloaded place's doors are heard by nobody [design, #5771].
+#[allow(clippy::too_many_arguments)]
 fn door_sounds(
     mut s: ResMut<AnimSounds>,
     sfx: Option<Res<Sfx>>,
     mut doors: MessageReader<DoorSound>,
-    rigs: Query<(&DoorRig, &GlobalTransform)>,
+    (rigs, staged): (Query<(Entity, &DoorRig, &GlobalTransform)>, crate::world::StagedHold),
     sim: Option<Res<SimState>>,
     d: Res<PlayWorld>,
     mut out: MessageWriter<PlaySound>,
@@ -947,7 +1052,11 @@ fn door_sounds(
     let s = &mut *s;
     build(s, &sfx);
     for m in doors.read() {
-        let at = rigs.iter().find(|(r, _)| r.form_id == m.door).map(|(_, g)| bevy_to_game(g.translation()).to_array());
+        let rig = rigs.iter().find(|(_, r, _)| r.form_id == m.door);
+        if rig.is_some_and(|(e, ..)| crate::world::in_staged_place(&staged, e)) {
+            continue;
+        }
+        let at = rig.map(|(_, _, g)| bevy_to_game(g.translation()).to_array());
         let sound = match &m.key {
             Some(edid) => {
                 let found = s.sound(edid);
@@ -1007,7 +1116,7 @@ fn report(mut exit: MessageReader<AppExit>, s: Res<AnimSounds>) {
     let mut unknown: Vec<&String> = s.unknown.iter().collect();
     unknown.sort();
     info!(
-        "anim sounds summary: {} footsteps ({} by the player, {} by actors; ground: {}), {} armour rustles, {} reload keys, {} other sound keys, {} door sounds ({} from door records), {} object group sounds, {} keys without a SOUN{}; creatures: {} sounds ({}), {} hits, {} deaths, {} keys of a type not listed; the player jumped {} and landed {} times; actors jumped {} and landed {} times; {} armour footfalls",
+        "anim sounds summary: {} footsteps ({} by the player, {} by actors; ground: {}), {} armour rustles, {} reload keys, {} other sound keys, {} door sounds ({} from door records), {} object group sounds, {} keys without a SOUN{}; creatures: {} sounds ({}), {} hits, {} deaths, {} keys of a type not listed; the player jumped {} and landed {} times; actors jumped {} and landed {} times; {} armour footfalls; {} sound path keys",
         c.footsteps_player + c.footsteps_actors,
         c.footsteps_player,
         c.footsteps_actors,
@@ -1029,7 +1138,8 @@ fn report(mut exit: MessageReader<AppExit>, s: Res<AnimSounds>) {
         c.landings,
         c.actor_jumps,
         c.actor_landings,
-        c.armour_steps
+        c.armour_steps,
+        c.sound_path_keys
     );
 }
 
@@ -1039,6 +1149,7 @@ pub struct AnimSoundsPlugin;
 impl Plugin for AnimSoundsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<AnimSounds>()
+            .add_message::<PlayerFootstep>()
             .add_systems(
                 Update,
                 (player_keys.after(BodySet), actor_keys.after(crate::locomotion::drive), run_script_lines.after(BodySet).after(crate::locomotion::drive), actor_jumps, door_sounds.after(nvf_play::doors::DoorSystems), creature_hits, tell_game).chain().before(nvf_play::sfx::SfxSet),
@@ -1089,7 +1200,7 @@ mod tests {
 
     fn sound_app() -> App {
         let mut app = App::new();
-        app.add_message::<PlaySound>().add_message::<ActorSound>().add_message::<ActorHit>();
+        app.add_message::<PlaySound>().add_message::<ActorSound>().add_message::<PlaySoundPath>().add_message::<ActorHit>();
         let (lo, schema): (&'static fnv_esm::LoadOrder<'static>, &'static fnv_esm::Schema) = (Box::leak(Box::new(fnv_esm::LoadOrder::new(&[]).unwrap())), Box::leak(Box::default()));
         app.insert_resource(PlayWorld(nvf_play::PlayData {
             lo, schema, index: Box::leak(Box::default()),
@@ -1109,12 +1220,12 @@ mod tests {
         let playing = (who, 1, 0);
         let source = FormId::PLAYER_REF;
         let clip = clip(&[(0.4, "Sound: TestKey"), (0.4, "Sound: MissingKey")]);
-        let sample = move |In(now): In<f32>, mut s: ResMut<AnimSounds>, d: Res<PlayWorld>, mut out: MessageWriter<PlaySound>| {
+        let sample = move |In(now): In<f32>, mut s: ResMut<AnimSounds>, d: Res<PlayWorld>, mut out: MessageWriter<PlaySound>, mut path_out: MessageWriter<PlaySoundPath>| {
             let mut seen = Vec::new();
             let keys = keys_of(&s.last, &mut seen, playing, &clip, now, true);
             s.last.extend(seen);
             for key in keys.into_iter().filter_map(parse) {
-                sound_heard(&mut s, &mut out, None, &mut None, &d, 1, Heard { who, clip: &clip, key }, None, [0.0; 3], Vec::new(), &(Vec::new(), None), false, source);
+                sound_heard(&mut s, &mut out, None, &mut path_out, &mut None, &d, 1, Heard { who, clip: &clip, key }, None, [0.0; 3], Vec::new(), &(Vec::new(), None), false, source);
             }
         };
         let sample = app.world_mut().register_system(sample);
@@ -1136,13 +1247,13 @@ mod tests {
         const AT: [f32; 3] = [1.0, 2.0, 3.0];
         let mut app = sound_app();
         let keys = |player: bool| {
-            move |mut s: ResMut<AnimSounds>, d: Res<PlayWorld>, mut out: MessageWriter<PlaySound>, mut actors: MessageWriter<ActorSound>| {
+            move |mut s: ResMut<AnimSounds>, d: Res<PlayWorld>, mut out: MessageWriter<PlaySound>, mut actors: MessageWriter<ActorSound>, mut path_out: MessageWriter<PlaySoundPath>| {
                 let clip = clip(&[]);
                 let worn = (vec![FoleySound { sound: 4, chance: 100, armor: true, gait: Some(Gait::Walk) }], Some(ArmourStep::Heavy));
                 for key in [KeySound::Sound("TestKey"), KeySound::Foot(Side::Left), KeySound::Foley { armor: true, gait: Gait::Walk }] {
                     let (who, actor, at) = if player { (Who::Player(false), None, None) } else { (Who::Actor(Entity::PLACEHOLDER), Some(&mut actors), Some(AT)) };
                     let source = if player { FormId::PLAYER_REF } else { FormId(7) };
-                    sound_heard(&mut s, &mut out, actor, &mut None, &d, 1, Heard { who, clip: &clip, key }, at, AT, Vec::new(), &worn, false, source);
+                    sound_heard(&mut s, &mut out, actor, &mut path_out, &mut None, &d, 1, Heard { who, clip: &clip, key }, at, AT, Vec::new(), &worn, false, source);
                 }
             }
         };
@@ -1395,5 +1506,74 @@ mod tests {
             assert!(!remember_script_failure(&mut failed, &format!("Rejected {index}")));
         }
         assert_eq!(failed.len(), ANIM_SCRIPT_LINE_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn sound_path_keys_route_by_view_and_actor() {
+        const PLAYER_FEET: [f32; 3] = [10.0, 20.0, 30.0];
+        const NPC_FEET: [f32; 3] = [40.0, 50.0, 60.0];
+        let mut app = sound_app();
+
+        // Mixed clip with Sound:, SoundPath: file, SoundPath: folder with leading Sound/, and malformed SoundPath:.
+        let mixed = clip(&[
+            (0.2, "Sound: TestKey"),
+            (0.3, "SoundPath: fx\\synth\\magout.wav"),
+            (0.5, "soundPath: Sound/FX/Synth/MagIn"),
+            (0.6, "SoundPath: ..\\escape.wav"),
+            (0.7, "SoundPath:   "),
+        ]);
+        let run = |app: &mut App, who: Who, feet: [f32; 3], at: Option<[f32; 3]>, source: FormId| {
+            let clip_copy = mixed.clone();
+            app.world_mut()
+                .run_system_once(
+                    move |mut s: ResMut<AnimSounds>, d: Res<PlayWorld>, mut out: MessageWriter<PlaySound>, mut actors: MessageWriter<ActorSound>, mut path_out: MessageWriter<PlaySoundPath>| {
+                        let actor_out = matches!(who, Who::Actor(_)).then_some(&mut actors);
+                        let mut actor_out = actor_out;
+                        for key in passed(&clip_copy.text_keys, clip_copy.start, None, 1.0).filter_map(parse) {
+                            sound_heard(&mut s, &mut out, actor_out.as_deref_mut(), &mut path_out, &mut None, &d, 1, Heard { who, clip: &clip_copy, key }, at, feet, Vec::new(), &(Vec::new(), None), false, source);
+                        }
+                    },
+                )
+                .unwrap();
+        };
+
+        // Player 1st person: SoundPath plays 2D (at: None), Sound: plays at listener and publishes to IsSoundPlaying.
+        run(&mut app, Who::Player(true), PLAYER_FEET, None, FormId::PLAYER_REF);
+        let paths: Vec<PlaySoundPath> = app.world_mut().resource_mut::<Messages<PlaySoundPath>>().drain().collect();
+        assert_eq!(
+            paths,
+            vec![
+                PlaySoundPath { path: "fx\\synth\\magout.wav".into(), at: None },
+                PlaySoundPath { path: "fx\\synth\\magin".into(), at: None },
+            ]
+        );
+        assert_eq!(played_by(&mut app), (vec![], vec![(FormId(1), None)]));
+        assert_eq!(std::mem::take(&mut app.world_mut().resource_mut::<AnimSounds>().told), vec![(FormId(1), FormId::PLAYER_REF, true)]);
+
+        // Player 3rd person: SoundPath plays 3D at player's feet.
+        run(&mut app, Who::Player(false), PLAYER_FEET, None, FormId::PLAYER_REF);
+        let paths: Vec<PlaySoundPath> = app.world_mut().resource_mut::<Messages<PlaySoundPath>>().drain().collect();
+        assert_eq!(
+            paths,
+            vec![
+                PlaySoundPath { path: "fx\\synth\\magout.wav".into(), at: Some(PLAYER_FEET) },
+                PlaySoundPath { path: "fx\\synth\\magin".into(), at: Some(PLAYER_FEET) },
+            ]
+        );
+        let _ = played_by(&mut app);
+        app.world_mut().resource_mut::<AnimSounds>().told.clear();
+
+        // NPC: SoundPath plays 3D at NPC's position, Sound: routes to ActorSound.
+        run(&mut app, Who::Actor(Entity::PLACEHOLDER), NPC_FEET, Some(NPC_FEET), FormId(7));
+        let paths: Vec<PlaySoundPath> = app.world_mut().resource_mut::<Messages<PlaySoundPath>>().drain().collect();
+        assert_eq!(
+            paths,
+            vec![
+                PlaySoundPath { path: "fx\\synth\\magout.wav".into(), at: Some(NPC_FEET) },
+                PlaySoundPath { path: "fx\\synth\\magin".into(), at: Some(NPC_FEET) },
+            ]
+        );
+        assert_eq!(played_by(&mut app), (vec![(FormId(1), NPC_FEET)], vec![]));
+        assert_eq!(app.world().resource::<AnimSounds>().counts.sound_path_keys, 6);
     }
 }

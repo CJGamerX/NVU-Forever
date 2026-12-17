@@ -5,13 +5,14 @@
 //!   it) and the engine's own state ([`EngineSnapshot`]) at the end of a frame, after the
 //!   script frame's effects have reached the world, so nothing a script asked for is
 //!   still queued (design §5 q1). It is allowed in the world, from the pause menu and from
-//!   the console; not in a conversation, another menu, a script's message box or under a
-//!   loading screen. Requests: [`SaveRequest`] (the console's `save <name>`), the
-//!   QuickSave key (F5, slot `quicksave`) and autosaves (slot `autosave`): after each
-//!   travel behind a loading screen (a fast travel has its own switch), after a wait and
-//!   after a sleep that passed at least an hour (`crate::wait::RestEnded`), and when a
-//!   script calls `Autosave` [documented: GECK wiki Autosave], each behind a switch on the
-//!   settings page. A script's `SystemSave`
+//!   the console; not in a conversation, another menu, a script's message box, under a
+//!   loading screen or while a seamless door's fade moves the player (#5771). Requests:
+//!   [`SaveRequest`] (the console's `save <name>`), the QuickSave key (F5, slot
+//!   `quicksave`) and autosaves (slot `autosave`): after each travel behind a loading
+//!   screen or through a seamless door (`crate::seamless::PlaceSwap`; a fast travel has its
+//!   own switch), after a wait and after a sleep that passed at least an hour
+//!   (`crate::wait::RestEnded`), and when a script calls `Autosave` [documented: GECK wiki
+//!   Autosave], each behind a switch on the settings page. A script's `SystemSave`
 //!   writes the one system slot (`systemsave`), overwritten by each later call; it waits
 //!   for a moment saving is allowed, as autosaves do [documented: GECK wiki SystemSave;
 //!   the waiting is a hypothesis]. A script's `ForceSave` is a save by hand under a new
@@ -83,7 +84,7 @@ use bevy::render::{
 };
 use bevy::window::PrimaryWindow;
 use fnv_save::{PluginEntry, SaveHeader, SaveKind};
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{
@@ -92,6 +93,9 @@ use std::sync::{
 };
 
 mod death_recovery;
+mod null_floats;
+#[cfg(test)]
+mod codemod_tests;
 
 pub const BODY_FORMAT: &str = "nvf.save.body/1";
 pub const ENGINE_FORMAT: &str = "nvf.engine.state/1";
@@ -180,90 +184,25 @@ pub fn add_save_hook(app: &mut App, h: SaveHook) {
     app.world_mut().resource_mut::<SaveHooks>().0.push(h);
 }
 
-/// The engine's own part of a save (design §3.4).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct EngineSnapshot {
-    pub format: String,
-    #[serde(default)]
-    pub third_person: bool,
-    /// The third-person camera's distance.
-    #[serde(default)]
-    pub distance: f32,
-    #[serde(default)]
-    pub sneak: bool,
-    #[serde(default)]
-    pub always_run: bool,
-    #[serde(default)]
-    pub flashlight: bool,
-    /// The weapon in hand and the rounds in its magazine.
-    #[serde(default)]
-    pub magazine: Option<(u32, u32)>,
-    /// The type of round in that magazine (an Ammo Swap's pick; #1574). Absent in older
-    /// saves: the weapon's default pick, as before.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub magazine_ammo: Option<u32>,
-    /// Player's remembered ammo type per weapon base form for the Keep Chosen Ammo tweak
-    /// (#3305). Absent in older saves: empty.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub chosen_ammo: BTreeMap<u32, u32>,
-    /// The Pip-Boy's active quest.
-    #[serde(default)]
-    pub active_quest: Option<u32>,
-    /// Parts kept by other crates ([`SaveHook`]).
-    #[serde(default)]
-    pub extra: BTreeMap<String, serde_json::Value>,
-    /// The same part of players 2–4 of a co-op game (docs/design/coop-save.md); absent
-    /// for one player.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub coop: Vec<CoopEngine>,
-}
-
-/// The engine's part of one of players 2–4 (docs/design/coop-save.md): the fields of
-/// [`EngineSnapshot`] that belong to one player. The Pip-Boy's active quest and the other
-/// crates' parts stay shared.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct CoopEngine {
-    /// The player's number, 2–4 (`fnv_game::coop::CoopPlayer::slot`).
-    pub slot: u8,
-    #[serde(default)]
-    pub third_person: bool,
-    #[serde(default)]
-    pub distance: f32,
-    #[serde(default)]
-    pub sneak: bool,
-    #[serde(default)]
-    pub always_run: bool,
-    #[serde(default)]
-    pub flashlight: bool,
-    #[serde(default)]
-    pub magazine: Option<(u32, u32)>,
-}
+pub use fnv_save::{CoopEngine, EngineSnapshot};
 
 /// Players 2–4's engine part: kept from the save loaded and written into the next one
 /// (nothing plays them yet; the game layer keeps the rest, `fnv_game::Game::coop`).
 #[derive(Resource, Debug, Clone, Default)]
 pub struct CoopEngineState(pub Vec<CoopEngine>);
 
-/// A save's body.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SaveBody {
-    pub format: String,
-    pub game: fnv_game::game::GameSnapshot,
-    pub engine: EngineSnapshot,
-}
+/// The core save body with the engine's game snapshot.
+pub type SaveBody = fnv_save::SaveBody<fnv_game::game::GameSnapshot>;
 
-impl SaveBody {
-    /// Whether the runtime can restore this body: every format in it, and all that the
-    /// snapshots' own restores check.
-    fn check(&self) -> Result<(), String> {
-        if self.format != BODY_FORMAT {
-            return Err(format!("body format {:?}, this NVForever reads {BODY_FORMAT}", self.format));
-        }
-        if self.engine.format != ENGINE_FORMAT {
-            return Err(format!("engine format {:?}, this NVForever reads {ENGINE_FORMAT}", self.engine.format));
-        }
-        self.game.check()
+/// Check every format the runtime needs before handing the save to the game.
+fn check_body(body: &SaveBody) -> Result<(), String> {
+    if body.format != BODY_FORMAT {
+        return Err(format!("body format {:?}, this NVForever reads {BODY_FORMAT}", body.format));
     }
+    if body.engine.format != ENGINE_FORMAT {
+        return Err(format!("engine format {:?}, this NVForever reads {ENGINE_FORMAT}", body.engine.format));
+    }
+    body.game.check()
 }
 
 /// A save [`read_for_load`] let through that the runtime could not restore, and why:
@@ -273,12 +212,87 @@ impl SaveBody {
 pub struct LoadRefused(pub String);
 
 /// The save to apply as the game starts (nvforever `--load`).
-#[derive(Resource)]
+#[derive(Resource, Clone)]
 pub struct PendingLoad {
     pub path: PathBuf,
     pub body: SaveBody,
+    pub code_mod_versions: Vec<(String, String)>,
     /// The save was made with another load order ([`read_for_load`]).
     pub order: Option<OrderChange>,
+}
+
+impl PendingLoad {
+    fn into_parts(self) -> (PendingEngine, crate::script::PendingGame) {
+        let Self { path, body, code_mod_versions, order } = self;
+        let scripts = crate::script::PendingGame(Box::new(body.game), path.clone(), crate::codemods::Saved {
+            records: body.codemods,
+            versions: code_mod_versions,
+            runtime_forms_v1: body.runtime_forms_v1,
+            codemod_world_v1: body.codemod_world_v1,
+            codemod_vehicles_v1: body.codemod_vehicles_v1,
+        });
+        (PendingEngine(body.engine, path, order), scripts)
+    }
+}
+
+#[derive(Resource)]
+struct PilotReload;
+
+/// Begin an independent Pilot run in the same app. The caller starts a covered travel
+/// to the save's place; the normal script and engine load stages apply the snapshots.
+pub fn reload_for_pilot(world: &mut World, load: PendingLoad, start: crate::PlayData) -> Result<(), String> {
+    let (engine, scripts) = load.into_parts();
+    world.resource_mut::<ScriptState>().queue_pilot_reload(scripts)?;
+    let mut sim = world.resource_mut::<SimState>();
+    sim.world = fnv_sim::World::new(sim.forms, sim.refs, fnv_sim::SimConfig::default());
+    world.insert_resource(engine);
+    world.insert_resource(PilotReload);
+    world.insert_resource(Location { world: start.world, interior: start.interior });
+    world.insert_resource(crate::player::Player {
+        heading: start.heading_deg.to_radians(),
+        pitch: start.pitch_deg.to_radians(),
+        eye_height: crate::player::EYE_HEIGHT,
+        feet: [start.eye[0], start.eye[1], start.eye[2] - crate::player::EYE_HEIGHT],
+        body_eye: None,
+        body_view: None,
+        placed: None,
+    });
+    world.resource_mut::<Time<Virtual>>().set_relative_speed(1.0);
+    reset::<crate::control::PlayerControl>(world);
+    reset::<crate::control::ControlLocks>(world);
+    reset::<crate::player::MoveIntent>(world);
+    reset::<crate::player::NoClip>(world);
+    reset::<crate::activate::Target>(world);
+    reset::<crate::furniture::PlayerSeat>(world);
+    reset::<crate::pause::Paused>(world);
+    reset::<crate::pause::PlayClock>(world);
+    reset::<crate::menu::ActiveMenu>(world);
+    reset::<crate::terminal::TerminalScreen>(world);
+    reset::<crate::wait::WaitMenu>(world);
+    reset::<crate::combat::CombatStats>(world);
+    reset::<crate::combat::WeaponAnim>(world);
+    reset::<crate::combat::ShotVisuals>(world);
+    reset::<crate::combat::HitFeedback>(world);
+    reset::<crate::combat::PlayerLimbs>(world);
+    reset::<SaveQueue>(world);
+    reset::<SaveLog>(world);
+    reset::<FastTravelLanding>(world);
+    reset::<death_recovery::DeathRecovery>(world);
+    if let Some(old) = world.remove_resource::<crate::combat::Combat>() {
+        let mut fresh = crate::combat::Combat::from_forms(old.forms);
+        fresh.tuning = old.tuning;
+        world.insert_resource(fresh);
+    }
+    world.resource_mut::<crate::softlock::SoftlockWatch>().reset();
+    world.resource_mut::<Messages<crate::loading::TravelRequest>>().clear();
+    world.resource_mut::<Messages<SaveRequest>>().clear();
+    Ok(())
+}
+
+fn reset<T: Resource<Mutability = bevy::ecs::component::Mutable> + Default>(world: &mut World) {
+    if let Some(mut value) = world.get_resource_mut::<T>() {
+        *value = T::default();
+    }
 }
 
 /// How a save's load order differs from the current one, once its body was remapped.
@@ -471,6 +485,10 @@ impl SaveWrites {
 
 pub struct SavePlugin;
 
+/// Updates that can take a save snapshot and run code-mod BeforeSave handlers.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SaveSnapshotSystems;
+
 impl Plugin for SavePlugin {
     fn build(&self, app: &mut App) {
         let (writes, bridge) = SaveWrites::new_with_bridge();
@@ -484,12 +502,13 @@ impl Plugin for SavePlugin {
             .init_resource::<death_recovery::RecoveryPolicy>()
             .init_resource::<death_recovery::DeathRecovery>()
             .add_message::<crate::wait::RestEnded>()
+            .add_message::<crate::seamless::PlaceSwap>()
             .add_message::<SaveRequest>()
             .add_message::<SaveDone>()
             .add_message::<LoadRequest>()
             .add_message::<LoadRefused>()
             .add_systems(Update, (requests, autosaves).in_set(PlaySet::Ui))
-            .add_systems(Update, (death_recovery::update, write_saves, take_shot, finish_writes, apply_engine, keep_solo).chain().after(PlaySet::Sync))
+            .add_systems(Update, (death_recovery::update, write_saves.in_set(SaveSnapshotSystems), take_shot, finish_writes, apply_engine, keep_solo).chain().after(PlaySet::Sync))
             .add_systems(Last, flush_on_exit);
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
@@ -499,15 +518,15 @@ impl Plugin for SavePlugin {
                 .add_systems(Core3d, capture_save_shot.in_set(SaveShotSystems).after(Core3dSystems::PostProcess).before(bevy::ui_render::ui_pass))
                 .add_systems(RenderGraph, finish_save_shot.in_set(RenderGraphSystems::Finish));
         }
-        if let Some(p) = app.world_mut().remove_resource::<PendingLoad>() {
-            let PendingLoad { path, body, order } = p;
-            app.insert_resource(PendingEngine(body.engine, path.clone(), order));
-            app.insert_resource(crate::script::PendingGame(Box::new(body.game), path));
+        if let Some(load) = app.world_mut().remove_resource::<PendingLoad>() {
+            let (engine, scripts) = load.into_parts();
+            app.insert_resource(engine);
+            app.insert_resource(scripts);
         }
         let setting = |key, label, note, get: fn(&World) -> bool, set: fn(&mut World, bool)| crate::settings::Setting { key, group: GROUP, label, note, switches: "", get, set, slider: None };
         crate::settings::add_setting(
             app,
-            setting("autosave-travel", "Autosave after travel", "On: the game saves to the autosave slot after each loading screen (doors, coc, a script moving you); fast travel has its own row.", |w| w.resource::<SaveConfig>().autosave_travel, |w, on| w.resource_mut::<SaveConfig>().autosave_travel = on),
+            setting("autosave-travel", "Autosave after travel", "On: the game saves to the autosave slot after each loading screen or seamless door (doors, coc, a script moving you); fast travel has its own row.", |w| w.resource::<SaveConfig>().autosave_travel, |w, on| w.resource_mut::<SaveConfig>().autosave_travel = on),
         );
         crate::settings::add_setting(
             app,
@@ -555,24 +574,32 @@ fn requests(input: crate::bindings::ControlInput, state: Res<State<PlayState>>, 
     }
 }
 
-/// Autosaves: after a loading screen comes down, after a wait or a sleep, and on a
-/// script's `Autosave`; a script's `SystemSave` and `ForceSave`.
+/// Autosaves: after a loading screen comes down or a seamless door moved the player, after
+/// a wait or a sleep, and on a script's `Autosave`; a script's `SystemSave` and `ForceSave`.
 #[allow(clippy::too_many_arguments)]
 fn autosaves(
     loading: Res<crate::loading::Loading>,
     mut was: Local<bool>,
     mut fast: ResMut<FastTravelLanding>,
     mut rested: MessageReader<crate::wait::RestEnded>,
+    mut seamless: MessageReader<crate::seamless::PlaceSwap>,
     script: Option<ResMut<ScriptState>>,
     cfg: Res<SaveConfig>,
     mut queue: ResMut<SaveQueue>,
     pending: Option<Res<PendingEngine>>,
+    reload: Option<Res<PilotReload>>,
+    mut commands: Commands,
 ) {
     let auto = || SaveRequest { name: fnv_save::AUTO_NAME.into(), kind: SaveKind::Auto };
-    let active = loading.travelling();
+    // The reload uses a covered travel to rebuild the scene. It is a save load
+    // for scripts, including the absence of a travel-triggered SaveGame event.
+    let active = loading.travelling() && reload.is_none();
+    if reload.is_some() && !loading.active() {
+        commands.remove_resource::<PilotReload>();
+    }
     // A loading screen comes up only for travel (the start has none); not while a save
     // is still being put back.
-    if *was && !active && pending.is_none() {
+    if *was && !active && pending.is_none() && reload.is_none() {
         let fast_travel = std::mem::take(&mut fast.0);
         if fast_travel && cfg.autosave_fast_travel {
             info!("save: autosave after fast travel");
@@ -583,6 +610,12 @@ fn autosaves(
         }
     }
     *was = active;
+    // A seamless door is travel with no loading screen: the same switch; the save waits
+    // for the fade to clear (`not_now`) [design, #5771].
+    if seamless.read().count() > 0 && cfg.autosave_travel {
+        info!("save: autosave after a seamless door");
+        queue.0.push(auto());
+    }
     for r in rested.read() {
         if (r.sleep && cfg.autosave_sleep) || (!r.sleep && cfg.autosave_wait) {
             info!("save: autosave after {} ({} hour(s))", if r.sleep { "sleep" } else { "wait" }, r.hours);
@@ -620,39 +653,96 @@ fn player_dead(world: &World) -> bool {
     world.get_resource::<ScriptState>().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(fnv_sim::FormId::PLAYER_REF))
 }
 
-/// Why saving is not allowed now, if it is not.
-pub fn not_now(world: &World) -> Option<String> {
-    let st = world.get_resource::<ScriptState>()?;
-    let Some(rt) = st.rt.as_ref() else { return Some("the scripts are not running yet".into()) };
-    if world.resource::<crate::loading::Loading>().active() {
+/// A co-op guest is leaving (nvforever `coop::leave`): its autosave is not held up by a
+/// menu, a conversation or a script that turned saving off, so what it earned beside the host
+/// (XP, level, perks) reaches its own save [design]. Still refused: a loading screen, a
+/// dead player. Present only while that autosave is asked for.
+#[derive(Resource, Default)]
+pub struct LeaveSave;
+
+/// Which of the play states the game is in, for [`refusal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Playing,
+    Menu,
+    Dialogue,
+    Loading,
+}
+
+/// What [`not_now`] reads of the game.
+#[derive(Debug, Clone, Copy)]
+struct Facts {
+    loading_screen: bool,
+    crossing: bool,
+    dead: bool,
+    saves_disabled: bool,
+    dialogue: bool,
+    script_menu: bool,
+    mode: Mode,
+    paused: bool,
+    console: bool,
+    menu: bool,
+}
+
+/// Why saving is refused for `f`, if it is (pure, for [`not_now`]). A leaving guest
+/// ([`LeaveSave`]) is not held up by a script's switch, a conversation or a menu.
+fn refusal(f: Facts, leaving: bool) -> Option<String> {
+    if f.loading_screen {
         return Some("a loading screen is up".into());
     }
-    if player_dead(world) {
+    if f.crossing {
+        return Some("a seamless door is moving you".into());
+    }
+    if f.dead {
         return Some(DEAD.into());
     }
     // ToggleDisableSaves 1 (`fnv_game::nvse_jg7`): until every plugin that disabled saving
     // enables it again or a save is loaded [documented: ToggleDisableSaves].
-    if rt.game.saves_disabled() {
+    if f.saves_disabled && !leaving {
         return Some("a script disabled saving".into());
     }
-    if rt.game.dialogue.is_some() {
+    if f.dialogue && !leaving {
         return Some("in a conversation".into());
     }
     // A box answered and never read by its script is not on screen (#1649).
-    if rt.game.menu.is_some() || rt.game.message_box.as_ref().is_some_and(|b| b.waiting()) {
+    if f.script_menu && !leaving {
         return Some("a script's menu or message box is open".into());
     }
-    let state = *world.resource::<State<PlayState>>().get();
-    let paused = world.resource::<crate::pause::Paused>().0;
-    let console = world.get_resource::<crate::console::Console>().is_some_and(|c| c.open);
-    let menu = world.resource::<crate::menu::ActiveMenu>().0.is_some();
-    match state {
-        PlayState::Playing => None,
-        PlayState::Menu if (paused || console) && !menu => None,
-        PlayState::Menu => Some("a menu is open".into()),
-        PlayState::Dialogue => Some("in a conversation".into()),
-        PlayState::Loading => Some("a loading screen is up".into()),
+    match f.mode {
+        Mode::Playing => None,
+        Mode::Menu if (f.paused || f.console) && !f.menu => None,
+        Mode::Menu | Mode::Dialogue if leaving => None,
+        Mode::Menu => Some("a menu is open".into()),
+        Mode::Dialogue => Some("in a conversation".into()),
+        Mode::Loading => Some("a loading screen is up".into()),
     }
+}
+
+/// Why saving is not allowed now, if it is not.
+pub fn not_now(world: &World) -> Option<String> {
+    let st = world.get_resource::<ScriptState>()?;
+    let Some(rt) = st.rt.as_ref() else { return Some("the scripts are not running yet".into()) };
+    // The play state, the pause and the open menu are read only where they are there: a
+    // refusal that comes before them (a loading screen, a dead player) needs none of them.
+    let mode = match world.get_resource::<State<PlayState>>().map(|s| *s.get()) {
+        Some(PlayState::Playing) | None => Mode::Playing,
+        Some(PlayState::Menu) => Mode::Menu,
+        Some(PlayState::Dialogue) => Mode::Dialogue,
+        Some(PlayState::Loading) => Mode::Loading,
+    };
+    let facts = Facts {
+        loading_screen: world.resource::<crate::loading::Loading>().active(),
+        crossing: world.get_resource::<crate::seamless::Staged>().is_some_and(|s| s.crossing()),
+        dead: player_dead(world),
+        saves_disabled: rt.game.saves_disabled(),
+        dialogue: rt.game.dialogue.is_some(),
+        script_menu: rt.game.menu.is_some() || rt.game.message_box.as_ref().is_some_and(|b| b.waiting()),
+        mode,
+        paused: world.get_resource::<crate::pause::Paused>().is_some_and(|p| p.0),
+        console: world.get_resource::<crate::console::Console>().is_some_and(|c| c.open),
+        menu: world.get_resource::<crate::menu::ActiveMenu>().is_some_and(|m| m.0.is_some()),
+    };
+    refusal(facts, world.contains_resource::<LeaveSave>())
 }
 
 fn write_saves(world: &mut World) {
@@ -677,7 +767,10 @@ fn write_saves(world: &mut World) {
             let line = format!("Cannot save {:?} now: {why}", r.name);
             info!("save: not now: {why}");
             world.resource_mut::<SaveLog>().0.push(line);
-            say_in_the_corner(world, format!("Cannot save now: {why}"));
+            // At once, ahead of the messages waiting: it answers the player's own key (#5771).
+            if let Some(mut c) = world.get_resource_mut::<crate::corner_messages::CornerMessages>() {
+                c.show_now(format!("{REFUSED}: {why}").into());
+            }
             // The pause menu's status line says it too, instead of "Saving..." for good.
             let path = world.resource::<SaveConfig>().path_of(&r.name).unwrap_or_default();
             world.write_message(SaveDone { path, result: Err(format!("not now: {why}")) });
@@ -713,6 +806,12 @@ pub fn plugin_list(d: &crate::PlayData) -> Vec<PluginEntry> {
     d.lo.plugins.iter().map(|p| PluginEntry { name: p.name.clone(), size: p.file_size }).collect()
 }
 
+/// A followed save taken now, at quit or load, for [`flush_on_exit`] to write
+/// (`coop_progress`).
+pub(crate) fn save_now_for_exit(world: &mut World, r: &SaveRequest) -> Result<(), String> {
+    save_now(world, r)
+}
+
 fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let cfg = world.resource::<SaveConfig>().clone();
@@ -723,29 +822,47 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
         SaveKind::Manual => r.name.as_str(),
     };
     let path = cfg.path_of(name)?;
-    let (mut game, story) = world.resource_scope(|world, mut sim: Mut<SimState>| {
+    // SaveGame's handlers reach the world as the frame's scripts do (the ray caster and the
+    // spatial queries too, `crate::script::with_script_world`, #7915).
+    let place = match (world.get_resource::<crate::PlayWorld>(), world.get_resource::<crate::Location>()) {
+        (Some(play), Some(l)) => Some(crate::script::Place { play: play.0, worldspace: l.world }),
+        _ => None,
+    };
+    let take = |world: &mut World, phys: Option<&mut crate::phys::PhysState>| world.resource_scope(|world, mut sim: Mut<SimState>| {
         let mut st = world.resource_mut::<ScriptState>();
         let rt = st.rt.as_mut().ok_or("the scripts are not running")?;
         // The extender's SaveGame event, with the save's name [documented: NVSE Event
         // Handling], before the state is taken.
-        crate::script::with_world(rt, &mut sim, |rt| {
+        crate::script::with_script_world(rt, &mut sim, crate::script::WorldReach::new(phys, place), |rt| {
             rt.game.dispatch_event("SaveGame", vec![fnv_script::vm::XVal::Str(name.to_string())], None);
+            rt.game.code_mod_before_save();
             // The story to undo keeps the unique rewards of claimed quests
             // (coop-shared-progress.md §4.1).
-            rt.game.checked_snapshot().map(|g| (g, rt.game.coop_story_to_undo()))
+            rt.game.checked_snapshot().map(|g| {
+                let codemods = rt.codemods.as_deref().map_or_else(Default::default, |mods| mods.snapshot());
+                (g, rt.game.coop_story_to_undo(), codemods)
+            })
         })
-    })?;
+    });
+    let (mut game, story, codemods) = if world.contains_resource::<crate::phys::PhysState>() {
+        world.resource_scope(|world, mut phys: Mut<crate::phys::PhysState>| take(world, Some(&mut phys)))
+    } else {
+        take(world, None)
+    }?;
     // Test aid: this save reads as one from a later version (smoke `save-refused-load`).
     if std::env::var("NVF_PLAY_TEST_SAVE_UNKNOWN_FORMAT").is_ok_and(|n| n == name) {
         game.format = "fnv.game.state/2".into();
     }
     let engine = engine_snapshot(world);
     let mut header = header(world, r.kind, &game, &engine);
+    // Test aid: this save reads as one a nightly of this release made (smoke
+    // `save-nightly-warning`, docs/design/nightly-channel.md §6).
+    if std::env::var("NVF_PLAY_TEST_SAVE_NIGHTLY").is_ok_and(|n| n == name) {
+        header.build = Some(format!("{}+nightly.20261210.1", nvf_build::VERSION));
+    }
     // A co-op guest's save: its own game, with the character as it is now.
     let (game, engine) = match world.get_resource::<SoloBase>().and_then(|s| s.0.as_deref()) {
         Some(solo) => {
-            let mut e = solo.engine.clone();
-            (e.third_person, e.distance, e.sneak, e.always_run, e.flashlight, e.magazine) = (engine.third_person, engine.distance, engine.sneak, engine.always_run, engine.flashlight, engine.magazine);
             let h = &solo.header;
             (header.place, header.location, header.weather) = (h.place.clone(), h.location.clone(), h.weather.clone());
             (header.game_year, header.game_month, header.game_day, header.game_hour) = (h.game_year, h.game_month, h.game_day, h.game_hour);
@@ -758,12 +875,34 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
             if !undone.is_empty() {
                 info!("save: the host's story taken off the guest's save: {}", undone.join(", "));
             }
+            // The markers this game found by walking near them since it was kept (#7744).
+            let found_here = world.get_resource::<crate::pipboy::data::DataState>().map(|d| d.found_since_kept().clone()).unwrap_or_default();
+            let e = guest_engine(&solo.engine, &engine, &mut now.player, &found_here);
             (solo.game.clone().with_character_of(&now), e)
         }
         None => (game, engine),
     };
+    // What extender state the save holds, as it is written (a co-op guest's is its own
+    // game's), so a load can tell none from lost (#7912).
+    let mut game = game;
+    game.mark_extender_saved();
     let refs = game.sim.refs.len();
-    let body = SaveBody { format: BODY_FORMAT.into(), game, engine };
+    header.codemods = codemods.iter().map(|(id, state)| (id.clone(), state.version.clone())).collect();
+    let mut body = SaveBody::new(game, engine);
+    body.codemods = codemods;
+    body.runtime_forms_v1 = world
+        .get_resource::<crate::codemod_p2c::Phase2cBridge>()
+        .and_then(|b| b.export_runtime_forms_section());
+    body.codemod_world_v1 = world
+        .get_resource::<crate::codemod_p2c1::Phase2c1Bridge>()
+        .and_then(|b| b.export_world_section());
+    body.codemod_vehicles_v1 = world
+        .get_resource::<crate::codemod_p2d::Phase2dBridge>()
+        .and_then(|b| {
+            world
+                .get_resource::<crate::sim::SimState>()
+                .and_then(|sim| b.build_save_section(sim))
+        });
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;
     world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
         path,
@@ -1146,6 +1285,9 @@ fn failed_note(kind: SaveKind, error: &str) -> String {
     }
 }
 
+/// The corner message of a save asked for by hand and refused, before its reason.
+const REFUSED: &str = "Cannot save now";
+
 /// The characters of an error a corner message shows.
 const REASON_CHARS: usize = 120;
 
@@ -1176,6 +1318,11 @@ fn report_written(world: &mut World) {
                     rt.game.save_files.saved = Some(fnv_game::nvse_sup4::SaveFile { name, bytes: *bytes as u64 });
                 }
                 if let Some(mut c) = world.get_resource_mut::<crate::corner_messages::CornerMessages>() {
+                    // The player's own save went through: a refusal still to be read is no
+                    // longer true (#5771).
+                    if !matches!(d.kind, SaveKind::Auto | SaveKind::System) {
+                        c.withdraw(|n| n.text.starts_with(REFUSED));
+                    }
                     c.push(tr(if d.kind == SaveKind::Auto { "Autosaved" } else { "Game saved" }).to_string().into());
                 }
                 format!("Saved {}", d.path.display())
@@ -1193,7 +1340,7 @@ fn report_written(world: &mut World) {
 
 /// Quitting (or starting again for a load) while saves are not on disk: write those still
 /// waiting for their picture without one and wait for the writer threads.
-fn flush_on_exit(world: &mut World) {
+pub(crate) fn flush_on_exit(world: &mut World) {
     if world.resource::<Messages<AppExit>>().is_empty() || !world.resource::<SaveWrites>().busy() {
         return;
     }
@@ -1300,6 +1447,42 @@ fn engine_snapshot(world: &World) -> EngineSnapshot {
     e
 }
 
+/// A co-op guest's save's engine part: its own game's (`solo`), with the view and the
+/// weapon as they are now (`live`) and the map markers the character found while visiting:
+/// `now`'s claims (taken out, so its next load does not add them again) and every marker
+/// this game found by walking near it since its own game was kept (`found_here`,
+/// `DataState::found_since_kept`, cleared by `keep_solo`). The second covers a marker found
+/// without a claim: the claim is taken only while the game is flagged a guest, which it is
+/// not between its own game being kept and the host's world reaching it (the trip beside
+/// the host comes then, and the markers around the host were found there) (#7744). Neither
+/// holds a marker only the host found, nor one found in this run before the kept game was
+/// loaded (another save's or character's): `found_here` is this game's own walking since it
+/// was kept, never a save's set nor the host's (#6221).
+fn guest_engine(solo: &EngineSnapshot, live: &EngineSnapshot, now: &mut fnv_game::game::PlayerState, found_here: &std::collections::BTreeSet<u32>) -> EngineSnapshot {
+    let mut e = solo.clone();
+    let mut found = std::mem::take(&mut now.claims.markers);
+    found.extend(found_here.iter().map(|&f| fnv_sim::FormId(f)));
+    carry_found_markers(&mut e, found);
+    (e.third_person, e.distance, e.sneak, e.always_run, e.flashlight, e.magazine) = (live.third_person, live.distance, live.sneak, live.always_run, live.flashlight, live.magazine);
+    e
+}
+
+/// The map markers a co-op guest found while visiting go into its own game's found set:
+/// the character's knowledge of the places it has been, so fast travel to them stays when
+/// it comes back to its own game. `solo` is the guest's own engine part; `found` the markers
+/// the guest itself found (`compass::discover`), not the live found set: that one is the
+/// host world's, with every marker the host found (#6221).
+fn carry_found_markers(solo: &mut EngineSnapshot, found: std::collections::BTreeSet<fnv_sim::FormId>) {
+    const KEY: &str = "map_markers_found";
+    let mut all: std::collections::BTreeSet<u32> = solo.extra.get(KEY).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let before = all.len();
+    all.extend(found.iter().map(|f| f.0));
+    if all.len() != before {
+        info!("save: {} map marker(s) found in co-op kept in the guest's own game", all.len() - before);
+        solo.extra.insert(KEY.to_string(), serde_json::to_value(all).unwrap_or_default());
+    }
+}
+
 fn header(world: &World, kind: SaveKind, game: &fnv_game::game::GameSnapshot, engine: &EngineSnapshot) -> SaveHeader {
     let mut h = SaveHeader::new(kind);
     let d = &world.resource::<PlayWorld>().0;
@@ -1359,6 +1542,11 @@ fn keep_solo(world: &mut World) {
     let header = header(world, SaveKind::Auto, &game, &engine);
     info!("save: this game kept as the co-op guest's own: {} at {:?}; its saves come back here", header.location, header.place.feet);
     world.insert_resource(SoloBase(Some(Box::new(Solo { game, engine, header }))));
+    // Its guest saves add only what it finds from here on, never what an earlier save of
+    // this run found (#7744).
+    if let Some(mut data) = world.get_resource_mut::<crate::pipboy::data::DataState>() {
+        data.mark_kept();
+    }
 }
 
 /// Put back the engine's part once the runtime holds the restored game.
@@ -1406,6 +1594,9 @@ fn apply_engine(world: &mut World) {
     if let Some(q) = e.active_quest {
         crate::pipboy::data::DataState::restore_active_quest(world, q);
     }
+    if let Some(mut falls) = world.get_resource_mut::<crate::falls::Falls>() {
+        falls.reset_landing_airtime();
+    }
     let hooks = world.resource::<SaveHooks>().0.clone();
     for h in hooks {
         if let Some(v) = e.extra.get(h.key) {
@@ -1425,9 +1616,19 @@ fn apply_engine(world: &mut World) {
         let text = missing_content_text(&o.missing);
         world.resource_mut::<SaveLog>().0.push(text.clone());
         if let Some(mut c) = world.get_resource_mut::<crate::corner_messages::CornerMessages>() {
-            c.push(crate::script_events::Note { text, icon: None, seconds: Some(6.0) });
+            c.push(crate::script_events::Note { text, seconds: Some(6.0), ..Default::default() });
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn restore_engine_for_test(world: &mut World) {
+    world.init_resource::<SaveHooks>();
+    world.init_resource::<SaveLog>();
+    let engine = EngineSnapshot { format: ENGINE_FORMAT.into(), ..default() };
+    world.insert_resource(PendingEngine(engine, PathBuf::from("restore.nvfsave"), None));
+    apply_engine(world);
+    assert!(!world.contains_resource::<PendingEngine>());
 }
 
 /// What the player is told when a save's plugins are missing (design §4.1).
@@ -1435,32 +1636,59 @@ pub fn missing_content_text(missing: &[String]) -> String {
     trf("This save relies on content that is no longer present: {missing}. What came from it was removed.", &[("missing", &missing.join(", "))])
 }
 
+/// Say which extender sections the save holds that did not load (#7912): not loaded as
+/// empty without a word, as a lost section would be. The load goes on (the rest of the save
+/// is good); the log names them.
+fn extender_gaps_said(path: &std::path::Path, gaps: &[String]) {
+    if !gaps.is_empty() {
+        eprintln!("load: {}: extender state was saved but did not load, so it starts empty: {}", path.display(), gaps.join(", "));
+    }
+}
+
 /// Read a save for `--load`: its header (to start the world at its place) and its body,
-/// refused here when the runtime could not restore it ([`SaveBody::check`]), before anything
+/// refused here when the runtime could not restore it ([`check_body`]), before anything
 /// starts from it. A save made with another load order is remapped by plugin name (design §4.1): every
 /// FormID's mod index moves to its plugin's place now; what came from plugins no longer
 /// loaded is dropped and reported. A save carrying runtime lambda definitions is refused
 /// when the remap would move its lambda index (callable-identity.md). Called before the log
 /// is set up: its lines go straight to the output, as nvforever's first `load:` line.
 pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<(SaveHeader, SaveBody, Option<OrderChange>), String> {
-    let f = fnv_save::read(path).map_err(|e| e.to_string())?;
+    let mut f = fnv_save::read(path).map_err(|e| e.to_string())?;
+    // A newer build's save: the Load page asked first; `--load` and the console's load
+    // only say so here. Its state this build does not know is dropped (#7912).
+    if let Some(w) = f.header.load_warning(nvf_build::this()) {
+        eprintln!("load: {}: {w} Loading it anyway: what this build does not know of it is dropped, and the next save leaves it out", path.display());
+    }
     let remap = fnv_save::PluginRemap::new(&f.header.plugins, current);
-    let body_of = |v: serde_json::Value| -> Result<SaveBody, String> {
-        let body: SaveBody = serde_json::from_value(v).map_err(|e| format!("{}: {e}", path.display()))?;
-        body.check().map_err(|e| format!("{}: {e}", path.display()))?;
+    let with_path = |e: String| format!("{}: {e}", path.display());
+    // Number fields a NaN or an infinity was written into as `null` (#7649): read as 0.
+    let mut repaired = Vec::new();
+    let said = |repaired: &[String]| {
+        if !repaired.is_empty() {
+            eprintln!("load: {} held no number in {} field(s), read as 0 (a NaN or an infinity when saved): {}", path.display(), repaired.len(), repaired.join(", "));
+        }
+    };
+    let checked = |body: SaveBody| -> Result<SaveBody, String> {
+        check_body(&body).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(body)
     };
-    let raw: serde_json::Value = serde_json::from_slice(&f.body).map_err(|e| format!("{}: {e}", path.display()))?;
     if remap.is_identity() {
         if let fnv_save::PluginCheck::Appended { added } = fnv_save::check_plugins(&f.header.plugins, current) {
             eprintln!("load: plugins added since the save, after its own: {}", added.join(", "));
         }
-        return Ok((f.header, body_of(raw)?, None));
+        let body: SaveBody = null_floats::from_slice(&mut f.body, &mut repaired).map_err(with_path)?;
+        said(&repaired);
+        extender_gaps_said(path, &body.game.extender_gaps());
+        return Ok((f.header, checked(body)?, None));
     }
+    let mut split: fnv_save::RemappableSaveBody = null_floats::from_slice(&mut f.body, &mut repaired).map_err(with_path)?;
+    // The extender sections, read before the remap, which can drop a section's entries of a
+    // missing plugin and leave it empty on purpose.
+    extender_gaps_said(path, &fnv_game::game::GameSnapshot::extender_gaps_in(&split.game));
     // Retired aliases are reserved identities, not plugin-indexed records. This
     // first persistence format supports identical/appended load orders only;
     // refuse before the generic walker can remap or discard their provenance.
-    if raw.get("game").and_then(|g| g.get("retired_scene_bases")).is_some_and(|v| v.as_object().is_none_or(|m| !m.is_empty())) {
+    if split.game.get("retired_scene_bases").is_some_and(|v| v.as_object().is_none_or(|m| !m.is_empty())) {
         return Err(format!("{} contains retired temporary scene identities and cannot be loaded with a reordered or missing plugin list", path.display()));
     }
     // Lambda handles and their saved `ref` tokens all have index FE. The walker keeps
@@ -1469,7 +1697,7 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     // plugin's record. Refuse that case (explicit or legacy positional handles).
     let lambda = fnv_game::game::LAMBDA_BASE;
     if matches!(remap.form(lambda), fnv_save::Remapped::Kept(n) if n != lambda)
-        && raw.get("game").and_then(|g| g.get("lambdas")).and_then(|v| v.as_array()).is_some_and(|l| !l.is_empty())
+        && split.game.get("lambdas").and_then(|v| v.as_array()).is_some_and(|l| !l.is_empty())
     {
         return Err(format!("{} contains runtime lambda definitions and cannot be loaded while its plugin at index FE moves", path.display()));
     }
@@ -1479,9 +1707,24 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     }
     let added: Vec<&str> = current.iter().filter(|c| !f.header.plugins.iter().any(|p| p.name.eq_ignore_ascii_case(&c.name))).map(|c| c.name.as_str()).collect();
     let moved = remap.moved().iter().map(|(n, a, b)| format!("{n} {a:02X}->{b:02X}")).collect::<Vec<_>>();
-    let mut raw = raw;
+    // Code-mod storage keys are opaque to the FormID walker, the RNG word
+    // position can exceed u64, and optional mod sections must stay isolated from
+    // whole-body `serde_json::Value` parsing. Both `codemods` and the optional
+    // sections were decoded/captured directly from `&f.body` above.
+    let (runtime_forms_v1, codemod_world_v1, codemod_vehicles_v1) = split.decode_optional_sections();
+    let code_mods = split.codemods;
+    let mut fields = serde_json::Map::with_capacity(3);
+    fields.insert("format".into(), serde_json::Value::String(split.format));
+    fields.insert("game".into(), split.game);
+    fields.insert("engine".into(), split.engine);
+    let mut raw = serde_json::Value::Object(fields);
     let report = fnv_save::remap_json_with(&mut raw, &remap, &fnv_game::game::SAVE_PAIR_FIELDS);
-    let mut body = body_of(raw)?;
+    let mut body = checked(null_floats::from_value(&mut raw, &mut repaired).map_err(with_path)?)?;
+    said(&repaired);
+    body.codemods = code_mods;
+    body.runtime_forms_v1 = runtime_forms_v1;
+    body.codemod_world_v1 = codemod_world_v1;
+    body.codemod_vehicles_v1 = codemod_vehicles_v1;
     let gone = |id: fnv_sim::FormId| fnv_save::is_gone(id.0);
     let dropped_game = body.game.drop_gone(gone);
     let e = &mut body.engine;
@@ -1522,25 +1765,32 @@ fn replay_claims(world: &mut World) {
     if world.get_resource::<crate::coop_progress::CoopProgress>().is_some_and(|p| p.role == crate::coop_progress::Role::Guest) {
         return;
     }
-    let lines = match world.get_resource_mut::<ScriptState>().and_then(|s| s.into_inner().rt.as_mut()) {
-        Some(rt) => rt.game.replay_claims(),
-        None => return,
-    };
+    // On the played world (`crate::script::with_world`): between turns the game holds a
+    // stand-in, and what a replayed stage's script does to the world (a reference enabled,
+    // moved, given an item) would be made there and lost.
+    if !world.contains_resource::<SimState>() || !world.contains_resource::<ScriptState>() {
+        // Never so in a running game: said, so that a skipped replay is not silent.
+        warn!("co-op: claimed stages not replayed on this load: no simulation or no script state");
+        return;
+    }
+    let lines = world.resource_scope(|world, mut sim: Mut<SimState>| {
+        let mut st = world.resource_mut::<ScriptState>();
+        let rt = st.rt.as_mut()?;
+        Some(crate::script::with_world(rt, &mut sim, |rt| rt.game.replay_claims()))
+    });
+    let Some(lines) = lines else { return };
     if let Some(mut corner) = world.get_resource_mut::<crate::corner_messages::CornerMessages>() {
         for l in lines {
             corner.push(l.into());
         }
     }
-    // The map markers found in another player's world (coop-shared-progress.md §2):
-    // found here too, as a save's own are (no notice, no XP).
-    let markers = world.get_resource_mut::<ScriptState>().and_then(|s| s.into_inner().rt.as_mut()).map(|rt| std::mem::take(&mut rt.game.player.claims.markers)).unwrap_or_default();
-    if !markers.is_empty() {
-        info!("co-op: {} map marker(s) found in co-op are found here too", markers.len());
-        let mut found = world.get_resource::<crate::pipboy::data::DataState>().map(|s| s.discovered().clone()).unwrap_or_default();
-        found.extend(markers.iter().map(|m| m.0));
-        crate::pipboy::data::DataState::restore_discovered(world, found);
-    }
+    // The map markers found in another player's world are not replayed here: the guest's
+    // save already put them in its own found set (`guest_engine`).
 }
+
+#[cfg(test)]
+#[path = "save/coop_replay_tests.rs"]
+mod coop_replay_tests;
 
 #[cfg(test)]
 #[path = "save/retired_scene_tests.rs"]
@@ -1553,6 +1803,49 @@ mod lambda_remap_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn engine_with_found(ids: &[u32]) -> EngineSnapshot {
+        let mut e = EngineSnapshot::default();
+        e.extra.insert("map_markers_found".into(), serde_json::json!(ids));
+        e
+    }
+
+    fn found_of(e: &EngineSnapshot) -> Vec<u32> {
+        serde_json::from_value(e.extra["map_markers_found"].clone()).unwrap()
+    }
+
+    /// A co-op guest's save keeps the map markers it found while visiting, with those its
+    /// own game already had, so fast travel to them is still there after it leaves.
+    #[test]
+    fn a_guests_save_keeps_the_markers_it_found_while_visiting() {
+        let ids = |v: &[u32]| v.iter().map(|&f| fnv_sim::FormId(f)).collect();
+        let mut solo = engine_with_found(&[0x10, 0x20]);
+        carry_found_markers(&mut solo, ids(&[0x20, 0x30, 0x40]));
+        assert_eq!(found_of(&solo), vec![0x10, 0x20, 0x30, 0x40]);
+        // Nothing found while visiting, or no found set in the guest's own game.
+        let mut same = engine_with_found(&[0x10]);
+        carry_found_markers(&mut same, ids(&[0x10]));
+        assert_eq!(found_of(&same), vec![0x10]);
+        let mut none = EngineSnapshot::default();
+        carry_found_markers(&mut none, ids(&[0x30]));
+        assert_eq!(found_of(&none), vec![0x30]);
+    }
+
+    /// A guest plays the host's world, so the live found set holds every marker the host
+    /// found. Its own save keeps only those the guest itself found while visiting (#6221).
+    #[test]
+    fn a_guests_save_does_not_take_the_hosts_markers() {
+        let solo = engine_with_found(&[0x10]);
+        // Live: the guest's own 0x10 is not in the host's world; 0x20 the host already
+        // knew; 0x30 the guest found while visiting.
+        let live = engine_with_found(&[0x20, 0x30]);
+        let mut now = fnv_game::game::PlayerState::default();
+        now.claims.markers.insert(fnv_sim::FormId(0x30));
+        let e = guest_engine(&solo, &live, &mut now, &Default::default());
+        assert_eq!(found_of(&e), vec![0x10, 0x30], "the host's 0x20 is not the guest's");
+        // Carried once: not left in the character for the next load to replay too.
+        assert!(now.claims.markers.is_empty());
+    }
 
     /// A failed save says so in the corner, by kind, with a short reason (#3147).
     #[test]
@@ -1574,6 +1867,203 @@ mod tests {
         assert_eq!(c.waiting(), 1);
         c.step(0.0);
         assert_eq!(c.showing().map(|n| n.text.as_str()), Some("Quicksave failed: disk full"));
+    }
+
+    fn calm() -> Facts {
+        Facts { loading_screen: false, crossing: false, dead: false, saves_disabled: false, dialogue: false, script_menu: false, mode: Mode::Playing, paused: false, console: false, menu: false }
+    }
+
+    /// A guest that leaves keeps what it earned beside the host: its autosave is not held
+    /// up by what holds an ordinary one (a Pip-Boy left open, a conversation, a script's
+    /// switch), but never made under a loading screen or for a dead player.
+    #[test]
+    fn a_leaving_guests_autosave_waits_only_for_a_loading_screen_or_a_death() {
+        assert_eq!(refusal(calm(), false), None);
+        let holds = [
+            Facts { mode: Mode::Menu, menu: true, ..calm() },
+            Facts { mode: Mode::Dialogue, dialogue: true, ..calm() },
+            Facts { mode: Mode::Dialogue, ..calm() },
+            Facts { saves_disabled: true, ..calm() },
+            Facts { script_menu: true, ..calm() },
+            Facts { dialogue: true, ..calm() },
+        ];
+        for f in holds {
+            assert!(refusal(f, false).is_some(), "an ordinary autosave waits: {f:?}");
+            assert_eq!(refusal(f, true), None, "a leaving guest's does not: {f:?}");
+        }
+        // The pause menu and the console have always allowed it.
+        assert_eq!(refusal(Facts { mode: Mode::Menu, paused: true, ..calm() }, false), None);
+        for f in [Facts { loading_screen: true, ..calm() }, Facts { mode: Mode::Loading, ..calm() }, Facts { dead: true, ..calm() }, Facts { crossing: true, ..calm() }] {
+            assert!(refusal(f, true).is_some(), "never: {f:?}");
+        }
+        assert_eq!(refusal(Facts { dead: true, ..calm() }, true).as_deref(), Some(DEAD));
+    }
+
+    /// What a guest earned beside the host (XP, level, perks) is in its own save, whatever
+    /// its own game had when it joined: the save is its own game with the character as it is now.
+    #[test]
+    fn a_guests_save_carries_the_experience_it_earned_beside_the_host() {
+        let (mut world, path, _) = csty_save_world(fnv_save::AUTO_NAME, "");
+        let engine = engine_snapshot(&world);
+        let base = world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.snapshot();
+        assert_eq!(base.player.xp, 0.0);
+        let header = header(&world, SaveKind::Auto, &base, &engine);
+        world.insert_resource(SoloBase(Some(Box::new(Solo { game: base, engine, header }))));
+        {
+            let mut state = world.resource_mut::<ScriptState>();
+            let game = &mut state.rt.as_mut().unwrap().game;
+            game.player.xp = 4321.0;
+            game.player.level = Some(7);
+            game.player.perks.insert(fnv_sim::FormId(0x4242), 1);
+        }
+        save_now(&mut world, &SaveRequest { name: String::new(), kind: SaveKind::Auto }).unwrap();
+        let writes = world.resource::<SaveWrites>();
+        let body: SaveBody = serde_json::from_slice(&writes.waiting[0].body.to_bytes()).unwrap();
+        assert_eq!(body.game.player.xp, 4321.0, "the XP");
+        assert_eq!(body.game.player.level, Some(7), "the level");
+        assert_eq!(body.game.player.perks.get(&fnv_sim::FormId(0x4242)), Some(&1), "the perk chosen");
+        drop(world);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(path.parent().unwrap());
+    }
+
+    /// #7915: SaveGame's handlers reach the world as the frame's scripts do: a ray and
+    /// MenuMode read what they read under `run_scripts`' lending.
+    #[test]
+    fn save_game_handlers_reach_the_world_as_under_run_scripts() {
+        use crate::script::world_reach_tests::{as_run_scripts, scripts, walled};
+        let (mut reference, mut ref_sim) = scripts(&["SaveGame"]);
+        let (phys, place) = walled();
+        let mut ref_phys = walled().0;
+        let expected = as_run_scripts(&mut reference, &mut ref_sim, &mut ref_phys, place, "SaveGame");
+        let (mut world, path, _) = csty_save_world(
+            "reach",
+            "SetModLocalData \"owned.ray\" (GetP2PRayCastRange 0 0 64 1024 0 64)\nSetModLocalData \"owned.menu\" (MenuMode 1008)",
+        );
+        world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.open_menu(fnv_game::game::menus::CONTAINER);
+        world.insert_resource(phys);
+        world.insert_resource(Location { world: place.worldspace, interior: None });
+        save_now(&mut world, &SaveRequest { name: "reach".into(), kind: SaveKind::Manual }).unwrap();
+        let num = |world: &mut World, key: &str| match csty_save_query(world, &format!("GetModLocalData \"{key}\"")) {
+            fnv_script::vm::XVal::Num(n) => n,
+            x => panic!("{key}: {x:?}"),
+        };
+        let got = format!("ray {} menu {}", num(&mut world, "owned.ray"), num(&mut world, "owned.menu"));
+        assert_eq!([got], expected.as_slice());
+        drop(world);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(path.parent().unwrap());
+    }
+
+    /// The guest's save of a world made by `csty_save_world` with the found markers' save
+    /// part: its engine part's found markers and its character's waiting marker claims.
+    fn guest_save_markers(world: &mut World) -> (Vec<u32>, usize) {
+        let n = world.resource::<SaveWrites>().waiting.len();
+        save_now(world, &SaveRequest { name: String::new(), kind: SaveKind::Auto }).unwrap();
+        let writes = world.resource::<SaveWrites>();
+        let body: SaveBody = serde_json::from_slice(&writes.waiting[n].body.to_bytes()).unwrap();
+        (found_of(&body.engine), body.game.player.claims.markers.len())
+    }
+
+    /// Join a host: this game kept as the guest's own (`keep_solo`), then flagged a guest.
+    fn join(world: &mut World) {
+        world.insert_resource(KeepSolo);
+        keep_solo(world);
+        assert!(world.get_resource::<SoloBase>().is_some_and(|s| s.0.is_some()), "the guest's own game is kept");
+        world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_guest = true;
+    }
+
+    /// A co-op guest keeps its own map markers across joining a host, finding places beside
+    /// it, leaving, loading its own save and joining again (#7744): the markers its own game
+    /// had, those it found while visiting with a claim and those it found before it was
+    /// flagged a guest (the trip beside the host, no claim taken), but never a marker only
+    /// the host's world knew (#6221).
+    #[test]
+    fn a_guests_map_markers_survive_joining_leaving_and_joining_again() {
+        use crate::pipboy::data::DataState;
+        use std::collections::BTreeSet;
+        const OWN: [u32; 2] = [0x10, 0x20];
+        const FOUND_UNFLAGGED: u32 = 0x30;
+        const FOUND_CLAIMED: u32 = 0x40;
+        const HOSTS_ONLY: u32 = 0x50;
+        let setup = || {
+            let (mut world, path, _) = csty_save_world(fnv_save::AUTO_NAME, "");
+            world.resource_mut::<SaveHooks>().0.push(crate::compass::SAVE_HOOK);
+            world.init_resource::<crate::loading::Loading>();
+            (world, path)
+        };
+        let (mut world, first) = setup();
+        // Its own game as its save put it back.
+        DataState::restore_discovered(&mut world, BTreeSet::from(OWN));
+        world.insert_resource(KeepSolo);
+        keep_solo(&mut world);
+        assert!(world.resource::<SoloBase>().0.is_some());
+        // Taken beside the host before it is flagged a guest: found, no claim.
+        world.resource_mut::<DataState>().find_for_test(FOUND_UNFLAGGED);
+        world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_guest = true;
+        // Found as a guest: found and claimed (`compass::discover`).
+        world.resource_mut::<DataState>().find_for_test(FOUND_CLAIMED);
+        world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.player.claims.markers.insert(fnv_sim::FormId(FOUND_CLAIMED));
+        // A marker the live set holds that this game did not find by walking.
+        let mut live = world.resource::<DataState>().discovered().clone();
+        live.insert(HOSTS_ONLY);
+        DataState::restore_discovered(&mut world, live);
+        let want = vec![OWN[0], OWN[1], FOUND_UNFLAGGED, FOUND_CLAIMED];
+        let (found, claims) = guest_save_markers(&mut world);
+        assert_eq!(found, want, "its own markers and those it found while visiting, not the host's");
+        assert_eq!(claims, 0, "the claims are in the found set, not left for a later load");
+        // A second save in the same visit (a followed save) keeps the same set.
+        assert_eq!(guest_save_markers(&mut world).0, want);
+        // Leave: the autosave loads in a new run, whose found set is that save's.
+        let saved = {
+            let writes = world.resource::<SaveWrites>();
+            let body: SaveBody = serde_json::from_slice(&writes.waiting.last().unwrap().body.to_bytes()).unwrap();
+            body.engine.extra["map_markers_found"].clone()
+        };
+        drop(world);
+        let (mut world, second) = setup();
+        (crate::compass::SAVE_HOOK.load)(&mut world, &saved);
+        assert_eq!(world.resource::<DataState>().discovered().iter().copied().collect::<Vec<_>>(), want, "back in its own game with every marker");
+        // Join again: nothing new found, and a host's marker in the live set again.
+        join(&mut world);
+        let mut live = world.resource::<DataState>().discovered().clone();
+        live.insert(HOSTS_ONLY);
+        DataState::restore_discovered(&mut world, live);
+        assert_eq!(guest_save_markers(&mut world).0, want, "a rejoin loses none and takes none of the host's");
+        drop(world);
+        for path in [first, second] {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_dir(path.parent().unwrap());
+        }
+    }
+
+    /// A marker found in this run before another save was loaded (another character, or an
+    /// older save of the same one) never reaches the guest's save made after that load
+    /// (#7744 review): only what was found since the game was kept as the guest's own.
+    #[test]
+    fn a_guests_save_takes_no_markers_found_before_another_save_was_loaded() {
+        use crate::pipboy::data::DataState;
+        use std::collections::BTreeSet;
+        const FIRST_SAVES_OWN: u32 = 0x60;
+        const FIRST_SAVE_WALKED: u32 = 0x61;
+        const SECOND_SAVES_OWN: u32 = 0x70;
+        const FOUND_VISITING: u32 = 0x71;
+        let (mut world, path, _) = csty_save_world(fnv_save::AUTO_NAME, "");
+        world.resource_mut::<SaveHooks>().0.push(crate::compass::SAVE_HOOK);
+        world.init_resource::<crate::loading::Loading>();
+        // The first save loaded, and a place found walking in it.
+        DataState::restore_discovered(&mut world, BTreeSet::from([FIRST_SAVES_OWN]));
+        world.resource_mut::<DataState>().find_for_test(FIRST_SAVE_WALKED);
+        // The second save loaded in the same run, then a host joined.
+        DataState::restore_discovered(&mut world, BTreeSet::from([SECOND_SAVES_OWN]));
+        assert!(world.resource::<DataState>().found_this_run().contains(&FIRST_SAVE_WALKED), "the run's own set stays whole (the tweak reads it)");
+        join(&mut world);
+        world.resource_mut::<DataState>().find_for_test(FOUND_VISITING);
+        let (found, _) = guest_save_markers(&mut world);
+        assert_eq!(found, vec![SECOND_SAVES_OWN, FOUND_VISITING], "the first save's finds are not the guest's");
+        drop(world);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(path.parent().unwrap());
     }
 
     fn csty_save_world(name: &str, callback_body: &str) -> (World, PathBuf, Vec<u8>) {
@@ -1668,9 +2158,10 @@ mod tests {
     }
 
     /// Exercise the real save entry point, including its SaveGame callback. A
-    /// callback can introduce unsupported state after a preflight check.
+    /// callback can place a reference of a temporary scene clone after a preflight
+    /// check: since #6808 the save leaves that reference out and goes ahead.
     #[test]
-    fn a_scene_clone_created_by_savegame_refuses_before_enqueue_or_overwrite() {
+    fn a_scene_clone_created_by_savegame_is_left_out_and_the_save_enqueues() {
         use crate::script_draw::tests::{play_over, record, sub, top};
         let string = |sig: &[u8; 4], s: &str| sub(sig, [s.as_bytes(), &[0]].concat());
         let play = play_over(&[top(b"NPC_", &record(b"NPC_", 0, 7, &[string(b"EDID", "Player")])), top(b"STAT", &record(b"STAT", 0, 0xD10, &[string(b"EDID", "OwnedSceneBase"), string(b"MODL", "owned\\original.nif")]))]);
@@ -1679,7 +2170,7 @@ mod tests {
         for temporary in [false, true] {
             let name = if temporary { "clone" } else { "ordinary" };
             let path = dir.join(format!("{name}.nvfsave"));
-            let previous = b"owned previous save, must survive refusal";
+            let previous = b"owned previous save, must survive until the queued write runs";
             std::fs::write(&path, previous).unwrap();
             let mut scripts = ScriptState::over_plugins(play.lo.plugins);
             let target = if temporary { "(TempCloneForm OwnedSceneBase 1)" } else { "OwnedSceneBase" };
@@ -1694,16 +2185,17 @@ mod tests {
             world.init_resource::<SaveHooks>();
             world.init_resource::<SaveWrites>();
             let result = save_now(&mut world, &SaveRequest { name: name.into(), kind: SaveKind::Manual });
-            let created = world.resource::<SimState>().world.created().count();
-            assert_eq!(created, 1, "the SaveGame handler must actually place its reference");
+            let created: Vec<_> = world.resource::<SimState>().world.created().map(|(r, _)| r).collect();
+            assert_eq!(created.len(), 1, "the SaveGame handler must actually place its reference");
+            result.unwrap();
+            let writes = world.resource::<SaveWrites>();
+            assert_eq!(writes.waiting.len(), 1, "the save goes ahead");
+            assert_eq!(writes.waiting[0].path, path);
+            let body: SaveBody = serde_json::from_slice(&writes.waiting[0].body.to_bytes()).unwrap();
             if temporary {
-                assert!(result.unwrap_err().contains("temporary cloned base"));
-                assert!(world.resource::<SaveWrites>().waiting.is_empty());
-                assert!(!world.resource::<SaveWrites>().busy());
-            } else {
-                result.unwrap();
-                assert_eq!(world.resource::<SaveWrites>().waiting.len(), 1);
+                assert!(!body.game.sim.refs.contains_key(&created[0]), "the scene clone's reference is left out of the save");
             }
+            assert!(world.resource::<SimState>().world.peek(created[0]).is_some_and(|s| !s.deleted()), "the running world keeps the placed reference");
             assert_eq!(std::fs::read(&path).unwrap(), previous, "snapshotting alone must never overwrite the existing file");
             std::fs::remove_file(&path).unwrap();
         }
@@ -1754,7 +2246,7 @@ mod tests {
         engine.chosen_ammo.insert(0x0000_1001, 0x0200_2002); // Master weapon + ModB ammo -> ModB remaps to 01
         engine.chosen_ammo.insert(0x0100_3003, 0x0000_4004); // ModA weapon -> dropped
         engine.chosen_ammo.insert(0x0000_5005, 0x0100_6006); // ModA ammo -> dropped
-        let body = SaveBody { format: BODY_FORMAT.into(), game: st.rt.as_ref().unwrap().game.snapshot(), engine };
+        let body = SaveBody::new(st.rt.as_ref().unwrap().game.snapshot(), engine);
         let dir = std::env::temp_dir().join(format!("nvf-chosen-ammo-remap-{}", std::process::id()));
         let path = dir.join("remap.nvfsave");
         let mut hdr = SaveHeader::new(SaveKind::Manual);
@@ -1801,6 +2293,30 @@ mod tests {
         assert!(cfg.path_of("bad:name").is_err());
     }
 
+    /// A NaN saved into a number field is written as `null` by JSON; the save still loads,
+    /// with the field read as 0, under the same and under another load order (#7649).
+    #[test]
+    fn a_save_with_a_nan_written_as_null_loads() {
+        let st = ScriptState::over_no_plugins();
+        let mut body = SaveBody::new(st.rt.as_ref().unwrap().game.snapshot(), EngineSnapshot { format: ENGINE_FORMAT.into(), ..default() });
+        body.game.time = f64::NAN;
+        let bytes = serde_json::to_vec(&body).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("\"time\":null"));
+        let dir = std::env::temp_dir().join(format!("nvf-null-float-save-{}", std::process::id()));
+        let path = dir.join("nan.nvfsave");
+        let plugin = |name: &str| PluginEntry { name: name.into(), size: 1 };
+        let mut header = SaveHeader::new(SaveKind::Manual);
+        header.plugins = vec![plugin("A.esm")];
+        fnv_save::write(&path, &header, &[], &bytes, false).unwrap();
+        let (_, loaded, order) = read_for_load(&path, &[plugin("A.esm")]).unwrap();
+        assert!(order.is_none());
+        assert_eq!(loaded.game.time, 0.0);
+        let (_, loaded, order) = read_for_load(&path, &[plugin("B.esm"), plugin("A.esm")]).unwrap();
+        assert!(order.is_some(), "another load order: the remapping path");
+        assert_eq!(loaded.game.time, 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A change that spoils a save's body.
     type BodyChange = fn(&mut SaveBody);
 
@@ -1809,7 +2325,7 @@ mod tests {
     #[test]
     fn a_save_whose_snapshots_cannot_be_restored_is_refused_as_it_is_read() {
         let st = ScriptState::over_no_plugins();
-        let good = SaveBody { format: BODY_FORMAT.into(), game: st.rt.as_ref().unwrap().game.snapshot(), engine: EngineSnapshot { format: ENGINE_FORMAT.into(), ..default() } };
+        let good = SaveBody::new(st.rt.as_ref().unwrap().game.snapshot(), EngineSnapshot { format: ENGINE_FORMAT.into(), ..default() });
         let dir = std::env::temp_dir().join(format!("nvf-refused-save-{}", std::process::id()));
         let read = |name: &str, body: &SaveBody| {
             let path = dir.join(format!("{name}.nvfsave"));
@@ -1832,6 +2348,32 @@ mod tests {
             assert!(e.contains(why) && e.contains(&format!("{name}.nvfsave")), "{name}: {e}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn itr_actor_landed_load_preserves_vanilla_fall_apex_without_listener() {
+        let mut physics = fnv_phys::PhysWorld::new(Default::default());
+        let mut character = physics.add_character(0, Default::default(), [0.0, 0.0, 900.0]);
+        let mut step = physics.move_character(&mut character, Default::default());
+        let mut falls = crate::falls::Falls::default();
+        falls.note_player(character.id);
+        assert!(falls.step(character.id, 900.0, &step, physics.params.dt).is_none());
+        assert_eq!(falls.player_top(), Some(900.0));
+
+        let mut world = World::new();
+        let script = ScriptState::over_no_plugins();
+        assert!(!script.rt.as_ref().unwrap().game.has_itr_actor_landed_handlers());
+        world.insert_resource(script);
+        world.insert_resource(falls);
+        restore_engine_for_test(&mut world);
+
+        let mut falls = world.resource_mut::<crate::falls::Falls>();
+        assert_eq!(falls.player_top(), Some(900.0));
+        let start = step.feet[2];
+        step.feet[2] = 0.0;
+        step.grounded = true;
+        step.landed_speed = Some(100.0);
+        assert_eq!(falls.step(character.id, start, &step, physics.params.dt), Some((900.0, 0.0)));
     }
 
     /// A restore refused late leaves no runtime: the engine part stays unapplied, its

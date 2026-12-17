@@ -70,6 +70,12 @@ pub(crate) enum UpscaleSettings {
     /// DLSS at a quality (`dlss::dlss_pass`).
     Dlss(UpscaleQuality),
     Sgsr2(UpscaleQuality),
+    /// The Upscaler row's Bilinear at a quality (#2414, `scale.rs`): the plain render scale at
+    /// FSR's render sizes, chosen by the player on every platform.
+    Bilinear(UpscaleQuality),
+    /// A plain render scale at the size it is asked to cost (`scale.rs`): no temporal
+    /// upscaler, so its choice is `Off`.
+    Scale(UVec2),
 }
 
 impl Default for UpscaleSettings {
@@ -81,9 +87,12 @@ impl Default for UpscaleSettings {
 impl UpscaleSettings {
     pub(crate) fn choice(self) -> UpscalerChoice {
         match self {
+            Self::Fsr(fsr) if fsr.metalfx => UpscalerChoice::MetalFx(fsr.quality),
             Self::Fsr(fsr) => UpscalerChoice::Fsr(fsr.quality),
             Self::Dlss(quality) => UpscalerChoice::Dlss(quality),
             Self::Sgsr2(quality) => UpscalerChoice::Sgsr2(quality),
+            Self::Bilinear(quality) => UpscalerChoice::Bilinear(quality),
+            Self::Scale(_) => UpscalerChoice::Off,
         }
     }
 
@@ -103,6 +112,10 @@ pub(crate) struct UpscaleCamera {
     pub(crate) frame: u32,
     pub(crate) delta_ms: f32,
     pub(crate) loading_generation: u32,
+    /// Seamless door crossings so far (`nvf_play::seamless::SwapCount`): each is a cut, the
+    /// two places keeping coordinates of their own, so the camera's world position jumps
+    /// [design, #5771].
+    pub(crate) swap_generation: u32,
     pub(crate) play_state: Option<nvf_play::PlayState>,
     /// The Pip-Boy's screen is on its model: the one shape that marks its pixels in the
     /// picture's alpha (`imagespace.wesl` `SCREEN_MARK`), which the upscaler's output has to
@@ -134,6 +147,7 @@ impl UpscaleCamera {
             || self.settings.choice() != previous.settings.choice()
             || self.delta_ms > 250.0
             || self.loading_generation != previous.loading_generation
+            || self.swap_generation != previous.swap_generation
             || play_state_cut(previous.play_state, self.play_state)
     }
 }
@@ -173,6 +187,8 @@ pub(crate) fn policy(
         UpscaleSettings::Fsr(fsr) => crate::fsr::policy(fsr.quality, output, limits),
         UpscaleSettings::Dlss(quality) => crate::dlss::sizing::policy(quality, output, dlss_optimal(quality)),
         UpscaleSettings::Sgsr2(quality) => super::sgsr2::policy(quality, output, limits),
+        UpscaleSettings::Bilinear(quality) => super::scale::bilinear_policy(quality, output, limits),
+        UpscaleSettings::Scale(asked) => super::scale::policy(asked, output, limits),
     }
 }
 
@@ -180,6 +196,13 @@ pub(crate) fn policy(
 /// render pixels and AMD's sign; Bevy's `TemporalJitter` takes the opposite sign).
 pub(crate) fn jitter_offset(frame: u32, phases: i32) -> Vec2 {
     Vec2::from_array(wgpu_ffx::get_jitter_offset((frame % i32::MAX as u32) as i32, phases))
+}
+
+/// The camera's `TemporalJitter` offset for `frame`: [`jitter_offset`] with Bevy's sign, or none
+/// for a policy of one phase or fewer (the render scale, `scale.rs`, which has no history to
+/// resolve a jitter: AMD's sequence at one phase is not zero, so it would shake the picture).
+pub(crate) fn camera_jitter(frame: u32, phases: i32) -> Vec2 {
+    if phases <= 1 { Vec2::ZERO } else { -jitter_offset(frame, phases) }
 }
 
 /// The upscaler a camera's components ask for. Graphics settings install the component
@@ -196,7 +219,7 @@ pub(crate) fn camera_settings(fsr: Option<&FsrUpscaling>, dlss: Option<&DlssUpsc
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn extract(
     mut commands: Commands,
-    cameras: Extract<Query<(RenderEntity, &Camera, &Projection, &GlobalTransform, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Option<&Sgsr2Upscaling>)>>,
+    cameras: Extract<Query<(RenderEntity, &Camera, &Projection, &GlobalTransform, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Option<&Sgsr2Upscaling>, Option<&super::scale::BilinearUpscaling>, Option<&super::scale::RenderScale>)>>,
     existing: Query<Entity, With<UpscaleCamera>>,
     frame: Extract<Res<FrameCount>>,
     time: Extract<Res<Time<Real>>>,
@@ -204,10 +227,22 @@ pub(crate) fn extract(
     loading: Extract<Option<Res<nvf_play::loading::Loading>>>,
     play_state: Extract<Option<Res<State<nvf_play::PlayState>>>>,
     pipboy_screen: Extract<Option<Res<nvf_play::pipboy::PipBoyScreen>>>,
+    swaps: Extract<Option<Res<nvf_play::seamless::SwapCount>>>,
+    (pipboy, native_row): (Extract<Option<Res<nvf_play::pipboy::PipBoy>>>, Extract<Option<Res<super::pipboy_native::PipBoyNativeRes>>>),
 ) {
     let mut active = Vec::new();
-    for (entity, camera, projection, transform, fsr, dlss, sgsr2) in &cameras {
-        let (Some(settings), Projection::Perspective(projection)) = (camera_settings(fsr, dlss, sgsr2, support.0), projection) else { continue };
+    // Sharp Pip-Boy screen (#6619, `pipboy_native.rs`): the view at the window's size while
+    // the Pip-Boy is up on the arm.
+    let native = super::pipboy_native::wanted(native_row.as_ref().is_some_and(|row| row.on), pipboy.as_deref(), pipboy_screen.as_deref());
+    super::pipboy_native::say(native);
+    for (entity, camera, projection, transform, fsr, dlss, sgsr2, bilinear, scale) in &cameras {
+        // A temporal upscaler, or the Upscaler row's Bilinear, wins over a render scale: it
+        // already draws below the window's size (`graphics::apply` puts only one on).
+        let settings = camera_settings(fsr, dlss, sgsr2, support.0)
+            .or(bilinear.map(|b| UpscaleSettings::Bilinear(b.0)))
+            .or(scale.map(|s| UpscaleSettings::Scale(s.0)));
+        let settings = settings.and_then(|s| super::pipboy_native::settings(s, native));
+        let (Some(settings), Projection::Perspective(projection)) = (settings, projection) else { continue };
         if !camera.is_active || camera.physical_viewport_size().is_none_or(|s| s.x < 32 || s.y < 32) {
             continue;
         }
@@ -221,6 +256,7 @@ pub(crate) fn extract(
             frame: frame.0,
             delta_ms: (time.delta_secs() * 1000.0).max(1.0),
             loading_generation: loading.as_ref().map_or(0, |loading| loading.shown),
+            swap_generation: swaps.as_ref().map_or(0, |swaps| swaps.0),
             play_state: play_state.as_ref().map(|state| *state.get()),
             screen_mark: pipboy_screen.as_ref().is_some_and(|screen| screen.on_model),
         });
@@ -272,9 +308,10 @@ pub(crate) fn common_textures(render_size: UVec2, output_size: UVec2) -> [Alloca
 }
 
 /// Whether a backend gets FSR's own state (context, masks, history, dilation buffers) beside
-/// the common prepared view: only FSR does. `fsr::prepare` asks this.
+/// the common prepared view: only FSR does, and MetalFX, which draws in FSR's pass.
+/// `fsr::prepare` asks this.
 pub(crate) fn allocates_fsr_state(upscaler: Upscaler) -> bool {
-    upscaler == Upscaler::Fsr
+    matches!(upscaler, Upscaler::Fsr | Upscaler::MetalFx)
 }
 
 /// The prepared view every temporal upscaler shares.
@@ -399,10 +436,16 @@ pub(crate) fn prepare(
         match camera.settings {
             UpscaleSettings::Dlss(_) => usages.0 |= crate::dlss::main_texture_usages(),
             UpscaleSettings::Sgsr2(_) => usages.0 |= wgpu::TextureUsages::STORAGE_BINDING,
-            UpscaleSettings::Fsr(_) => {}
+            UpscaleSettings::Fsr(_) | UpscaleSettings::Bilinear(_) | UpscaleSettings::Scale(_) => {}
         }
         // Bevy applies its projection jitter with the opposite displacement sign.
-        jitter.offset = -jitter_offset(camera.frame, policy.jitter_phases);
+        jitter.offset = camera_jitter(camera.frame, policy.jitter_phases);
+        // MetalFX's spatial scaler has no history to
+        // undo a jitter with; it gets the unjittered frame.
+        #[cfg(apple_metal)]
+        if crate::apple::metalfx::spatial() && matches!(camera.settings, UpscaleSettings::Fsr(_)) {
+            jitter.offset = Vec2::ZERO;
+        }
         bias.0 = policy.mip_bias;
         // The ambient occlusion: at the render size before the upscaler (ssao.rs
         // `ao_before_fsr`), or with `NVF_AO_BEFORE_FSR=0` after tonemapping, from the depth
@@ -560,6 +603,19 @@ impl Pipelines {
         encoder.copy_texture_to_texture(prepared.expanded_depth.as_image_copy(), depth.as_image_copy(), prepared.expanded_depth.size());
     }
 
+    /// The main passes' depth (render rectangle, top left of a display-size texture) expanded
+    /// to the display size the same way as the depth prepass ([`Self::expand_depth`]), into
+    /// the expanded depth, whose copy over the prepass is already recorded: the view of it, for
+    /// the image space blur passes after the upscaler (imagespace.rs `blur_pass`). `None`
+    /// without upscaling (render size = display size), where the main depth is read as it is.
+    pub(crate) fn expand_main_depth(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, prepared: &PreparedUpscale, main_depth: &wgpu::TextureView) -> Option<wgpu::TextureView> {
+        if prepared.render_size == prepared.output_size { return None; }
+        let group = self.depth_group(device, prepared, main_depth);
+        let view = prepared.expanded_depth.create_view(&default());
+        Self::draw_depth(encoder, &view, &self.expand_depth, &group);
+        Some(view)
+    }
+
     /// The render rectangle scaled up to the display size without history, when the upscaler
     /// cannot reconstruct (`fsr_fallback.wgsl` `fragment`).
     pub(crate) fn fallback(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, prepared: &PreparedUpscale, target: &ViewTarget) {
@@ -595,7 +651,7 @@ mod tests {
     use UpscaleQuality::*;
 
     fn camera(settings: UpscaleSettings, frame: u32) -> UpscaleCamera {
-        UpscaleCamera { settings, translation: Vec3::ZERO, rotation: Quat::IDENTITY, near: 5.0, fov: 1.0, frame, delta_ms: 16.0, loading_generation: 0, play_state: None, screen_mark: false }
+        UpscaleCamera { settings, translation: Vec3::ZERO, rotation: Quat::IDENTITY, near: 5.0, fov: 1.0, frame, delta_ms: 16.0, loading_generation: 0, swap_generation: 0, play_state: None, screen_mark: false }
     }
 
     fn fsr(quality: UpscaleQuality) -> UpscaleSettings {
@@ -664,6 +720,10 @@ mod tests {
         assert_eq!(transition(Some((&balanced, render, output)), &camera(fsr(Quality), 14), render, output), Transition::Recreate);
         // FSR is taken when both components are there (the settings never put both).
         assert_eq!(camera_settings(Some(&FsrUpscaling::default()), Some(&DlssUpscaling { quality: Performance }), None, true).unwrap().upscaler(), Upscaler::Fsr);
+        // MetalFX is FSR's camera with its flag: FSR's state and pass, its own choice.
+        let metalfx = camera_settings(Some(&FsrUpscaling { metalfx: true, ..default() }), None, None, true).unwrap();
+        assert_eq!((metalfx.upscaler(), metalfx.choice()), (Upscaler::MetalFx, UpscalerChoice::MetalFx(Quality)));
+        assert!(allocates_fsr_state(Upscaler::MetalFx) && !allocates_fsr_state(Upscaler::Dlss));
     }
 
     #[test]
@@ -702,7 +762,7 @@ mod tests {
                 assert!(matches!(dlss, UpscaleSettings::Dlss(q) if q == quality), "{quality:?} {fsr_supported}");
                 assert!(!allocates_fsr_state(dlss.upscaler()));
             }
-            let fsr_camera = camera_settings(Some(&FsrUpscaling { quality, sharpness: 0.2 }), None, None, true).unwrap();
+            let fsr_camera = camera_settings(Some(&FsrUpscaling { quality, sharpness: 0.2, metalfx: false }), None, None, true).unwrap();
             assert!(matches!(fsr_camera, UpscaleSettings::Fsr(f) if f.quality == quality), "FSR stays FSR");
         }
     }

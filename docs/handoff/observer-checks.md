@@ -2464,8 +2464,10 @@ already talking takes over at once, same topic or another; nothing is queued or 
      reference flags. [observed: supplied main-session run 2026-11-14 23:14,
      `ov15/smoke-2528b/*.log`] Ours at spot 3, feet near (67950,19440,4802),
      selected plain `00164C65` at yaw 236, pitches 0/-30/-60, drawing Open / Ladder.
-     [hypothesis, #2528] Ours retains ordinary non-teleport Open/Close toggling for
-     that member; whether the original offers it at all is unknown. To check:
+     [design, #2528, 2026-12-13] Ours now hands the crosshair from that plain member
+     to the teleporting one in its place (`pick::to_load_twin`, cells-refs.md §5), so
+     the landing offers the travel; whether the original offers the plain member at
+     all is unknown. To check:
      approach this face from that landing and the opposite face from the south
      (the separate lower smoke approach is near (67942.7,19320.5,4806)). Record
      actual feet/view, targeted reference (distinguish the two IDs), prompt or its
@@ -2513,7 +2515,9 @@ already talking takes over at once, same topic or another; nothing is queued or 
      500 units, in sight) and note whether it attacks and the others follow. Nobody
      attacking until the ranger is near agrees with ours; everyone attacking at once
      says the flag beats the disguise (then the disguise works only through the
-     reputation reset, reputation.md §4).
+     reputation reset, reputation.md §4). **Answered at the Mojave Outpost** (#6699,
+     2026-12-08): neither; the order of the actor's factions decides (disguises.md §3,
+     "The Mojave Outpost captures").
 
 ## Added 2026-11-14 (a murder's faction enemies, #2456)
 
@@ -2670,16 +2674,15 @@ already talking takes over at once, same topic or another; nothing is queued or 
 186. **Does a Dialogue package walk the player into its trigger location?** (P2; #2453,
      packages.md §3.) The GECK wiki says the target "will walk towards that location when
      the dialogue package starts" when Do Not Control Target Movement is off [documented];
-     ours walks the player, once within the activate distance and in sight, to 48 units
-     inside the trigger box at walking pace and greets there [hypothesis]. On a save before the Hidden Valley bunker, sneak past the
+     ours never walks the player [design: owner decision 2026-12-10, #7293]: the actor
+     waits until the player steps into the trigger box and greets there [hypothesis]. On a save before the Hidden Valley bunker, sneak past the
      intercom into HiddenValley01 and stop on the stairs about 300 units from Ramos's
      RamosWaitingMarker: record the player's position every frame, whether the controls
      are taken, the pace, and when the dialogue menu opens, relative to the box
      HVRamosTargetDialogTriggerREF (y from -6132 to -5408).
-     Also record whether the mouse still turns the view on either axis during the walk:
-     ours holds both, the heading turned to the point and the pitch eased to level
-     [design, #5604]. A player report saw only up-down free while walking to Sunny Smiles
-     (VCG02SunnySmilesDialogueSneakStart), so a second case is that walk on a new game.
+     If the original does walk the player, also record whether the mouse still turns the
+     view during the walk. A second case: Sunny Smiles's
+     VCG02SunnySmilesDialogueSneakStart on a new game.
 
 ## Added 2026-11-12 (the player's marker on the compass)
 
@@ -2849,7 +2852,7 @@ already talking takes over at once, same topic or another; nothing is queued or 
      GetDetectionValue read -100 for a detector in combat without line of sight.
      These captures did not time detection loss or the search after breaking sight.
 
-     [design, #2573; tools/smoke/scenarios.toml] `detection-combat-target-sneak`
+     [design, #2573; tools/smoke/scenarios/] `detection-combat-target-sneak`
      uses the cleared Searchlight Airport runway at hour 12 with god mode. The
      player sneaks from 2 s and stands still. Fighter GoodspringsSettler01Ref
      (00104F03) and watcher GoodspringsSettler03Ref (00104F0A) have Perception 5 and
@@ -3404,9 +3407,11 @@ already talking takes over at once, same topic or another; nothing is queued or 
        were in combat 0.5 s later (6 on the player), 9 by 1.5 s, and the same 9 for the
        rest of the 10 s, all with the player as their target: those 145-1,872 units from the
        player (TecLegionaryRaider5REF 0x0011F654 among them); none of the 8 at 2,038 units
-       and more joined. None had been in combat before the call. Ours turns the first member
-       in FormID order (0x0011F654) and lets the combat-group alarm spread it: whether that
-       gives the same 9 is to be checked in a headless run.
+       and more joined. None had been in combat before the call. Ours turned the first member
+       in FormID order (0x0011F654) and let the combat-group alarm spread it; since #7055 it
+       turns every member present, alive, loaded and not ignoring crime within 1,900 units
+       of the player (crime-karma.md §3.5): whether that gives the same 9 is to be checked
+       in a headless run.
      Not covered: crime gold (the job's `player.GetCrimeGold` did not compile), the
      guards at the entrance outside the cell.
 
@@ -3464,7 +3469,10 @@ already talking takes over at once, same topic or another; nothing is queued or 
      [design, #2535] The widened block keeps standing creatures apart but not
      moving ones, and the change from walking to standing can let one creature
      pass briefly into the other. Both are left for the follow-up on the character
-     controller's movement path.
+     controller's movement path. [design, #2535, 2026-12-13] Since #3341 a fighting
+     creature is walked by the character controller to its walk's end, and
+     `fnv_ai::apart` keeps creatures their widths apart where no block does; the
+     chase question moved to observer check 2535-wide-creatures-moving-apart.
 
 ## Added 2026-11-21 (script effects shown by name, #3119)
 
@@ -4254,9 +4262,9 @@ capture setup, so every part of a check that needs an interior is still open.
 ## Added 2026-11-23 (the meal on the table eating idles, #3610)
 
 290. **Where is the plate of a table eating idle?** (P3; #3610, idles.md §10 "Objects
-     hung from the accumulation root".) Ours [hypothesis]: `aogenericmeal.nif` hangs from
-     `Bip01` in its bind pose, so the plate sits about 70 units in front of the seated
-     actor and 71 above the floor. In Primm's NCR tent (cell PrimmTentsHayes), when Lt.
+     hung from the accumulation root".) Ours [hypothesis, #6944]: `aogenericmeal.nif`
+     hangs from `Bip01 NonAccum` as the eating clip poses it, so the plate lies flat about
+     41 units in front of the seated actor and 92 above the floor. In Primm's NCR tent (cell PrimmTentsHayes), when Lt.
      Hayes (PrimmHayesREF) sits at the table and plays `SitTableChairEatB` (or
      `PrimmHayesREF.PlayIdle SitTableChairEatB` once he is seated), say whether a plate
      of food appears on the table in front of him, and roughly where it sits relative to
@@ -4347,3 +4355,58 @@ capture setup, so every part of a check that needs an interior is still open.
      the water and sky in view. Verify the tint is confined to the scope overlay:
      the water reflection itself receives zero `SuperRedFilter:0` tint and no
      mirror-only clouds leak into the scope pass. Capture aimed and unaimed frames.
+
+## Added 2026-12-09 (owned-cell trespass, Ringo's gas station, #6692)
+
+297. **Does an owner warn and then attack a player who stands in his owned, not public
+     interior, entered through an unlocked door, and does a running quest with him change
+     that?** (P2; #6692, crime-karma.md §3.3, check 10.) The base game never owns
+     GSGasStation (0x00109038): its CELL has no XOWN in any official master, no
+     base-game script calls SetCellOwnership on it [observed: FalloutNV.esm and the nine
+     add-on masters, 2026-12-09], and the 28 original saves in the owner's Saves folder
+     that hold the cell changed carry no owner for it [observed: fnv-save `Fos::cells`,
+     change flag 3 absent]. The player report's `GSGasStation (owned by
+     GoodspringsRingoFaction)` therefore came from that player's load order
+     [hypothesis]. Ours, once a cell is owned and not public: the owner's people who see
+     the player warn (GuardTrespass) twice 5 s apart, then attack, quest or not
+     [hypothesis, check 10]. In the original, on a fresh game, `coc GSGasStation`, run
+     `SetCellOwnership GSGasStation GoodspringsRingoFaction`, then stand 30 s about 300
+     units from Ringo with weapons holstered, reading `player.IsTrespassing` and
+     `RingoRef.GetTrespassWarningLevel` every 5 s: (a) before talking to him (VMS16 not
+     started), (b) after his greeting (VMS16 at stage 10), (c) after leaving and coming
+     back in through the door. Record any GuardTrespass line, weapon draw and attack.
+     The smoke scenario `ringo-gas-station-owned` is the same set-up in NVForever.
+
+## Added 2026-12-09 (Tab at a line's own choices, #7006)
+
+298. **What does Tab do at a line's own choices when every Goodbye offered runs a
+     script?** (P2; #7006, `docs/spec-notes/dialogue.md` §5 GOODBYE,
+     `docs/design/dialogue-play.md` §2.) On a new game, at VCG01 stage 115 Doc Mitchell
+     gives the Pip-Boy and the jumpsuit (INFO 0x001057E4, then 0x001057E5 or 0x001057E6)
+     and offers VCG01DocMitchellTopic083, 084 and 085; all three lead to his farewell
+     0x001057E7, whose begin script makes his front door usable again
+     (`GSDocMitchellHouseIntDoorREF.SetDestroyed 0`). Press Tab (and, separately, the
+     Pip-Boy key) at those choices and say whether the menu stays, a choice is taken
+     (which), or the conversation ends; if it ends, whether the front door can then be
+     used. Also Tab at one of the psych test's answers (Doc's chair, VCG01 stage 80).
+     Ours [design]: Tab is refused at a line's own choices unless a Goodbye that only
+     leaves is offered; the player chooses, so the farewell's scripts run.
+
+## Added 2026-12-10 (the Pip-Boy item card's DT at low condition, #7256)
+
+299. **Does the Pip-Boy item card show a worn item's figure at its condition, or the
+     record's?** (P2; #7256, pipboy.md §4 ITEMS, combat-rules.md "What a worn item is
+     worth".) Ours: the armour card's DT is the ARMO DNAM DT whatever the condition, while
+     the heading's DT adds each worn piece at its condition (full from half condition up,
+     `1 − (0.5 − condition)` of it below), so a player at low condition saw "DT 10" on
+     Leather Armor, Reinforced (0x001264FE, DNAM DT 10) and "DT 9.6" in the heading with a
+     Ranger Helmet (DT 4) worn too [observed: player report R-ZQC9HM8F]. The weapon card is
+     the same: DAM is the WEAP base damage, DPS is at the condition
+     (`pipboy/items.rs::weapon_dps`). In the original, on any save: (a) give the player
+     Leather Armor, Reinforced (DATA health 250) and equip it, set its health with
+     `player.SetEquippedCurrentHealth 250 2` (NVSE; slot 2, the upper body), then 125, 62
+     and 1, and at each read the ITEMS card's DT and the heading's DT; (b) the armour at
+     62 carried, not worn: the card's DT; (c) a 9mm Pistol in hand at full, 75 %, 50 % and
+     10 % health (`SetEquippedCurrentHealth <points> 5`): the card's DAM and DPS. Ours
+     moves the card to the heading's figure if (a) shows the card falling below half
+     condition [hypothesis: the issue's "done when"].

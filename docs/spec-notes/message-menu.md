@@ -121,8 +121,19 @@ at the left, three buttons one under the other about 50 apart, centred.
 - The menus scripts open for character creation, which are not built yet, are shown as
   a placeholder in the same box.
 
-Not built: the icon beside the text, the list's scrolling (ten long buttons under a
-long text would run off the screen), the two sounds, the blur of the world behind
+- [design: owner's request, #8267] A box with more than 5 buttons shows 5 at a time in
+  a list that scrolls, so the box stays on the screen (a mod's picker of twenty
+  choices ran off both edges). The list is as tall as the tallest run of 5 rows, so the
+  box keeps its size as it scrolls. The mouse wheel scrolls it (the choice moves only as
+  far as it must to stay shown); Up and Down past the shown rows scroll to keep the
+  chosen one in view, as a pointer's or a script's choice of a row out of sight does. A
+  bar in the room left of the list shows which part is shown. Clicks, Enter and the
+  number keys still answer with the button's place in the whole list. Boxes of 5 or
+  fewer buttons are set out as before. The box drawn from its tiles (§5a) falls back to
+  this one when its rows are taller than the file's 420; a tiled list of 6 or more
+  shorter rows shows them all.
+
+Not built: the icon beside the text, the two sounds, the blur of the world behind
 (the Wait menu note has the same gap), the player's own font and colour settings.
 
 ## 5a. Drawn from its file (T15a)
@@ -174,11 +185,15 @@ default, §4 stands. The panels of the other script menus (§4's placeholder) st
     chooses the first row [design: Up as Down]; Enter with none chosen answers the first
     button, as §4's box [design: not captured]. §4's box keeps its first row chosen.
   - **An empty title is 14 x 38** (`visible` 0), so the text stands at y 43 and the box
-    keeps the title's room (167 high for one line and one button): the title, empty,
-    written one space wide (font 6's space advances 14) and one line high (its tallest
-    glyph, 38) (`draw::measure_written`) [observed: the title's values; hypothesis: the
-    rule]. Other empty texts of the tiled menus (the files', mods') are written 0 x 0, as
-    before [design: not captured].
+    keeps the title's room (167 high for one line and one button): every empty `<text>`
+    tile in a tiled menu is measured one space wide and one line high (its font's
+    tallest glyph) via `draw::measure_written` [observed: hud_menus capture 2026-10-31
+    for `MM_Title` (font 6) `14 x 38`; Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 +
+    JIP LN 57.30 + JohnnyGuitar 5.28, 2026-12-08, `GSDocMitchellHouse`, pure vanilla
+    `FalloutNV.esm`, isolated staging copy prepared via `fnvtool bsa extract` and
+    `tools/capture/text_metrics_probe.py`: `P6856_EmptyText` (font 3)
+    `w=14.000000 h=31.000000`, matching `P6856_FullText` (`A`, font 3)
+    `w=14.000000 h=31.000000`].
   - A box replaced by one alike in every word is a new box: it opens with no row chosen
     (`MessagePanel::showing`, the queued box's serial).
   - **Font 2's texts** (the message, the rows' "Ok") stand 16 under their tile's top, a

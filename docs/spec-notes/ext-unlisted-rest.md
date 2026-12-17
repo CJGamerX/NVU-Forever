@@ -278,27 +278,42 @@ original's answer and changes nothing.
   switch node [observed: rest4.switchnode; observed: jg_37_casino_deck_and_switch_node: 0]. NVForever answers 0 [hypothesis: the index of
   a switch node's shown child, 0 for any other node].
 
+**Historical stub — SetDismemberedLimbVelocity (ITR).** The earlier probe
+returned 0 for the tested call [observed]. NVForever originally returned
+0 unconditionally. See the
+[replacement limb-state and velocity implementation](ext-itr.md#itr-limb-state-and-velocity-5725).
+
 **Constant answers** (each [observed] for the inputs probed; their meaning is open):
 
 | Answer | Commands |
 |---|---|
 | -1 | GetActorCoverState (ITR, Doc not in cover), GetWeapAdditionalFloat (One111, before and after the setter), HudBarSetForceHide (SUP) |
 | 1 | GetExtraAccuracyPenaltyMult (JG, no key); GetCameraShotPath (JG: 1, 3 after SetCameraShotPath); SetCameraShotPath, SetMusicTypePath, SetMediaLocationControllerOverride, ClearMediaLocationControllerOverride (JG); BaseCopyFaceGenFrom (ShowOff) |
-| 0 | SetDismemberedLimbVelocity (ITR); SetWeapAdditionalFloat, SetWeapAdditionalFlag, SetOnDamageCalcFlag (One111); IsTemporaryReference (ShowOff: 0 for the player, a placed Doc and a placed record reference alike); Get/SetLevelUpMenu…, Get/SetNoEquipShowOff (the getter read 0 after the setter), GetLiveEffectBaseTrait, SetLiveEffectMagnitudeModifier (ShowOff); `MessageExAltShowoff` returns 0 and increments `GetNumQueuedCornerMessages` [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN 57.30 + ShowOffNVSE Plugin 184, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated staging copy, read-only, `w6d13_10_corner_messages_queue_clear_and_message_traits` (`tools/capture/nvse/catalogs/wave6d13_ui_controls_camera_anim.json`): `q(0,1,2,so=0:3,clr=0)`; no DLL or source consulted] |
-| empty array | GetEligiblePerksEx (ITR), GetPipboyRadioVoiceEntryData (ShowOff), CompareNifBlocks (SUP) |
+| 0 | SetWeapAdditionalFloat, SetWeapAdditionalFlag, SetOnDamageCalcFlag (One111); IsTemporaryReference (ShowOff: 0 for the player, a placed Doc and a placed record reference alike); Get/SetLevelUpMenu…, Get/SetNoEquipShowOff (the getter read 0 after the setter), GetLiveEffectBaseTrait, SetLiveEffectMagnitudeModifier (ShowOff); `MessageExAltShowoff` returns 0 and increments `GetNumQueuedCornerMessages` [observed: Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN 57.30 + ShowOffNVSE Plugin 184, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated staging copy, read-only, `w6d13_10_corner_messages_queue_clear_and_message_traits` (`tools/capture/nvse/catalogs/wave6d13_ui_controls_camera_anim.json`): `q(0,1,2,so=0:3,clr=0)`; no DLL or source consulted] |
+| empty array | GetPipboyRadioVoiceEntryData (ShowOff), CompareNifBlocks (SUP) |
 | no form | SayTo_GetSpeakingActor, SayTo_GetQuest (ShowOff) outside a SayTo |
 
+**Historical stub — GetEligiblePerksEx (ITR).** The earlier probe recorded
+an empty array [observed for the inputs probed]. NVForever previously
+mirrored that result with an empty-array stub. See the
+[replacement implementation and typed probes](ext-itr.md#geteligibleperksex-5697).
+
+The earlier **GetActorCoverInfo** (ITR) probe counted five StringMap keys
+without reading them. The [actor cover spec note](ext-itr.md#actor-cover-queries-5724)
+records the later probe and the current implementation.
+
 **Answers NVForever does not match**, with what the original gave:
-- **GetActorCoverInfo** (ITR): a string map of five keys the probe did not read. NVForever
-  gives an empty one.
 - **GetNifChildrenIDsByName** (SUP): an array of 1 for `Bip01` and 2 for `Bip01 Head`;
   NVForever gives an empty array. **GetNifChildrenIDsByID** gave no array, and
   **GetNifTypeByID** and **GetNifStringByID** failed the call; NVForever gives no array, 0
   and "".
 - **ShowingOffDisable / Enable** (ShowOff), **SpawnTempParticle** (ITR) and
   **SUPGetConditionVarFloat** (SUP) failed the call. NVForever answers 0.
-- **GetCurrentDialogue** (ITR) did not compile as an array, and its return was not seen.
-  NVForever answers 0.
+  See [SpawnTempParticle](ext-itr.md#spawntempparticle-5737) for the current command.
+- **GetCurrentDialogue** (ITR) did not compile as an array in the native probe, and its
+  native return was not seen [observed, earlier probe]. A later original-game
+  probe identified the string return and calling-reference requirement. See
+  [the ITR spec note](ext-itr.md#getcurrentdialogue-5696).
 - **SetExtraAccuracyPenaltyMult / RemoveExtraAccuracyPenaltyMult** (JG) and
   GetExtraAccuracyPenaltyMult with a key did not compile in the probe. NVForever answers 1.
 
@@ -389,12 +404,14 @@ commands that touch the menus, the sky or the minimap ran one per launch].
 
 - **ToggleHitEffects** `[enable]`: starts enabled (`1`), returns the previous enabled state (`1` or `0`), and when given an argument updates the session toggle (`0` disables, non-zero enables; `rest5.toggle.hiteffects` had probed only the initial `1`) [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730) + JohnnyGuitarNVSE 528, 10 official base masters, read-only `PrintToConsole` probe `w6d12_23_toggle_hit_effects_and_highlight_bodypart_alt` (`tools/capture/nvse/catalogs/wave6d12_magic_effects_explosions_proj.json`): `hit(q0=1,off=1,qOff=0,on=0,qOn=1)|hlDone=1`; no DLL or source consulted]. NVForever currently tracks only the script-visible session toggle state and return value in `Unlisted2State::hit_effects_disabled`; visual hit-effect suppression in the renderer is not yet wired [design].
 
+- **EnableImprovedRecipeMenu**: enables JIP LN's improved Recipe Menu behavior for the session (extending the crafting menu with usability improvements such as preserving menu selection state and streamlining crafting) and returns `0` [documented: https://geckwiki.com/index.php?title=EnableImprovedRecipeMenu (JIP LN NVSE); `0` return observed in the `rest5` probe in this section; no third-party DLL or source consulted]. NVForever's session-flag wiring (`Unlisted2State::improved_recipe_menu`) and concrete menu behavior — per-category filter and selection memory across re-opens, skipping the "How many?" prompt when `most == 1`, resetting on new session/load, and leaving vanilla RecipeMenu behavior unchanged until a script calls `EnableImprovedRecipeMenu` — are [design].
+
 **Constant answers** (each [observed] for the inputs probed; what each changes is not seen):
 
 | Answer | Commands |
 |---|---|
 | 1 | GetQuestTargetsChanged |
-| 0 | GetScriptBlockDisabled, SetScriptBlockDisabled, IsAttackQueued, GetRecipeMenuNumSubcategories, SetWaterTrait, ToggleDepthClear, ToggleNoMovementCombat, ToggleNoZPosReset, ToggleNodeCollision, SuppressQuestMessages, UnlockRecipeMenuQuantity, SetItemFilter, InitItemFilter, SetTextureTransformKey, ClearModelAltTextures, InitRockItLauncher, EnableImprovedRecipeMenu, SetWindSpeedMult, SwapObjectLOD, ScrollMouseWheel, InitMiniMap, UpdateMiniMap, ReloadCharController, ReloadCloudTextures, ResetClouds, ShowLevelUpMenuEx |
+| 0 | GetScriptBlockDisabled, SetScriptBlockDisabled, IsAttackQueued, GetRecipeMenuNumSubcategories, SetWaterTrait, ToggleDepthClear, ToggleNoMovementCombat, ToggleNoZPosReset, ToggleNodeCollision, SuppressQuestMessages, UnlockRecipeMenuQuantity, SetItemFilter, InitItemFilter, SetTextureTransformKey, ClearModelAltTextures, InitRockItLauncher, SetWindSpeedMult, SwapObjectLOD, ScrollMouseWheel, InitMiniMap, UpdateMiniMap, ReloadCharController, ReloadCloudTextures, ResetClouds, ShowLevelUpMenuEx |
 | no array | GetObjectiveTeleportLinks (quest VMS01, objective 10) |
 
 Note on **SetWaterTrait**: the historical `rest5` probe observation above (`0` return)
@@ -416,8 +433,20 @@ trait overrides read back by `GetWaterTrait`.
 - **GetCameraMovement** `GetCameraMovement fZ fY`: returns integer `0` (not `string_var`)
   and writes two float out-variables `(0.0, 0.0)` at rest [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy (read-only `PrintToConsole` probes; zero writes to game install or Saves); zero DLL, PDB, or third-party source consulted, JIP LN 57.30,
   probe `w6d4_14_get_camera_movement_outvars` (`tools/capture/nvse/catalogs/wave6d4_camera_movement.json`):
-  `PROBE|w6d4_14_get_camera_movement_outvars|r=0|z=0.0000,y=0.0000`]. Live moving-camera
-  per-frame deltas are not yet wired from the renderer, so NVForever writes `(0.0, 0.0)` [design].
+  `PROBE|w6d4_14_get_camera_movement_outvars|r=0|z=0.0000,y=0.0000`]. While the player's
+  look input (mouse, right stick) turns the view, NVForever writes that input's turn in
+  the engine's last frame: the first variable the turn about Z (growing to the right), the
+  second the turn about X (growing looking down), in radians; a script's own SetAngle is
+  not in it [hypothesis: no capture of a moving camera yet (observer check 7494-get-camera-movement-while-turning). The order and the signs are
+  read from B42 Recoil (Nexus `#90536`, version 0.5). It has no plugin, so there is no
+  EditorID: its scripts are xNVSE user-defined functions shipped as text files, read in a
+  text editor. `NVSE\user_defined_functions\B42Recoil\ApplyRecoil.txt` and `ApplyReturn.txt`
+  add the first value up against the horizontal recoil and the second against the vertical
+  one, each frame of a shot. `OnFire.txt` takes a sum of the recoil's own sign as the
+  player "following" it. The unit comes from that file's thresholds, 0.008 and 0.011 summed
+  over one shot, about half a degree as radians]. Always `(0.0, 0.0)`, that script never
+  saw the player turn with the recoil and brought the view back to where the shooting
+  began: firing while turning right, the view was pulled left.
 
 - **GetWorldMapPosMults** `ref.GetWorldMapPosMults fX fY`: returns `0` and writes the
   reference's normalized world-map coordinates `(u, v)` into the two float out-variables

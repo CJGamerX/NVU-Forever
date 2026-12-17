@@ -140,14 +140,14 @@ fn activate(game: &mut Game<'_>, actor: FormId) -> Result<Called, String> {
 }
 
 #[test]
-fn console_activate_and_show_book_menu_keep_the_nested_count_failure_in_its_unit() {
+fn direct_and_console_activate_keep_the_nested_count_failure_in_its_unit() {
     let fixture = Fixture::new();
     let nested_error = SimError::NoInventory(OUTER).to_string();
-    for show_book_menu in [false, true] {
+    for via_console in [false, true] {
         let mut game = fixture.game();
         install_failing_count(&mut game);
-        if show_book_menu {
-            query(&mut game, Some(OUTER), r#"Console "ShowBookMenu""#);
+        if via_console {
+            query(&mut game, Some(OUTER), r#"Console "Activate PlayerREF""#);
             assert!(
                 game.console_out
                     .iter()
@@ -175,6 +175,29 @@ fn console_activate_and_show_book_menu_keep_the_nested_count_failure_in_its_unit
             [("0x102F", "GetItemCount", HANDLER, nested_error.as_str())]
         );
     }
+}
+
+#[test]
+fn show_book_menu_opens_standalone_menu_without_triggering_activate() {
+    let fixture = Fixture::new();
+    // `ShowBookMenu` opens standalone `BookMenu` (1026) cleanly without calling `Activate`
+    // or failing with `'Activate: <ref> has no inventory'`, and Take transfers the book.
+    let mut game = fixture.game();
+    install_failing_count(&mut game);
+    query(&mut game, Some(OUTER), r#"Console "ShowBookMenu""#);
+    assert!(
+        game.console_out
+            .iter()
+            .all(|line| !line.starts_with("Script error:")),
+        "{:?}",
+        game.console_out
+    );
+    assert_eq!(game.menu, Some(fnv_game::game::menus::BOOK));
+    assert_eq!(books(&mut game), 0);
+    assert!(failures(&game).is_empty());
+    assert!(game.take_open_book().unwrap());
+    assert_eq!(game.menu, None);
+    assert_eq!(books(&mut game), 1);
 }
 
 #[test]
@@ -321,5 +344,34 @@ fn console_stub_and_unhandled_command_keep_their_zero_result_and_traces() {
         })
         .count();
     assert_eq!(unhandled, 1);
+    assert!(failures(&game).is_empty());
+}
+
+/// The seen-sets keyed by the unit's shared key (no text copied per call) trace a stub
+/// once per unit and signature and an unimplemented function once per unit, while every
+/// call is still counted; another unit traces again.
+#[test]
+fn stub_and_unhandled_traces_stay_once_per_unit_and_count_every_call() {
+    let fixture = Fixture::new();
+    let mut game = fixture.game();
+    let stubs = |game: &Game<'_>, unit_name: &str| {
+        game.events.iter().filter(|event| matches!(&event.kind,
+            EventKind::Stub { name, unit, .. } if name == "ToggleWireframe" && unit == unit_name)).count()
+    };
+    let unhandled = |game: &Game<'_>, unit_name: &str| {
+        game.events.iter().filter(|event| matches!(&event.kind,
+            EventKind::Unhandled { name, unit, .. } if name == "GetAmountSoldStolen" && unit == unit_name)).count()
+    };
+    let mut stub_opcode = 0;
+    for _ in 0..3 {
+        stub_opcode = call_words(&mut game, None, "ToggleWireframe", &[], "Console").unwrap().opcode;
+        call_words(&mut game, None, "GetAmountSoldStolen", &[], "Console").unwrap();
+    }
+    assert_eq!((stubs(&game, "Console"), unhandled(&game, "Console")), (1, 1));
+    assert_eq!(game.stubbed.get(&stub_opcode).copied(), Some(3), "every stub call counted");
+    assert_eq!(game.unhandled.get(&0x10BE).copied(), Some(3), "every unhandled call counted");
+    call_words(&mut game, None, "ToggleWireframe", &[], "Other").unwrap();
+    call_words(&mut game, None, "GetAmountSoldStolen", &[], "Other").unwrap();
+    assert_eq!((stubs(&game, "Other"), unhandled(&game, "Other")), (1, 1), "another unit traces again");
     assert!(failures(&game).is_empty());
 }

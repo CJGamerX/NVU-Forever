@@ -20,19 +20,29 @@ pub(crate) struct ScriptInputSet;
 
 impl Plugin for ScriptInputPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::Handover.configure(app);
+        crate::player::MoveStep::Scripts.configure(app);
+        crate::os_key_layout::capture_main_thread();
         app.init_resource::<ScriptBlocked>()
             .add_message::<MouseWheel>()
-            .configure_sets(PreUpdate, ScriptInputSet.after(bevy::input::InputSystems))
+            .configure_sets(PreUpdate, ScriptInputSet.after(bevy::input::InputSystems).after(crate::codemods::FrameBegin).before(crate::pipboy::TouchPointerSet))
             // [design, #2200] Scripts see consumed switching presses as absent too.
             .add_systems(PreUpdate, script_input.in_set(ScriptInputSet).after(crate::pad::device::automatic).after(crate::pad::update_stick_buttons))
-            .add_systems(PreUpdate, publish_virtual_controls.run_if(resource_exists::<Bindings>).after(script_input).after(crate::pad::PlatformInputSystems::Remember).before(bevy::ui::UiSystems::Focus))
+            .add_systems(PreUpdate, publish_virtual_controls.run_if(resource_exists::<Bindings>).after(script_input).before(crate::pipboy::TouchPointerSet).after(crate::pad::PlatformInputSystems::Remember).before(bevy::ui::UiSystems::Focus))
             // The player's state the scripts read (sights up, for the HUD bars' aiming
             // condition) is handed over after combat has updated it this frame and before
-            // the scripts run [design]. `tell_magazine` keeps its own place: it also
-            // applies the scripts' pending ammo writes, which must reach combat first.
-            .add_systems(Update, tell_player_state.after(crate::PlaySet::Activation).before(crate::PlaySet::Scripts))
-            .add_systems(Update, (tell_magazine, mod_file_roots))
-            .add_systems(Update, script_moves.after(crate::PlaySet::Input));
+            // the scripts run [design]; so is the magazine's count (GetPlayerCurrentAmmoRounds
+            // reads this frame's, after a shot, #7899).
+            .add_systems(Update, tell_player_state.in_set(crate::ScriptStep::Handover).after(crate::PlaySet::Activation))
+            // The mod-file roots are in place, and `tell_magazine` applies the scripts' pending
+            // ammo writes (SetPlayerCurrentAmmoRounds), which must reach combat before it
+            // steps: first in the frame, before any system of `Update` reads the script
+            // runtime or the magazine (#7899).
+            .add_systems(First, (mod_file_roots, tell_magazine).chain())
+            // The scripts' moves (SetPlayerMovementFlags, Jump, SetAutoMove, SetVelEx) go on
+            // the controls once they are read and before the player's body steps on them;
+            // after the step, the next frame's controls would overwrite them (#7899).
+            .add_systems(Update, script_moves.in_set(crate::player::MoveStep::Scripts).after(crate::PlaySet::Input).before(crate::PlaySet::Physics));
     }
 }
 
@@ -80,12 +90,114 @@ fn key_code(k: KeyCode) -> Option<u16> {
     (0u8..=255).find(|&c| dik_key(c) == Some(k)).map(u16::from)
 }
 
+#[cfg(test)]
+#[test]
+fn console_tab_stays_hidden_from_script_polling_and_handlers_until_release() {
+    use bevy::input::{ButtonState, InputPlugin, keyboard::{Key, KeyboardInput}};
+    use crate::{console::{Console, ReadFocusModifiers, capture_tab}, script::ScriptState};
+    use fnv_game::game::RunCtx;
+    use fnv_script::vm::XVal;
+
+    let mut app = App::new();
+    app.add_plugins(InputPlugin)
+        .add_message::<bevy::window::WindowFocused>()
+        .init_resource::<Console>()
+        .init_resource::<ReadFocusModifiers>()
+        .init_resource::<ScriptBlocked>()
+        .insert_resource(ScriptState::over_no_plugins())
+        .add_systems(PreUpdate, (capture_tab, script_input).chain().after(bevy::input::InputSystems))
+        .add_systems(Update, |mut state: ResMut<ScriptState>| state.rt.as_mut().unwrap().game.tick());
+    app.world_mut().resource_mut::<Console>().open = true;
+    let code = key_code(KeyCode::Tab).unwrap();
+    {
+        let mut state = app.world_mut().resource_mut::<ScriptState>();
+        let game = &mut state.rt.as_mut().unwrap().game;
+        let files = fnv_ui::MemSource::default().with("keys.xml", r#"<menu name="HUDMainMenu"><_Downs>0</_Downs></menu>"#);
+        game.ui_tree.load_menu(&files, "keys.xml").unwrap();
+        let setup = format!(
+            "Begin Function {{}}\nSetFunctionValue (SetOnKeyDownEventHandler (Begin Function {{int key}}\n\
+             SetUIFloat \"HUDMainMenu/_Downs\" ((GetUIFloat \"HUDMainMenu/_Downs\") + 1)\nEnd) 1 {code})\nEnd"
+        );
+        assert_eq!(game.run_query(&setup, RunCtx::default()).unwrap(), XVal::Num(1.0));
+    }
+    let send_tab = |app: &mut App, state, repeat| {
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::Tab, logical_key: Key::Tab, state, text: None, repeat, window: Entity::PLACEHOLDER,
+        });
+    };
+    let check = |app: &mut App, pressed, downs| {
+        app.update();
+        let mut state = app.world_mut().resource_mut::<ScriptState>();
+        let game = &mut state.rt.as_mut().unwrap().game;
+        let value = fnv_game::nvse::call(game, &RunCtx::default(), "iskeypressed", None, &[XVal::Num(f64::from(code))]).unwrap().unwrap();
+        assert_eq!(value, XVal::Num(pressed));
+        assert_eq!(game.ui_tree.get_float("HUDMainMenu/_Downs"), Some(downs));
+    };
+
+    send_tab(&mut app, ButtonState::Pressed, false);
+    check(&mut app, 0.0, 0.0);
+    send_tab(&mut app, ButtonState::Released, false);
+    check(&mut app, 0.0, 0.0);
+    app.world_mut().resource_mut::<Console>().open = false;
+    send_tab(&mut app, ButtonState::Pressed, false);
+    check(&mut app, 1.0, 1.0);
+    send_tab(&mut app, ButtonState::Released, false);
+    check(&mut app, 0.0, 1.0);
+
+    app.world_mut().resource_mut::<Console>().open = true;
+    send_tab(&mut app, ButtonState::Pressed, false);
+    check(&mut app, 0.0, 1.0);
+    app.world_mut().resource_mut::<Console>().open = false;
+    send_tab(&mut app, ButtonState::Pressed, true);
+    check(&mut app, 0.0, 1.0);
+    send_tab(&mut app, ButtonState::Released, false);
+    send_tab(&mut app, ButtonState::Pressed, false);
+    check(&mut app, 1.0, 2.0);
+    check(&mut app, 1.0, 2.0);
+}
+
 /// Let go of a key or mouse button the scripts pressed.
 fn release(c: u16, keys: &mut ButtonInput<KeyCode>, mouse: &mut ButtonInput<MouseButton>) {
     match c.checked_sub(MOUSE_BASE) {
         Some(_) => mouse_of(c).into_iter().for_each(|b| mouse.release(b)),
         None => dik_key(c as u8).into_iter().for_each(|k| keys.release(k)),
     }
+}
+
+/// This frame's physical key and mouse-button messages, read beside Bevy's own input
+/// systems; absent in apps without the input plugin.
+type PhysicalMessages<'w> = (
+    Option<Res<'w, Messages<bevy::input::keyboard::KeyboardInput>>>,
+    Option<Res<'w, Messages<bevy::input::mouse::MouseButtonInput>>>,
+);
+
+#[derive(Default)]
+struct PhysicalCursors(
+    bevy::ecs::message::MessageCursor<bevy::input::keyboard::KeyboardInput>,
+    bevy::ecs::message::MessageCursor<bevy::input::mouse::MouseButtonInput>,
+);
+
+/// The key and mouse codes whose last physical message since the previous run was a
+/// press: the player pressed them again while a script's tap held them down, so ending the
+/// tap must not let them go.
+fn physical_downs(physical: &PhysicalMessages, cursors: &mut PhysicalCursors) -> std::collections::BTreeSet<u16> {
+    use bevy::input::ButtonState;
+    let mut last = std::collections::BTreeMap::new();
+    if let Some(m) = physical.0.as_deref() {
+        for e in cursors.0.read(m) {
+            if let Some(c) = key_code(e.key_code) {
+                last.insert(c, e.state == ButtonState::Pressed);
+            }
+        }
+    }
+    if let Some(m) = physical.1.as_deref() {
+        for e in cursors.1.read(m) {
+            if let Some(c) = mouse_code(e.button) {
+                last.insert(c, e.state == ButtonState::Pressed);
+            }
+        }
+    }
+    last.into_iter().filter_map(|(c, down)| down.then_some(c)).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -102,9 +214,16 @@ fn script_input(
     (sticks, resolver): (Option<Res<crate::pad::StickButtons>>, Option<Res<crate::pad::resolver::PadResolver>>),
     mut tapped: Local<Vec<u16>>,
     mut script_held: Local<Vec<u16>>,
+    console: Option<Res<crate::console::Console>>,
+    physical: PhysicalMessages,
+    mut cursors: Local<PhysicalCursors>,
 ) {
-    // Last frame's taps end.
-    for c in tapped.drain(..) {
+    // Last frame's taps end, except where the player's own press holds the input now
+    // [design, #7548]: a tap of a key the player already held never joins `tapped` (below),
+    // and a real press of a tapped key in the frame since keeps it down until the real
+    // key-up, which Bevy applies itself.
+    let down = physical_downs(&physical, &mut cursors);
+    for c in tapped.drain(..).filter(|c| !down.contains(c)) {
         release(c, &mut keys, &mut mouse);
     }
     // Wheel directions are physical pulses, not MouseButton::Other aliases. Drain
@@ -118,6 +237,7 @@ fn script_input(
     }
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let input = &mut rt.game.input;
+    input.key_layout.get_or_insert_with(crate::os_key_layout::query);
     // Keys scripts held last frame and no longer hold (ReleaseKey, ReleaseControl) are let go.
     for c in script_held.drain(..).filter(|c| !input.script_held.contains(c)) {
         release(c, &mut keys, &mut mouse);
@@ -137,7 +257,10 @@ fn script_input(
     }
     let action_keys = switching.as_ref().map_or_else(|| std::borrow::Cow::Borrowed(&*keys), |s| s.filter(&keys));
     let action_mouse = switching.as_ref().map_or_else(|| std::borrow::Cow::Borrowed(&*mouse), |s| s.filter(&mouse));
-    input.held = action_keys.get_pressed().filter_map(|&k| key_code(k)).chain(action_mouse.get_pressed().filter_map(|&b| mouse_code(b))).collect();
+    // This snapshot drives polling, bound controls, and script key edges.
+    input.held = action_keys.get_pressed()
+        .filter(|&&k| !console.as_ref().is_some_and(|c| c.captures_key(k)))
+        .filter_map(|&k| key_code(k)).chain(action_mouse.get_pressed().filter_map(|&b| mouse_code(b))).collect();
     drop((action_keys, action_mouse));
     // 264/265 are the documented up/down wheel codes. Rebuilding held each frame
     // releases a direction immediately when that frame has no matching message.
@@ -166,11 +289,17 @@ fn script_input(
     blocked.keys = codes.iter().filter(|&&c| c < MOUSE_BASE).filter_map(|&c| dik_key(c as u8)).collect();
     blocked.mouse = codes.iter().filter_map(|&c| mouse_of(c)).collect();
     for c in std::mem::take(&mut input.taps).into_iter().chain(input.script_held.iter().copied()) {
+        // Down already (the player's hold, or a script's): this tap is no press of its own
+        // and so has nothing to let go of next frame [design, #7548].
+        let already = match c.checked_sub(MOUSE_BASE) {
+            Some(_) => mouse_of(c).is_some_and(|b| mouse.pressed(b)),
+            None => dik_key(c as u8).is_some_and(|k| keys.pressed(k)),
+        };
         match c.checked_sub(MOUSE_BASE) {
             Some(_) => mouse_of(c).into_iter().for_each(|b| mouse.press(b)),
             None => dik_key(c as u8).into_iter().for_each(|k| keys.press(k)),
         }
-        if !input.script_held.contains(&c) {
+        if !already && !input.script_held.contains(&c) {
             tapped.push(c);
         }
     }
@@ -386,21 +515,24 @@ fn sync_pad_state(game: &mut fnv_game::game::Game, pads: &crate::pad::ActionPads
 /// GetPCUsingScope/IronSights, IsInKillCam, IsInAir, the controller functions), and
 /// whether the sights are up (`Combat::player_sights_up`: not while blocking with a melee
 /// weapon or while a reload holds them down), for SUP's HUD bars' aiming condition.
+#[allow(clippy::too_many_arguments)]
 fn tell_player_state(
     control: Option<Res<crate::control::PlayerControl>>,
     combat: Option<Res<crate::combat::Combat>>,
     anim: Option<Res<crate::combat::WeaponAnim>>,
     kill_cam: Option<Res<crate::kill_cam::KillCam>>,
+    vats: Option<Res<crate::vats_mode::VatsMode>>,
     phys: Option<Res<crate::phys::PhysState>>,
     pads: crate::pad::ActionPads,
     mut script: Option<ResMut<crate::script::ScriptState>>,
 ) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     sync_motion_in_air(&mut rt.game, phys.as_deref());
+    let classic_vats = vats.as_deref().is_some_and(crate::vats_mode::VatsMode::classic_holds_aim);
     let told = &mut rt.game.jip2.told;
     if let Some(c) = control {
         told.auto_move = c.auto_move;
-        told.aiming = c.aiming && c.weapon_out;
+        told.aiming = c.aiming && c.weapon_out && !c.cinematic && !classic_vats;
         told.sights_up = match (combat.as_deref(), anim.as_deref()) {
             (Some(cb), Some(a)) => cb.player_sights_up(a, told.aiming),
             _ => false,
@@ -408,6 +540,10 @@ fn tell_player_state(
     }
     told.kill_cam = kill_cam.is_some_and(|k| k.kill_playing());
     sync_pad_state(&mut rt.game, &pads);
+    // The rounds left after this frame's shots, as `tell_magazine` told them before combat.
+    if let Some(c) = combat.as_deref() {
+        rt.game.player_magazine = c.magazine_for_save().map(|m| m.1);
+    }
 }
 
 /// Marker inserted once [`init_mod_file_roots`] has populated `fnv_game::mod_files` for
@@ -497,6 +633,10 @@ mod page_key_tests;
 #[cfg(test)]
 #[path = "script_input_wheel_tests.rs"]
 mod wheel_tests;
+
+#[cfg(test)]
+#[path = "script_input_tap_hold_tests.rs"]
+mod tap_hold_tests;
 
 #[cfg(test)]
 #[path = "script_input_mcm_page_tests.rs"]
@@ -882,5 +1022,42 @@ mod pad_trigger_event_tests {
         page_app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.tick();
         assert_eq!((count(&page_app, "_rtDown"), count(&page_app, "_pageRt")), (1.0, 1.0));
         assert!(!page_app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.menu_open(menus::START));
+    }
+
+    #[test]
+    fn script_input_installs_os_key_layout_query() {
+        let mut app = setup_app(false);
+        assert!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.input.key_layout.is_none());
+        app.update();
+        assert!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.input.key_layout.is_some());
+    }
+
+    #[test]
+    fn tell_player_state_suppresses_aiming_during_classic_playback_and_exit_frame() {
+        use crate::vats_mode::{Phase, VatsMode};
+        let mut app = App::new();
+        app.insert_resource(ScriptState::over_no_plugins())
+            .insert_resource(crate::control::PlayerControl { aiming: true, weapon_out: true, cinematic: false, ..Default::default() })
+            .insert_resource(VatsMode::for_test_classic(Phase::Firing, None))
+            .add_systems(Update, tell_player_state);
+
+        // During Classic VATS playback (even before cinematic turns on): scripts see aiming = false.
+        app.update();
+        assert!(!app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.jip2.told.aiming);
+
+        // On the Firing -> Off exit frame (`classic_exit = true`): scripts still see aiming = false.
+        *app.world_mut().resource_mut::<VatsMode>() = VatsMode::for_test_classic_exit();
+        app.update();
+        assert!(!app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.jip2.told.aiming);
+
+        // Once Classic has fully exited (`classic_exit = false`), normal player aiming reports true.
+        *app.world_mut().resource_mut::<VatsMode>() = VatsMode::for_test_classic(Phase::Off, None);
+        app.update();
+        assert!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.jip2.told.aiming);
+
+        // Dead Eye first-person aiming still reports true when not cinematic.
+        *app.world_mut().resource_mut::<VatsMode>() = VatsMode::for_test_dead_eye(Phase::Firing);
+        app.update();
+        assert!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.jip2.told.aiming);
     }
 }

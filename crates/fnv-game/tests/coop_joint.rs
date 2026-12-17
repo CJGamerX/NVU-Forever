@@ -446,3 +446,112 @@ fn a_guests_quest_sync_choice_filters_per_line_and_saves_with_its_character() {
     fnv_game::coop::Character::of(&again.player).put_on(&mut other.player);
     assert_eq!(other.player.quest_sync, guest.player.quest_sync);
 }
+
+/// The host's record of where each guest character was (shared progression): kept per
+/// character, refused for no character or a place that is not a place, and it replaces the
+/// character's own earlier place only.
+#[test]
+fn the_hosts_saved_places_are_per_character_and_refuse_what_is_not_a_place() {
+    use fnv_game::coop_joint::{SavedPlace, SavedPlaces};
+    let here = SavedPlace { interior: false, cell: 0x0013_B308, feet: [100.0, 200.0, 0.0], yaw: 0.25 };
+    let mut p = SavedPlaces::default();
+    assert!(p.is_empty());
+    assert!(p.remember(77, here));
+    assert!(p.remember(78, SavedPlace { interior: true, cell: 0x0010_4C2B, ..here }));
+    assert_eq!(p.get(77), Some(here));
+    assert_eq!(p.get(78).map(|s| s.interior), Some(true));
+    assert_eq!(p.get(79), None, "a character new to this save has none");
+    // Another place for 77 replaces only 77's.
+    let moved = SavedPlace { feet: [1.0, 2.0, 3.0], ..here };
+    assert!(p.remember(77, moved));
+    assert_eq!((p.get(77), p.get(78).map(|s| s.cell)), (Some(moved), Some(0x0010_4C2B)));
+    // No character, no cell, a number that is not one, or one past the limit: refused, nothing changes.
+    for (who, bad) in [
+        (0, here),
+        (77, SavedPlace { cell: 0, ..here }),
+        (77, SavedPlace { feet: [f32::NAN, 0.0, 0.0], ..here }),
+        (77, SavedPlace { feet: [0.0, f32::INFINITY, 0.0], ..here }),
+        (77, SavedPlace { feet: [0.0, 0.0, SavedPlace::LIMIT * 2.0], ..here }),
+        (77, SavedPlace { yaw: f32::NAN, ..here }),
+    ] {
+        assert!(!p.remember(who, bad), "{who} {bad:?}");
+    }
+    assert_eq!(p.get(77), Some(moved));
+    // It never grows without bound.
+    for c in 1000..1000 + 2 * SavedPlaces::MAX as u64 {
+        p.remember(c, here);
+    }
+    assert!(p.places.len() <= SavedPlaces::MAX);
+    // It saves and loads as it is, and an empty one writes nothing.
+    let text = serde_json::to_string(&p).unwrap();
+    assert_eq!(serde_json::from_str::<SavedPlaces>(&text).unwrap(), p);
+    assert_eq!(serde_json::to_string(&SavedPlaces::default()).unwrap(), "{}");
+}
+
+// The rule (docs/spec-notes/coop-solo-save-prereqs.md): a claimed stage reaches the solo save only when the
+// quest's prerequisites are met there too, and what was claimed together counts as met.
+#[test]
+fn a_claim_needs_its_quests_prerequisites_met_by_the_own_game_or_by_what_was_claimed_together() {
+    use fnv_game::coop_prereqs::{Need, Prereqs};
+    let f = fixture();
+    let mut guest = game(&f);
+    // SIDE's only way in is stage 10 of MAIN's result script (a stage way, as
+    // `fnv_game::coop_prereqs::compute` reads them from the data).
+    let p = Prereqs {
+        ways: [(FormId(SIDE), vec![vec![vec![Need::StageDone { quest: FormId(MAIN), stage: 10 }]]])].into(),
+        ..Prereqs::default()
+    };
+    assert!(guest.coop_prereqs_cache.set(p).is_ok());
+    let own = guest.quests.clone();
+    let side = |stage: i32, prior: &[i32]| StageOffer { quest: FormId(SIDE), stage, prior: prior.to_vec(), line: None, to: vec![FormId(GUEST)] };
+    let main = |stage: i32, prior: &[i32]| StageOffer { quest: FormId(MAIN), stage, prior: prior.to_vec(), line: None, to: vec![FormId(GUEST)] };
+    // Nothing of MAIN done anywhere: SIDE's first stage is turned down and nothing is written.
+    assert_eq!(guest.take_joint_offer(&own, &side(1, &[])), Err(TurnedDown::Prerequisite));
+    assert!(!guest.player.claims.stages.contains_key(&FormId(SIDE)));
+    // MAIN's stage 10 claimed together: SIDE now qualifies, and its claim is kept after it.
+    guest.take_joint_offer(&own, &main(10, &[])).unwrap();
+    guest.take_joint_offer(&own, &side(1, &[])).unwrap();
+    guest.take_joint_offer(&own, &side(10, &[1])).unwrap();
+    assert_eq!(guest.player.claims.order, vec![FormId(MAIN), FormId(SIDE), FormId(SIDE)], "the claims' order across quests is kept");
+    // The own game as it joined (a snapshot taken then) that already did MAIN's stage 10
+    // qualifies on its own.
+    let mut other = game(&f);
+    let mut own2 = other.quests.clone();
+    own2.entry(FormId(MAIN)).or_default().stages_done.insert(10);
+    other.coop_prereqs_cache.set(Prereqs { ways: [(FormId(SIDE), vec![vec![vec![Need::StageDone { quest: FormId(MAIN), stage: 10 }]]])].into(), ..Prereqs::default() }).unwrap();
+    assert_eq!(other.take_joint_offer(&own2, &side(1, &[])), Ok(()));
+}
+
+#[test]
+fn claims_replay_in_the_order_they_were_taken_across_quests() {
+    use fnv_game::coop_joint::{claim_sequence, ClaimedStage};
+    let c = |stage| ClaimedStage { stage, line: None };
+    let (a, b) = (FormId(0x10), FormId(0x20));
+    // B (the higher ID) was claimed before A's second stage: B's stage replays between A's two.
+    let claims = [(a, vec![c(1), c(2)]), (b, vec![c(5)])].into();
+    let seq: Vec<(u32, i32)> = claim_sequence(claims, &[a, b, a]).into_iter().map(|(q, s)| (q.0, s.stage)).collect();
+    assert_eq!(seq, vec![(0x10, 1), (0x20, 5), (0x10, 2)]);
+    // A ledger from before the order was kept: quest by quest, as it always did.
+    let claims = [(a, vec![c(1), c(2)]), (b, vec![c(5)])].into();
+    let seq: Vec<(u32, i32)> = claim_sequence(claims, &[]).into_iter().map(|(q, s)| (q.0, s.stage)).collect();
+    assert_eq!(seq, vec![(0x10, 1), (0x10, 2), (0x20, 5)]);
+    // An order that names more claims than there are does not invent any.
+    let claims = [(a, vec![c(1)])].into();
+    assert_eq!(claim_sequence(claims, &[a, a, b]).len(), 1);
+}
+
+#[test]
+fn a_claims_replay_leaves_the_order_empty_and_the_stages_done() {
+    let f = fixture();
+    let mut guest = game(&f);
+    let own = guest.quests.clone();
+    guest.take_joint_offer(&own, &offer(1, &[])).unwrap();
+    guest.take_joint_offer(&own, &StageOffer { quest: FormId(MAIN), stage: 10, prior: vec![], line: None, to: vec![] }).unwrap();
+    let mut home = game(&f);
+    fnv_game::coop::Character::of(&guest.player).put_on(&mut home.player);
+    assert_eq!(home.player.claims.order.len(), 2);
+    home.replay_claims();
+    assert!(home.player.claims.order.is_empty());
+    assert!(home.quests.get(&FormId(SIDE)).is_some_and(|q| q.stages_done.contains(&1)));
+    assert!(home.quests.get(&FormId(MAIN)).is_some_and(|q| q.stages_done.contains(&10)));
+}

@@ -11,6 +11,15 @@ To see live output, start the game with `--console`. It uses the parent terminal
 is available and opens a console otherwise. Run logs are still written to the NVForever
 home's `logs/` folder. See [Windows launch console](../spec-notes/windows-launch-console.md).
 
+On a Windows laptop with an NVIDIA GPU beside the integrated one (Optimus), the launcher
+asks to run on the NVIDIA GPU, as the game does (#7986): `nvforever-launcher.exe` exports
+`NvOptimusEnablement = 1` (`src/main.rs`, exported by `build.rs`) [documented: NVIDIA
+GameWorks, "NVIDIA Optimus", driver release 302 and later]. Its window is OpenGL, and an
+integrated GPU's OpenGL driver can draw nothing: on a Radeon 780M with AMD Software 26.11.2
+the window stayed white, and so did a bare WGL window [observed: 2026-12-13]. With a second
+GPU that is not NVIDIA's the workaround is the player's: Windows Settings → Display →
+Graphics, the launcher on High performance [design].
+
 ## Pages
 
 - **Home**: news posts. First the site's `https://nv-forever.com/news.json`
@@ -45,7 +54,13 @@ home's `logs/` folder. See [Windows launch console](../spec-notes/windows-launch
   default known (the built-in copy) the rule holds, so the launcher never greys or hides a row
   the game may not. No tab the launcher shows can have every row hidden (only the game's
   Controls tab can). Greying the game decides from the machine (the
-  GPU, DLSS's files, a run's command line) is the game's alone; a choice that is an action, not a value (Download DLSS… on
+  GPU, DLSS's files, a run's command line) is the game's alone. One hint stands in for it
+  (#8367): on the four ray-traced rows the game's known-crash rule (#8069, AMD integrated
+  graphics under Windows) may refuse, a line names the rule and the key
+  `rt-ignore-known-crash` where it may apply, the rows not greyed
+  (`nvf_settings_layout::known_crash::hint_applies`: a Windows build not under Wine, the key
+  off, the card the game will use AMD's). The launcher lists cards by PCI IDs and cannot tell
+  integrated from discrete, so the line also shows for a lone discrete AMD card; a choice that is an action, not a value (Download DLSS… on
   the Upscaler row), is not in it. A row whose INI value the game's row takes is drawn from the
   game's row before the launcher's own lists (`src/display.rs`), which stay for the rows the INI
   keeps by another word than the choice's name (Display sync `variable`, Language `en`, …). Before the game has written one (a first start, a game
@@ -65,7 +80,25 @@ home's `logs/` folder. See [Windows launch console](../spec-notes/windows-launch
   `[Settings]` key the game's menu does not place (an older build's) is not shown. A slider the player
   moves is fitted onto its steps as the game fits it (from 0, to the thousandth); one only
   drawn keeps the INI's value, so opening a tab changes nothing. Save writes only the changed keys over the file as it is on disk then.
-- **Mods**: NVForever's own `plugins.txt` (turn on/off with the box or a click on the name; drag a row anywhere but its box to move it, with a gold line where it lands; FalloutNV.esm stays first). The new game's start is on the Game folder page (#4313). Opening the page runs
+- **Mods**: two panes, the mod list on the left and tabs on the right, with a splitter between
+  them (`[Launcher] ModsSplit`: the list's share of the width in percent, written when the drag
+  ends and put back by a double-click; a value that is not a finite number is read as the
+  default, 55; it is the launcher's own key, not a row of the
+  NVForever.ini card). Above the list: the profile switch, Save, Apply (after a confirm),
+  Refresh and a menu with Open mods folder… and Profiles…; under the lists: Install mod…,
+  Add staged mod… and Catch new files (the last two not built yet). Ctrl+F focuses the search
+  box, and the list beside it filters All, On, Off, Conflicts and Has plugin. Drag a row
+  anywhere but its box to move it, with a gold line where it lands. The tabs are **Plugins**
+  (NVForever's own `plugins.txt`: turn a plugin on and off with the box or a click on the name;
+  FalloutNV.esm stays first; the plugin backup row sits above the list), **Conflicts** (each
+  loose file two enabled mods both have, winner and losers, for every mod or the selected ones
+  only, a line expanded to its paths), **Overwrite**, **Downloads**, **Saves**, **Tools**,
+  **Profile** (the profiles as a list a left click picks from, with add, load, duplicate,
+  rename and delete),
+  **FAQ**, **Resources** and **Log**
+  (`mods.log`'s newest lines, with Reload and Open logs folder); a tab whose feature has not
+  landed yet says so. The new game's start is in the Game folder page's NVForever.ini card
+  (#4313). Opening the page runs
   `fnv_install::plugins::sync`, as the game's start does, so new plugins get their lines.
 - **Game folder**: `[Game] Path` with the required-files check, the program to start
   (`[Launcher] Exe` unless it is inside the game folder, where it can only be the original
@@ -87,8 +120,19 @@ home's `logs/` folder. See [Windows launch console](../spec-notes/windows-launch
   other keys being saved. Each Save on the page (the folder's, the card's) keeps the other's
   unsaved change. The file is in `Documents\My Games\NVForever` on Windows,
   `~/Library/Application Support/NVForever` on macOS and `~/.local/share/nvforever` (or
-  `$XDG_DATA_HOME/nvforever`) on Linux; `NVFOREVER_HOME` overrides all three
-  (`fnv_install::EngineHome::default_root`).
+  `$XDG_DATA_HOME/nvforever`) on Linux, unless the Home folder row below moved it;
+  `NVFOREVER_HOME` overrides all of them (`fnv_install::EngineHome::default_root`).
+  A **Home folder** card (#6080, `src/home_folder.rs`) shows where the home is and where
+  that comes from: "the default", "chosen here" or the `NVFOREVER_HOME` variable (then
+  nothing on the card can change it). **Change…** picks a folder, then asks to copy the
+  settings, load order, saves and mods there (the default; files already there are kept,
+  the old folder is left as it is) or to start empty there; **Move** checks the folder
+  (refused inside or around the game install, `My Games\FalloutNV`, or the current home,
+  and while the game, a benchmark or an install runs; the reason is said), copies off the
+  UI thread, then writes `home-location.txt` and starts the launcher again on the new
+  home. **Reset to default** is the same move back to the default folder; when the chosen
+  folder is gone (an unplugged drive: the card says so in red and the default is in use) it
+  only forgets the choice. The rules: install-layout.md, Moving the home.
   The start's row (`src/start.rs`, #2945; on the Mods page until #4313) is `[General]
   sCharGenQuest` and `sIntroMovie`, written by the card's Save only when it changed (an empty
   field takes its line out, the game's default; "No intro film" writes `sIntroMovie=`). A
@@ -141,6 +185,16 @@ home's `logs/` folder. See [Windows launch console](../spec-notes/windows-launch
   prints one `benchmark upload: …` line a run, which the card shows under that run's result for
   the runs of this session.
 - **Website / GitHub**: open nv-forever.com and the repository in the browser.
+- **Introduction** (#6624, `src/intro.rs`): a few short pages over the window on what
+  NVForever adds and how each part is reached: the Vanilla and Enhanced looks, the settings
+  here and on the pause menu's Settings page, mods and code mods, and where logs, screenshots
+  and photos go, with buttons to the launcher's pages and the home's folders. It opens by
+  itself while `[Launcher] IntroSeen` is absent or `0` in the home's `NVForever.ini` (a new
+  home), and from **INTRODUCTION** under Website and GitHub at any time. Skip, Done, Escape
+  or a page's button closes it and writes `IntroSeen=1`; with "Show this again at the next
+  start" ticked it writes `IntroSeen=0`. A test aid that names a page (`NVF_LAUNCHER_PAGE`)
+  or a screenshot (`NVF_LAUNCHER_SHOT`) does not get it unless the page is `intro`. The
+  words are NVForever's own; a test holds the Settings page's tab names to `LAUNCHER_TABS`.
 
 ## Top and bottom bars
 
@@ -163,6 +217,14 @@ home's `logs/` folder. See [Windows launch console](../spec-notes/windows-launch
 - A game that ends with an error is said in the message line, with its exit code and the
   logs folder; a clean exit clears "The game is starting…" (#2938). Not when the launcher
   closed at the start (`CloseOnPlay`).
+- The game is watched off the window's thread (`src/watch.rs`, #6520): one thread waits for
+  the process, one reads its stderr to the end (so the game never blocks on the pipe), and
+  the window only polls, never waits. A game that ended for a lost graphics device (the
+  engine's own log lines for it, or a crash report it wrote since the start) is said as a
+  graphics driver error, in our own words. A program the game started that keeps the pipe
+  open delays the end by at most 2 s. While only the game runs the window is not woken
+  every second; the watch asks for a repaint when the game ends (#6520 [hypothesis]: a
+  window drawing through OpenGL while the driver is reset for the game may stop answering).
 
 ## Fonts
 
@@ -171,6 +233,24 @@ Segoe UI, Semibold for titles; Linux: Noto Sans or DejaVu Sans when installed), 
 built-in fonts. Their taller lines, a 16-point news body and wider paragraph spacing answer the
 contributors' note that the news read "very squished together" (2026-11-15). egui has no
 line-height setting for Markdown text, so the room comes from the font and its size.
+
+## Themes
+
+Three looks, picked from a small dropdown under the top bar's "NVForever" title and switched
+live: **Classic** (the site's gold on dark blue, the default), **Mojave amber** and
+**Phosphor green** (square corners, capital headings, a soft glow and optional scanlines)
+[design: launcher-themes.md, #6749]. The same dropdown holds **Scanlines** (Off, Subtle,
+Strong), greyed in Classic. Both are kept in `NVForever.ini`: `[Launcher] Theme=classic|mojave|phosphor`
+(unknown or missing: Classic) and `[Launcher] Scanlines=0|1|2` (default 2). Every theme
+passes the same contrast tests (`src/theme.rs`); the Android launcher stays Classic.
+
+**Customise…** in the same dropdown makes a player's own theme from the one in use and opens the
+theme editor: **Simple** (a Background and an Accent; the rest is worked out to stay readable) or
+**Advanced** (every colour and the look switches), **Show** to see the edits across the launcher,
+**Save & Apply** to keep them. Player themes live in `<home>\themes\<name>\theme.json`, are listed
+in the dropdown and kept across updates; `[Launcher] Theme=custom:<name>`. While one is in use a
+**Reset** button beside the dropdown goes back to the built-in it was made from
+[design: launcher-custom-themes.md, #6949]. The player page is `docs/launcher-themes.md`.
 
 ## Rules it keeps
 
@@ -184,6 +264,21 @@ line-height setting for Markdown text, so the room comes from the font and its s
   saved but the news cache, and nothing is run. An update adds two more (the release's
   `SHA256SUMS.txt` and its archive, `https://` only), only when the player presses Update now;
   the archive is saved in the cache and run only after its checksum matched.
+- Off Windows, where it has no file picker library, every button that opens one on Windows starts
+  the desktop's own file dialog as an outside program on a thread of its own (`src/system_dialog.rs`;
+  KDE's kdialog first on KDE, else zenity, then the other, then yad), and opens a path box
+  (`src/path_box.rs`) only when none of them is installed or the one started fails; macOS goes
+  straight to the box [design]. zenity's and yad's options are from their own `--help`
+  [observed: `zenity --help-file-selection` and `--help-general`, `yad --help-file`, `--help-general` and `--help-all`]; kdialog's
+  (`--getopenfilename`, `--getexistingdirectory`, `--title`) are [hypothesis] (not installed
+  where this was written). Exit 0 with a path is a pick, 1 a cancel, and for yad 252 too (Escape
+  or the window closed) [documented: zenity's help, "Exit Codes"; yad(1), "EXIT STATUS"];
+  kdialog's codes are [hypothesis]. A dialog still open when the launcher closes is closed
+  with it [design]. In the path box the path is typed or pasted (`~` is the home folder),
+  checked, and taken as a pick would be. The buttons: the Mods page's Install mod…; the Tools
+  tab's Add a tool…, a row's Locate… and the tool editor's Locate…; the NVForever.ini card's
+  Choose… beside Game program; and the Game folder page's Browse… (the game folder) and Choose
+  the game program… [design].
 - Opens only `https://` pages in the browser (`launch::open_url`): the news, release and
   update links come from the network, and the system's opener would also run a program, a
   `\\host\share` path or a `file:` link; only URL characters pass (no spaces, quotes,
@@ -191,7 +286,7 @@ line-height setting for Markdown text, so the room comes from the font and its s
   them out of egui's output (eframe is built without its own link opener). Its own
   folders open through `launch::open_folder`.
 - Test aid: `NVF_LAUNCHER_SHOT=<file.png>` saves the window once the news has arrived and
-  closes; `NVF_LAUNCHER_PAGE=home|settings|mods|game|coop|benchmark` opens that page first (`settings:<tab>`: that tab; `delete-reports`: the reports question, open; `dlss-licence`: NVIDIA's licence before Download DLSS, open; `mods-notice`: the Mods page's work-in-progress notice, open (`mods` opens the page without it); `update`: the
+  closes; `NVF_LAUNCHER_PAGE=home|settings|mods|game|coop|benchmark` opens that page first (`settings:<tab>`: that tab; `delete-reports`: the reports question, open; `dlss-licence`: NVIDIA's licence before Download DLSS, open; `update`: the
   update dialog over Home, once a newer release is known); `NVF_LAUNCHER_ZOOM=0.6` draws everything smaller (a whole page in one shot).
   Only in debug builds and tests (`update::test_aids`, never in a release's launcher):
   `NVF_LAUNCHER_RELEASES=<url>` reads the release list from that address instead of GitHub (a
@@ -291,7 +386,9 @@ on fixture folders and a fixture zip/tar.gz (no real release is downloaded by an
   stray `.nvf-new` (a swap cut short while staging; the old release runs as before) and
   `.nvf-old` files. While the swap runs the window does not close (the close is cancelled with
   a word) and Play waits. Afterwards only the one previous version is kept under
-  `update/previous/`; the staging folder is deleted.
+  `update/previous/`: older ones are removed, and one that cannot be removed (a file in use)
+  stays, with a `warning:` line on stderr naming it, and is tried again at the next update
+  (#4593). The staging folder is deleted.
 - **Not while it runs.** The game, the viewer and fnvtool of the install must not be running:
   the launcher waits while the game it started runs ("installs as soon as the game is
   closed"), and before the swap opens each program for writing, which Windows (sharing
@@ -312,6 +409,26 @@ on fixture folders and a fixture zip/tar.gz (no real release is downloaded by an
   Release page. Closing the dialog lets a download carry on; the Update button opens it again.
   Downloads use their own HTTP agent: 15 s to connect and 30 s for any one read, no limit on
   the whole, so a slow line finishes and a dead one ends in an error.
+- **Stable / Nightly** (#7279, docs/design/nightly-channel.md §5-§7, `src/channel.rs`). The
+  Version card's **Build** row picks Stable or Nightly (experimental), stored as
+  `[Launcher] Channel` (`Stable`, the default, or `Nightly`). The nightly is a second install
+  in `<install>/nightly/` with its own launcher; each launcher drives its own game (the
+  nightly ignores `[Launcher] Exe`). The first switch opens a dialog (what nightlies are, the
+  size, "Copy my saves to Nightly", Install / Cancel), downloads the newest nightly from
+  NVForever-Nightly's `releases/latest` with the same checks as an update
+  (`update::install_new`), then writes the key and restarts into the nightly's launcher with
+  `--channel`. Later switches only write the key and restart. At start, before any window,
+  a launcher that is not the one the key asks for hands over to the other when it is
+  installed (`hand_over_to_wanted_channel`; never after `--channel`, `--updated` or
+  `--rolled-back`). On Nightly the version is the build id (`20261212.1`), shown as
+  "Nightly 12 Dec 2026" with a NIGHTLY mark; its updater compares build ids and keeps one
+  previous nightly as `update/previous/v<build id>/`. The nightly's Version card also has
+  **Choose a nightly…** (#8081): every nightly still published on NVForever-Nightly (the
+  newest 7), newest first, the running one marked; the kept one rolls back at once, any other
+  goes through the update dialog ("Run Nightly 12 Dec 2026 in place of …", Install it), so the
+  one it replaces is kept and the next start offers the newest again. Remove Nightly (Stable's Version card,
+  after a question) deletes `nightly/` and the nightly cache; its saves stay in
+  `saves/Nightly`.
 - **Crates.** `zip` 9 (MIT; deflate only, no AES/bzip2/lzma/zstd), `tar` 0.4 (MIT/Apache-2.0,
   no xattr), `flate2` on zlib-rs and `sha2`, both already in the workspace; `cargo deny`
   passes.

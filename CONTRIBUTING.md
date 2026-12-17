@@ -9,7 +9,8 @@ breaks them can't be merged, however good it is.
 
 - **Report bugs and differences from the original** with the
   [issue forms](https://github.com/LootJunkieAzza/NVForever/issues/new/choose). Never
-  attach game files. Crash logs from `Documents\My Games\NVForever\logs` are fine.
+  attach game files. Crash logs from `Documents\My Games\NVForever\logs` are fine. Say which build you ran (Stable or Nightly, and the version line from the pause
+  menu or launcher).
   Report security problems privately instead: see [SECURITY.md](SECURITY.md).
 - **Fix something or build something.** [docs/status.md](docs/status.md) says what is
   built and what is partly built, and the open issues say what is left. Every pull
@@ -65,6 +66,23 @@ These come from [LEGAL.md](LEGAL.md), which has the full reasoning.
 7. **Don't write into the game.** The NVForever program never writes into the game folder
    or `Documents\My Games\FalloutNV`. See
    [docs/design/install-layout.md](docs/design/install-layout.md).
+8. **Refer to the game's data; don't copy its content** (owner decision 2026-12-07,
+   #6538). Naming a record by FormID or EditorID, and code that acts on a vanilla record
+   the way the original engine does, are fine. Copying what a record holds is not, in
+   code, tests, docs, smoke expectations or commit messages: script source (whole or
+   shortened), dialogue, message, book, note and quest-objective text, or a record's
+   field values. Describe the behaviour in your own words and cite the record; one short
+   citation that says *which* record (its id, or a few words of its text to find it) is
+   fine. Tests use synthetic scripts, strings and values with made-up names.
+9. **The engine adds no game content** (#6538). Ask: *would the original engine do this
+   with this data?* If yes, it belongs in the engine, and so do options that change how
+   the engine runs (the Stewie's Tweaks-style settings). If it adds something the game
+   doesn't have, such as a new perk, item, minigame or quest, it is content: it goes in a
+   code mod, which registers its own records and carries its logic
+   ([docs/design/code-mods.md](docs/design/code-mods.md); NVForever's own content is a
+   first-party code mod, #6540), never hard-coded in the engine.
+10. **Say how an `[observed: FalloutNV.esm …]` fact was read**: the tool (`fnvtool`, the
+   G.E.C.K., xEdit) and the record, so a reviewer can check it on their own copy.
 
 ### The parity lab
 
@@ -93,6 +111,11 @@ people building the same thing:
 - **Open your pull request early, as a draft**, once you have a first commit, and mark it
   ready for review when it is done. If you stop, say so on the issue so someone else can
   pick it up.
+- **Graphics work has a board**: the
+  [graphics board](https://github.com/users/LootJunkieAzza/projects/2) shows which rendering
+  issues are free (Ready), taken (In progress) or waiting on something. Anyone can read it.
+  Take one by commenting on the issue, after checking that nobody else has: a card can lag
+  behind. Without write access, say in the comment that the card needs moving.
 
 ## Making a change
 
@@ -104,14 +127,18 @@ people building the same thing:
    cargo test --workspace --release --locked
    cargo clippy --workspace --all-targets --release --locked -- -D warnings
    (cd engine && cargo test --release --locked)
+   (cd engine && cargo test --release --locked -p nvforever --lib)
+   (cd engine && cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support)
    (cd engine && cargo clippy --release --locked --all-targets -- -D warnings)
    cargo deny check licenses advisories bans sources
    cargo deny --manifest-path engine/Cargo.toml check licenses advisories bans sources
+   python -m unittest discover -s tools/codemod_wasm
    python -m unittest discover -s parity-lab/tests
    python -m unittest discover -s tools/capture/tests
    python -m unittest discover -s tools/smoke/tests
    python -m unittest discover -s tools/stress/tests
    python -m unittest discover -s tools/profile/tests
+   python -m unittest discover -s tools/codemods/tests
    python -m unittest discover -s tools/release/tests
    ```
 
@@ -142,7 +169,17 @@ people building the same thing:
    all six items are in its description and ticked. Tick only what is true. Where a
    constant or behaviour has no cited source or observation in the original game, tag it
    `[hypothesis]` or `[design]` in the notes and list it in the description; item 4 then
-   holds and is ticked (owner decision 2026-11-22, #3491).
+   holds and is ticked (owner decision 2026-11-22, #3491). Items 1 and 4 also cover rules 8-10:
+   a pull request that copies game content or adds content to the engine is not merged
+   until it is moved out, and once it is, it is squash-merged so the copy is not in
+   `main`'s history (#6538).
+
+   **When CI fails on something your change does not touch** (a lost runner, a test of
+   another system), don't push an empty commit to run it again: that starts a whole new
+   run and hides the failure. Re-run only the failed jobs: **Re-run failed jobs** on the
+   run's page, or `gh run rerun <run id> --failed` (this needs write access; without it,
+   ask in the pull request). Then open an issue (or comment on an open one) naming the
+   test and linking the run, so the flaky test gets fixed instead of retried (#7906).
 
 ### What a good pull request looks like
 
@@ -150,8 +187,12 @@ people building the same thing:
   requests, and so do two unrelated behaviours of the same extender or system. A pull
   request that bundles several is asked to split.
 - **Tests.** A new behaviour comes with a test. A user-visible feature that needs the
-  game to check comes with a `[[scenario]]` in `tools/smoke/scenarios.toml`. Never loosen
+  game to check comes with a `[[scenario]]` in a file of its own in `tools/smoke/scenarios/`
+  (its [README](tools/smoke/scenarios/README.md) says how to name it). Never loosen
   an expectation to make a run pass. Mark it `known_failing` with the reason instead.
+- **A branch from before the smoke scenarios were split** (#7965) that still adds to
+  `tools/smoke/scenarios.toml`: after merging main, `python tools/smoke migrate` moves its
+  scenarios into `tools/smoke/scenarios/` and deletes the old file; then `git add -A tools/smoke`.
 - **Follow the surrounding code**: naming, comment density and idiom. Code must pass
   clippy with no warnings.
 - **Dependencies.** A new crate needs an entry in

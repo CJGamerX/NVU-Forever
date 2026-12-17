@@ -9,9 +9,7 @@ use bevy::asset::{load_internal_asset, uuid_handle};
 use bevy::prelude::*;
 use bevy::shader::Shader;
 
-pub mod hook;
 pub mod screen;
-pub(crate) use hook::hook_patched;
 
 /// `sss.wesl`, imported by `pbr_functions` as `nvforever::sss` when `NVF_SSS=1`.
 const SHADER: Handle<Shader> = uuid_handle!("c4a7b29e-6d18-4f3a-9e85-1b37d6f2a904");
@@ -223,6 +221,95 @@ mod tests {
         }
     }
 
+    /// sss.wesl `nvf_skin_shadow_physical` at width share `share`.
+    fn cpu_skin_shadow_physical_at(shadow: f32, share: f32) -> [f32; 3] {
+        let s = shadow.clamp(0.0, 1.0);
+        let pen = cpu_skin_penumbra_at(s, share);
+        let t = (s / 0.25).clamp(0.0, 1.0);
+        let fade = t * t * (3.0 - 2.0 * t);
+        [0, 1, 2].map(|ch| s + (pen[ch] - pen[2]) * fade)
+    }
+
+    fn luminance(c: [f32; 3]) -> f32 {
+        0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    }
+
+    /// #6466: under Physical lighting the skin's penumbra term was the only shadow the sun's
+    /// diffuse light took, and it sharpens the filtered shadow by 2: in the filter ramp's dark
+    /// quarter green and blue were 0 and only red's bleed was left, so the dark half of a
+    /// Gaussian-filtered shadow on skin (most of a hat brim's or an arm's shadow) drew a dark
+    /// maroon where the plain shadow is a dim neutral. Physical lighting now takes the plain
+    /// shadow with only the term's warmth over its blue, faded out below the sharpened ramp's
+    /// start: neutral inside, warm only at the edge, never darker than the plain shadow. The
+    /// display-value path keeps the term as it was.
+    #[test]
+    fn physical_skin_shadow_is_neutral_inside_and_warm_only_at_its_edge() {
+        let wesl = unix_lines(include_str!("sss.wesl"));
+        for snippet in [
+            "fn nvf_skin_shadow_physical(shadow: f32, curvature_mm: f32) -> vec3<f32> {",
+            "let pen = nvf_skin_shadow(s, curvature_mm);",
+            "return vec3(s) + (pen - vec3(pen.b)) * smoothstep(0.0, 0.25, s);",
+            "let shadow_phys = nvf_skin_shadow_physical(s, curvature_mm);",
+            "let diffuse = (skin_brdf_pi * (preint * shadow_phys) + diffuse_color * back_scatter) * t_oil * light_rad;",
+            // The display-value path and the path without the physical BRDF keep the term.
+            "let skin_scatter = preint * shadow_rgb + back_scatter;",
+        ] {
+            assert!(wesl.contains(snippet), "sss.wesl contains {snippet}");
+        }
+        assert!(!wesl.contains("skin_brdf_pi * (preint * shadow_rgb)"), "the physical BRDF no longer takes the sharpened penumbra");
+
+        for share in [1.0f32, 0.40] {
+            // The ends hold.
+            for ch in 0..3 {
+                assert!(cpu_skin_shadow_physical_at(0.0, share)[ch].abs() < 1e-6, "full shadow dark at share {share}");
+                assert!((cpu_skin_shadow_physical_at(1.0, share)[ch] - 1.0).abs() < 1e-5, "full light at share {share}");
+            }
+            let mut last = [0.0f32; 3];
+            for i in 0..=200 {
+                let s = i as f32 / 200.0;
+                let v = cpu_skin_shadow_physical_at(s, share);
+                let old = cpu_skin_penumbra_at(s, share);
+                // Blue is the plain shadow; warm only (R >= G >= B); monotone per channel.
+                assert!((v[2] - s).abs() < 1e-6, "blue is the plain shadow at {s} share {share}: {v:?}");
+                assert!(v[0] + 1e-6 >= v[1] && v[1] + 1e-6 >= v[2], "R >= G >= B at {s} share {share}: {v:?}");
+                for ch in 0..3 {
+                    assert!(v[ch] + 1e-5 >= last[ch], "monotone ch={ch} at {s} share {share}");
+                }
+                last = v;
+                // Inside the shadow no redder than the plain shadow but for a trace (the
+                // issue's rule): red at most 11% over it with the pre-integration alone,
+                // none to speak of under the screen-space scattering's narrower share.
+                if s <= 0.10 {
+                    assert!(v[0] <= 1.11 * s + 1e-6, "neutral inside at {s} share {share}: {v:?}");
+                    if share < 1.0 {
+                        assert!(v[0] - s < 1e-3, "neutral inside under the split at {s}: {v:?}");
+                    }
+                }
+                // The lit half is the plain shadow.
+                if s >= 0.5 {
+                    assert!((v[0] - s).abs() < 2e-3 && (v[1] - s).abs() < 2e-3, "plain on the lit side at {s} share {share}: {v:?}");
+                }
+                // The dark half never darker than the sharpened term drew it, and where that
+                // ran red (green above 0) never redder.
+                if s <= 0.5 {
+                    assert!(luminance(v) + 1e-6 >= luminance(old), "no darker than before at {s} share {share}: {v:?} {old:?}");
+                }
+                if (0.05..=0.30).contains(&s) && old[1] > 0.0 {
+                    assert!(v[0] / v[1] <= old[0] / old[1] + 1e-6, "no redder than before at {s} share {share}: {v:?} {old:?}");
+                }
+            }
+            // The warm edge is kept on the dark side of the edge.
+            let edge = cpu_skin_shadow_physical_at(0.25, share);
+            assert!(edge[0] - edge[1] > 0.025, "warm at the edge at share {share}: {edge:?}");
+        }
+        // The old term drew the dark quarter red alone (the bug's colour): kept as the
+        // display-value path's, and checked here so the test shows what changed.
+        let old = cpu_skin_penumbra_at(0.15, 1.0);
+        assert!(old[0] > 0.04 && old[1] < 1e-3, "the sharpened term's dark quarter is red alone: {old:?}");
+        let new = cpu_skin_shadow_physical_at(0.15, 1.0);
+        assert!(luminance(new) > 5.0 * luminance(old), "Physical lighting's is not: {new:?}");
+    }
+
     fn cpu_skin_transmittance(d_mm: f32) -> [f32; 3] {
         let s2 = d_mm * d_mm;
         let mut out = [0.0f32; 3];
@@ -309,25 +396,12 @@ mod tests {
 
     #[test]
     fn sss_hook_resolves_for_both_lighting_modes_and_is_identity_without_defs() {
-        let pbr_functions = unix_lines(
-            &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../vendor/bevy_pbr/src/render/pbr_functions.wesl"))
-                .expect("vendored pbr_functions.wesl"),
-        );
+        use crate::lights::{hook_text, PbrFunctionsRun};
         for physical in [false, true] {
-            let base = if physical {
-                crate::lights::physical_patched(&pbr_functions).expect("physical patch applies")
-            } else {
-                crate::lights::display_patched(&pbr_functions).expect("display patch applies")
-            };
-            let sun = crate::sun_visibility::hook_patched(&base).expect("sun hook applies");
-            // Under Physical lighting the occlusion's hook comes with #4287; until then the
-            // scattering's hook goes onto the sun's, as lights.rs installs it.
-            let ao = if physical {
-                sun.clone()
-            } else {
-                crate::ssao_lighting::hook_patched(&sun).expect("AO hook applies")
-            };
-            let hooked = hook_patched(&ao, physical).expect("SSS hook applies");
+            // The vendored pbr_functions.wesl in the run without the scattering's hook and
+            // with it (`NVF_LIGHTS_SSS`, #6219).
+            let ao = hook_text::hooked(PbrFunctionsRun { physical, sss: false, rt_hard: false, pairing: false });
+            let hooked = hook_text::hooked(PbrFunctionsRun { physical, sss: true, rt_hard: false, pairing: false });
             assert!(balanced(&hooked), "physical={physical}: balanced brackets");
 
             for env_map in [false, true] {
@@ -432,6 +506,14 @@ mod tests {
                             };
                             assert!(lighting.contains(&expected), "foliage physical={physical} ao={ao_on}: {expected}");
                         }
+                        let fol_shadow_line = lighting
+                            .lines()
+                            .find(|l| l.contains("let nvf_fol_has_shadow ="))
+                            .expect("nvf_fol_has_shadow binding");
+                        assert!(
+                            !fol_shadow_line.contains("NVF_MESH_FLAGS_NO_DIRECTIONAL_SHADOWS_BIT"),
+                            "nvf_fol_has_shadow must not reference removed NVF_MESH_FLAGS_NO_DIRECTIONAL_SHADOWS_BIT: {fol_shadow_line}"
+                        );
                         assert!(!code(&foliage).contains("nvf_sss_point_skin("));
                         if physical {
                             let front_at = lighting.find("lighting_input.diffuse_color = diffuse_color * 0.78;").expect("physical foliage scales direct diffuse");

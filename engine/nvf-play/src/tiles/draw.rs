@@ -158,10 +158,13 @@ pub(crate) fn string_measure_with_fonts(
 }
 
 /// A text tile's size as the code writes it into a tile-drawn menu (T15a,
-/// `super::menus::write_text_sizes`): [`measure`], an empty string one space wide [observed:
-/// hud_menus capture 2026-10-31, the empty `MM_Title` (font 6) 14 x 38 at three sizes, font
-/// 6's space advancing 14 and its tallest glyph 38; hypothesis: the rule]. Only the message
-/// box's title is measured empty (`write_text_sizes` gives other empty texts 0 x 0).
+/// `super::menus::write_text_sizes`): [`measure`], an empty string one space wide and one
+/// line high for every `<text>` tile [observed: hud_menus capture 2026-10-31, the empty
+/// `MM_Title` (font 6) `14 x 38` at three sizes; Fallout: New Vegas 1.4.0.525 with
+/// xNVSE 6.4.9, JIP LN 57.30, and JohnnyGuitar 5.28, 2026-12-08, `GSDocMitchellHouse`,
+/// pure vanilla `FalloutNV.esm`, isolated staging copy, `tools/capture/text_metrics_probe.py`:
+/// `P6856_EmptyText` (font 3, empty string) `w=14.000000 h=31.000000`, matching
+/// `P6856_FullText` (`A`, font 3) `w=14.000000 h=31.000000`].
 pub fn measure_written(font: &Font, number: u8, text: &str, wrap: Option<f64>) -> (f64, f64) {
     let (width, height) = measure(font, number, text, wrap);
     if text.is_empty() {
@@ -184,6 +187,14 @@ pub fn tallest_glyph(font: &Font) -> f32 {
     }
 }
 
+impl TileFonts {
+    /// Font `number`'s face for a text: the sharp one when `sharp` and made
+    /// ([`FontKit::ensure_sharp`]), else the game's.
+    fn text_face(&self, number: u8, sharp: bool) -> Option<&Face> {
+        sharp.then(|| self.sharp.get(&number)).flatten().or_else(|| self.faces.get(&number))
+    }
+}
+
 /// Candidate tiles and their last measured inputs, scoped to one UI tree.
 #[derive(Default)]
 struct GlobalsWidths {
@@ -197,6 +208,7 @@ struct GlobalsWidthMeasurement {
     wrap: f64,
     font: f64,
     width_write: Option<fnv_ui::TraitWriteSerial>,
+    height_write: Option<fnv_ui::TraitWriteSerial>,
 }
 
 impl GlobalsWidths {
@@ -221,6 +233,9 @@ impl GlobalsWidths {
 #[derive(Resource, Default)]
 pub struct TileFonts {
     faces: HashMap<u8, Face>,
+    /// The faces in the sharp font (`crate::vector_font::sharp_face`), made from `faces` when a
+    /// menu drawn in them is painted ([`Target::sharp`]).
+    sharp: HashMap<u8, Face>,
     /// Extended `NVSE\Plugins\xfonts\*.txt` slots discovered once when `GameData` is
     /// available [design: fonts.md §4.1].
     extra: Option<BTreeMap<u8, String>>,
@@ -259,6 +274,7 @@ pub(crate) struct FontKit<'w> {
     formats: Option<Res<'w, CompressedImageFormatSupport>>,
     /// The pictures the code made (`super::runtime_images`).
     runtime: Option<Res<'w, super::runtime_images::RuntimeImages>>,
+    tweaks: Option<Res<'w, crate::tweaks::TweakSettings>>,
 }
 
 /// Path passed to [`interface::face`] for resolved slot `n`: vanilla slots `1..=9` pass the
@@ -277,7 +293,36 @@ fn face_slot_path(slot: u8, extra: Option<&BTreeMap<u8, String>>) -> &str {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextMetricsRevision {
+    loaded_faces: usize,
+    extended_slots: bool,
+    game_data_available: bool,
+    cjk: u32,
+}
+
+#[cfg(test)]
+impl TextMetricsRevision {
+    pub(super) fn for_test(loaded_faces: usize) -> Self {
+        Self { loaded_faces, ..Self::default() }
+    }
+}
+
 impl FontKit<'_> {
+    pub(super) fn virtualize_lists(&self) -> bool {
+        self.tweaks.as_deref().is_some_and(|settings| settings.menu_list_virtualization)
+    }
+
+    pub(super) fn text_metrics(&self) -> TextMetricsRevision {
+        // Faces and extended slot mappings are populated lazily and retained.
+        TextMetricsRevision {
+            loaded_faces: self.fonts.faces.len(),
+            extended_slots: self.fonts.extra.is_some(),
+            game_data_available: self.data.is_some(),
+            cjk: crate::cjk_font::revision(),
+        }
+    }
+
     fn ensure_xfonts(&mut self) {
         if self.fonts.extra.is_none() {
             if let Some(data) = self.data.as_deref() {
@@ -313,6 +358,16 @@ impl FontKit<'_> {
         self.fonts.faces.get(&self.font_number(font))
     }
 
+    /// Each face read so far in the sharp font too ([`TileFonts::sharp`]).
+    fn ensure_sharp(&mut self) {
+        let numbers: Vec<u8> = self.fonts.faces.keys().filter(|n| !self.fonts.sharp.contains_key(n)).copied().collect();
+        for n in numbers {
+            let path = face_slot_path(n, self.fonts.extra.as_ref()).to_string();
+            let sharp = crate::vector_font::sharp_face(self.fonts.faces[&n].clone(), &path, &self.images);
+            self.fonts.sharp.insert(n, sharp);
+        }
+    }
+
     pub(crate) fn images_mut(&mut self) -> &mut Assets<Image> {
         &mut self.images
     }
@@ -339,6 +394,23 @@ impl FontKit<'_> {
     pub(crate) fn hud_width(&mut self, text: &str) -> f32 {
         self.load(7.0);
         self.face(7.0).map_or(0.0, |face| measure(&face.font, 7, text, None).0 as f32)
+    }
+
+    /// The prompt name's height as its tile draws it (#6229): `name` at the name tile's
+    /// own `font` (font 7 when it sets none, the prompt's font, `crate::reticle`) and
+    /// `wrapwidth` ([`fnv_game::ui_hud::prompt_name_tile`]), [`measure`]'s height: one
+    /// line of font 7 is 42 and two are 80, the heights the original wrote for one- and
+    /// two-line names [observed: hud.md §14.3, menu-xml.md §3.1.2]. A long name the tile
+    /// wraps is so as tall as it is drawn, and what stands under it by that height stays
+    /// clear of its second line. `None` without the tile or the game's face, so the
+    /// caller keeps its own rule (a stand-in font would write made-up heights) [design].
+    pub(crate) fn prompt_name_height(&mut self, ui: &Ui, name: &str) -> Option<f64> {
+        let tile = ui.tile(fnv_game::ui_hud::prompt_name_tile(ui)?);
+        let font = tile.get("font").map_or(7.0, Value::num);
+        let wrap = tile.get("wrapwidth").map(Value::num).filter(|w| *w > 0.0);
+        self.load(font);
+        let face = self.face(font).filter(|f| f.image.is_some())?;
+        Some(measure(&face.font, self.font_number(font), name, wrap).1)
     }
 
     /// Font 7's lines for a text at a wrap width, as [`measure`] sets them, and the font's
@@ -495,14 +567,16 @@ impl FontKit<'_> {
         }
     }
 
-    /// Hidden Globals samples can supply font metrics to any menu's expressions.
+    /// Hidden Globals samples can supply font metrics (`width` and `height`) to any menu's expressions [design, #6703].
     pub(super) fn write_globals_widths(&mut self, ui: &mut Ui) {
         let mut widths = std::mem::take(&mut self.fonts.globals_widths);
         widths.refresh(ui, || {
             super::menus::texts(ui, ui.globals()).into_iter()
                 .filter(|&id| {
                     let tile = ui.tile(id);
-                    tile.get("width").is_none() || tile.get(fnv_game::ui_hud::MEASURED_MARK).is_some()
+                    tile.get("width").is_none()
+                        || tile.get("height").is_none()
+                        || tile.get(fnv_game::ui_hud::MEASURED_MARK).is_some()
                 })
                 .collect()
         });
@@ -510,9 +584,14 @@ impl FontKit<'_> {
             let tile = ui.tile(id);
             let previous = widths.measured.get(&id);
             let has_width = tile.get("width").is_some();
+            let has_height = tile.get("height").is_some();
             let owns_width = previous.and_then(|m| m.width_write)
                 .is_some_and(|serial| ui.trait_write_serial(id, "width") == Some(serial));
-            if has_width && !owns_width {
+            let owns_height = previous.and_then(|m| m.height_write)
+                .is_some_and(|serial| ui.trait_write_serial(id, "height") == Some(serial));
+            let can_write_width = !has_width || owns_width;
+            let can_write_height = !has_height || owns_height;
+            if !can_write_width && !can_write_height {
                 continue;
             }
             let Some(value) = tile.get("string") else { continue };
@@ -522,24 +601,34 @@ impl FontKit<'_> {
             };
             let font = tile.get("font").map_or(0.0, Value::num);
             let wrap = tile.get("wrapwidth").map_or(0.0, Value::num);
-            if has_width && previous.is_some_and(|m| m.string == string.as_ref() && m.wrap == wrap && m.font == font) {
+            let inputs_unchanged = previous.is_some_and(|m| m.string == string.as_ref() && m.wrap == wrap && m.font == font);
+            if inputs_unchanged && (!can_write_width || has_width) && (!can_write_height || has_height) {
                 continue;
             }
-            let Some(width) = self.automatic_width(font, &string, wrap) else { continue };
+            let Some((width, height)) = self.automatic_size(font, &string, wrap) else { continue };
             let string = string.into_owned();
-            ui.set_trait(id, "width", Value::Num(width));
+            if can_write_width {
+                ui.set_trait(id, "width", Value::Num(width));
+            }
+            if can_write_height {
+                ui.set_trait(id, "height", Value::Num(height));
+            }
             ui.set_trait(id, fnv_game::ui_hud::MEASURED_MARK, Value::Num(1.0));
             widths.measured.insert(id, GlobalsWidthMeasurement {
-                string, wrap, font, width_write: ui.trait_write_serial(id, "width"),
+                string,
+                wrap,
+                font,
+                width_write: can_write_width.then(|| ui.trait_write_serial(id, "width")).flatten(),
+                height_write: can_write_height.then(|| ui.trait_write_serial(id, "height")).flatten(),
             });
         }
         self.fonts.globals_widths = widths;
     }
 
-    fn automatic_width(&mut self, font: f64, string: &str, wrap: f64) -> Option<f64> {
+    fn automatic_size(&mut self, font: f64, string: &str, wrap: f64) -> Option<(f64, f64)> {
         self.load(font);
         let face = self.face(font).filter(|f| f.image.is_some())?;
-        Some(measure(&face.font, self.font_number(font), string, Some(wrap).filter(|w| *w > 0.0)).0)
+        Some(measure(&face.font, self.font_number(font), string, Some(wrap).filter(|w| *w > 0.0)))
     }
 
     /// Write the tile HUD's notice texts' widths (`super::notices::write_widths`), after
@@ -660,8 +749,10 @@ pub enum Look {
     Box,
     /// An `image`'s `filename`, read as `source` says, filling its box as `fit` says.
     Picture { name: String, source: Source, fit: Fit },
-    /// At the font's own size, whatever the tile's `zoom` ([`layout::Text::zoom`]).
-    Text { string: String, font: u8, wrap: Option<f64>, alignment: Alignment },
+    /// At the font's own size, whatever the tile's `zoom` ([`layout::Text::zoom`]), times
+    /// `scale`: 1.0 unless the engine marked the tile for zoom scaling
+    /// (`layout::text_scale`, marked mod tiles only).
+    Text { string: String, font: u8, wrap: Option<f64>, alignment: Alignment, scale: f32 },
     /// A `nif` tile's model, playing its `animation` (`super::model`), with the whole menu
     /// drawn only. Where it stands in its sequence is read by `super::model::animate`, so
     /// the piece stays the same as it plays.
@@ -807,7 +898,16 @@ pub fn text_lines(font: &Font, number: u8, string: &str, wrap: Option<f64>, alig
 /// ([`text_base`]); none for a piece that is not a text.
 pub fn piece_lines(piece: &Piece, font: &Font) -> Vec<(fnv_font::Line, f32, f32)> {
     match &piece.look {
-        Look::Text { string, font: number, wrap, alignment } => text_lines(font, *number, string, *wrap, *alignment, piece.rect.width),
+        Look::Text { string, font: number, wrap, alignment, scale } => {
+            if !scale.is_finite() || *scale <= 0.0 {
+                return Vec::new();
+            }
+            let units = f64::from(*scale);
+            text_lines(font, *number, string, wrap.map(|w| w / units), *alignment, piece.rect.width / units)
+                .into_iter()
+                .map(|(line, x, base)| (line, x * scale, base * scale))
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -835,6 +935,10 @@ pub struct Piece {
     /// its texels' size times its zoom ([`Placed::At`]), none otherwise or without either trait
     /// [design: `map_menu.xml`'s map markers crop their icons so, 14 texels times the zoom].
     pub crop: Option<(f64, f64)>,
+    /// A map marker's co-op player head ([`crate::coop_mates::HEAD`] on a `MapMarker` row of
+    /// the World or Local Map): drawn as its face part. The same file is also a HUD message's
+    /// default icon and the reputation face, which are drawn as they are.
+    pub head: bool,
 }
 
 /// Which tiles of the menu draw.
@@ -880,6 +984,12 @@ fn system_colour(v: &Value) -> Option<[f32; 3]> {
         // [observed: private jobs hud_jip file_0032, hud_hardcore2 hc4-hc5]
         Value::Num(n) if *n == 1.0 => Some(rgb(interface::hud_rgb())),
         Value::Num(n) if *n == 2.0 => Some(alt()),
+        // [observed: FalloutNV.exe 1.4.0.525, 2026-12-08, menu-xml.md §3.1.2]
+        Value::Num(n) if *n == 4.0 => Some(rgb(interface::pipboy_rgb())),
+        // Fixed colours, the same whatever `uHUDColor` / `uPipboyColor` say [observed:
+        // FalloutNV.exe 1.4.0.525, 2026-12-08, menu-xml.md §3.1.2]: 3 green, 5 amber.
+        Value::Num(n) if *n == 3.0 => Some(rgb([33, 231, 121])),
+        Value::Num(n) if *n == 5.0 => Some(rgb([255, 182, 66])),
         // Other nonzero IDs retain the HUD colour [hypothesis: menu-xml.md §3.1.2].
         Value::Num(n) if *n != 0.0 => Some(rgb(interface::hud_rgb())),
         _ => None,
@@ -954,7 +1064,14 @@ fn under(ui: &Ui, id: TileId, of: &[TileId]) -> bool {
     false
 }
 
-fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, resolve_font: &dyn Fn(f64) -> u8) -> Option<Piece> {
+/// Whether a picture named `name` on a tile that is (`on_map_marker`) or is not a map marker
+/// is a co-op player's head to crop: only the maps' markers, as the file is also used by HUD
+/// messages and the reputation face.
+fn is_map_head(on_map_marker: bool, name: &str) -> bool {
+    on_map_marker && crate::coop_mates::is_head(name)
+}
+
+fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, resolve_font: &dyn Fn(f64) -> u8, measure: &layout::Measure<'_>) -> Option<Piece> {
     if !item.visible || item.alpha <= 0.0 {
         return None;
     }
@@ -978,7 +1095,7 @@ fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, r
             Look::Picture { name: image.filename.trim().to_string(), source, fit }
         }
         Kind::Text(text) if !text.string.is_empty() => {
-            Look::Text { string: text.string.clone(), font: resolve_font(text.font), wrap: text.wrapwidth.filter(|w| *w > 0.0), alignment: text.alignment }
+            Look::Text { string: text.string.clone(), font: resolve_font(text.font), wrap: text.wrapwidth.filter(|w| *w > 0.0), alignment: text.alignment, scale: layout::text_scale(ui, item.tile, measure) as f32 }
         }
         // A model with the whole menu drawn (T12 leftovers, `super::model`); the mods'
         // nif tiles with the switch off are not drawn, as in T5 [design].
@@ -999,8 +1116,12 @@ fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, r
     let mut alpha = (item.alpha / 255.0).clamp(0.0, 1.0) as f32;
     // A faint fill reads as the hand-built highlights' does, whose alpha is put through
     // the same curve (`crate::menu::look`, `crate::message_menu`) [design: not compared
-    // with a shot of the original, none shows a highlight yet].
-    if matches!(item.kind, Kind::Hotrect) {
+    // with a shot of the original, none shows a highlight yet]. Explicit-alpha leaf
+    // `<hotrect>` fill emission is [observed: FalloutNV.exe 1.4.0.525, 2026-12-08,
+    // tools/capture/hotrect_fill_probe.py, menu-xml.md]; keeping linear alpha for
+    // translucent values (< 255) instead of `powf(2.2)` so background hotrects match
+    // adjacent `<image>` fade strips is NVForever's own choice [design, #6785].
+    if matches!(item.kind, Kind::Hotrect) && tile.get(layout::HOTRECT_FILL).is_some_and(Value::truthy) {
         alpha = alpha.powf(2.2);
     }
     let turn = match &look {
@@ -1012,7 +1133,8 @@ fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, r
         Kind::Image(image) if image.cropx.is_some() || image.cropy.is_some() => Some((image.cropx.unwrap_or(0.0), image.cropy.unwrap_or(0.0))),
         _ => None,
     };
-    Some(Piece { tile: item.tile, look, rect: item.rect, clip: item.clip, colour: [r, g, bl, alpha], depth: item.depth, tex: None, turn, crop })
+    let head = matches!(&look, Look::Picture { name, .. } if is_map_head(super::map_menu::keeps_file_brightness(ui, item.tile), name));
+    Some(Piece { tile: item.tile, look, rect: item.rect, clip: item.clip, colour: [r, g, bl, alpha], depth: item.depth, tex: None, turn, crop, head })
 }
 
 /// The pieces to draw of `menu`, in drawing order (stable by summed `depth`
@@ -1039,7 +1161,7 @@ pub(super) fn inventory_search_caret(ui: &Ui, bar: TileId, fonts: &mut FontKit<'
     let (width, height) = measure(font, &text.string, text.wrapwidth);
     item.rect.width = width;
     item.rect.height = height;
-    piece_from_item(ui, &item, true, false, &|_| number)
+    piece_from_item(ui, &item, true, false, &|_| number, &measure)
 }
 
 /// [`pieces`] with an explicit font-ID resolver (`resolve_font`), used when `xfonts`
@@ -1064,6 +1186,16 @@ pub fn pieces_with_fonts(
             };
             roots.iter().flat_map(|&r| lay_out(ui, r, measure, t15).into_iter().map(move |i| (Some(r), i))).collect()
         }
+        // The whole HUD: the mods' tiles are laid out as with the switch off
+        // (`layout_hud_overlay`, a tile's `<locus> &false;` kept), the file's own by
+        // `layout_visible` [design: a mod prompt whose rect turns its locus off and whose
+        // children copy the rect's `x` and `y` stood at twice its place, off the screen,
+        // with the whole menu drawn, and at its place with the switch off].
+        Select::Whole { .. } if ui.menu(HUD_MENU) == Some(menu) && !roots.is_empty() => {
+            let own = layout::layout_visible(ui, menu, measure, t15).into_iter().filter(|i| !under(ui, i.tile, &roots)).map(|i| (None, i));
+            let mods = roots.iter().flat_map(|&r| layout::layout_hud_overlay(ui, r, measure, t15).into_iter().map(move |i| (Some(r), i)));
+            own.chain(mods).collect()
+        }
         Select::Whole { .. } => layout::layout_visible(ui, menu, measure, t15).into_iter().map(|i| (roots.iter().copied().find(|&r| under(ui, i.tile, &[r])), i)).collect(),
     };
     let whole = matches!(select, Select::Whole { .. });
@@ -1079,7 +1211,7 @@ pub fn pieces_with_fonts(
             continue;
         }
         let strip = matches!(select, Select::Whole { strip: Some(s), .. } if s == item.tile);
-        let Some(piece) = piece_from_item(ui, &item, whole, strip, resolve_font) else { continue };
+        let Some(piece) = piece_from_item(ui, &item, whole, strip, resolve_font, measure) else { continue };
         out.push(piece);
         if let Some(r) = root {
             drawn_roots.insert(r);
@@ -1107,7 +1239,7 @@ pub(crate) fn projected_pieces(
     }
     let mut out = Vec::new();
     for item in layout::layout_isolated(ui, root, measure, t15) {
-        let Some(mut piece) = piece_from_item(ui, &item, true, false, &font_number) else { continue };
+        let Some(mut piece) = piece_from_item(ui, &item, true, false, &font_number, measure) else { continue };
         piece.rect.left -= viewport.x;
         piece.rect.top -= viewport.y;
         if ![piece.rect.left, piece.rect.top, piece.rect.width, piece.rect.height].into_iter().all(f64::is_finite) {
@@ -1179,6 +1311,14 @@ pub struct Target {
     /// HUD, whose places are written for the scaled view, and a camera's image, which keeps
     /// its size: its picture is what scales) [design: #1631].
     pub frame: Option<Vec2>,
+    /// Its texts in the sharp font (`crate::vector_font::sharp`): the quantity prompt's while
+    /// the Menu Font row says Sharp [design: "make the How many prompt sharp
+    /// too"]. A change paints every piece again.
+    pub sharp: bool,
+    /// Its decoration pictures in vector ([`crate::vector_hud::VatsDecoration`]): the VATS
+    /// screen's while the Menu Font row says Sharp ([`vector_decorations`]). A change paints
+    /// every piece again.
+    pub vector: bool,
     /// Override for `interface::unit_scale()` when painting into an off-screen camera image
     /// whose pixel height is not 960 (e.g. `960.0 / viewport.height` for `ProjectUITile`
     /// render targets so 1 interface unit maps to 1 target pixel); `None` uses `1.0`
@@ -1189,20 +1329,30 @@ pub struct Target {
 impl Target {
     /// In the window, at `scale` logical pixels to an interface unit.
     pub fn window(scale: f32, z: i32) -> Target {
-        Target { camera: None, canvas: None, scale, image_scale: 1.0, text_scale: 1.0, z, frame: None, unit_scale: None }
+        Target { camera: None, canvas: None, scale, image_scale: 1.0, text_scale: 1.0, z, frame: None, sharp: false, vector: false, unit_scale: None }
     }
 
     /// An image a camera renders: `canvas` is the part of it the pieces lie on. The image
     /// is as many logical pixels as interface units (`crate::pipboy::TARGET`), so one unit
     /// is one logical pixel whatever `image_scale` is [design: pipboy.rs, its module notes].
     pub fn image(camera: Entity, canvas: Vec2, image_scale: f32, z: i32) -> Target {
-        Target { camera: Some(camera), canvas: Some(canvas), scale: 1.0, image_scale, text_scale: 1.0, z, frame: None, unit_scale: None }
+        Target { camera: Some(camera), canvas: Some(canvas), scale: 1.0, image_scale, text_scale: 1.0, z, frame: None, sharp: false, vector: false, unit_scale: None }
     }
 
     /// A menu in the window drawn at the UI scale in a frame kept at `anchor`
     /// ([`Target::frame`]).
     pub fn in_frame(self, anchor: Vec2) -> Target {
         Target { frame: Some(anchor), ..self }
+    }
+
+    /// Its texts in the sharp font when `on` ([`Target::sharp`]).
+    pub fn sharp_letters(self, on: bool) -> Target {
+        Target { sharp: on, ..self }
+    }
+
+    /// Its decoration pictures in vector when `on` ([`Target::vector`]).
+    pub fn vector_pictures(self, on: bool) -> Target {
+        Target { vector: on, ..self }
     }
 
     /// The same fixed canvas, with glyphs measured and painted at this size.
@@ -1353,6 +1503,15 @@ pub(crate) struct Drawn {
     tex: super::texmod::State,
     /// What was said once about the runtime pictures (`super::runtime_images`).
     runtime_told: super::runtime_images::Told,
+    /// The decorations baked in vector ([`Target::vector`]), by what they are and the
+    /// pixels a unit they were baked at.
+    vector: HashMap<(crate::vector_hud::VatsDecoration, u32), Handle<Image>>,
+    /// The "How many?" prompt's pieces in the sharp design, by tile, set before each painting
+    /// while its decorations are in vector (`super::menus::sharp_prompt`), and its meter's
+    /// shapes baked: the ground (0) and the ticks (1) by their sizes and the pixels a unit
+    /// ([`prompt_vector`]).
+    prompt: HashMap<TileId, super::menus::SharpPart>,
+    prompt_baked: HashMap<(u8, [u32; 4]), Handle<Image>>,
 }
 
 /// A `tile` picture baked into one image ([`crate::repeat`]): the image and its node's
@@ -1435,7 +1594,7 @@ pub fn turned(piece: &Piece) -> UiTransform {
     match piece.turn {
         Some(turn) => {
             let (x, y) = turn.shift(piece.rect.width, piece.rect.height);
-            UiTransform { translation: Val2::new(u(f(x)), u(f(y))), rotation: Rot2::radians(f(turn.angle)), ..default() }
+            UiTransform { translation: Val2::new(u(f(x)), u(f(y))), rotation: Rot2::radians(f(-turn.angle)), ..default() }
         }
         None => UiTransform::IDENTITY,
     }
@@ -1450,6 +1609,8 @@ pub fn piece_crop(piece: &Piece) -> (f64, f64) {
 /// What setting a piece out reads besides the piece.
 struct Ctx<'a> {
     fonts: &'a TileFonts,
+    /// The texts in [`TileFonts::sharp`] ([`Target::sharp`]).
+    sharp: bool,
     /// The PlayStation button pictures, drawn in a hint's place [design, #1829].
     glyphs: &'a crate::pad::PadGlyphs,
     /// Logical pixels to an interface unit.
@@ -1495,17 +1656,44 @@ fn spawn_piece(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pictu
     Some(outer)
 }
 
+/// [design, #6720] A positive hairline box/picture (`>= 0.1` interface units, e.g. a
+/// `960/1080 = 0.8889`-unit hairline divider on a `1.0`-scale canvas) can collapse to
+/// 0 physical pixels under Taffy's edge rounding when its origin sits on a half-pixel
+/// (`round(917.5) == round(918.389) == 918`). Keep unturned authored hairlines at least
+/// 1 pixel thick while preserving `0.0` zero-length segments.
+fn painted_extent(extent: f64, scale: f32) -> f64 {
+    if extent >= 0.1 && scale.is_finite() && scale > 0.0 {
+        extent.max(1.0 / f64::from(scale))
+    } else {
+        extent
+    }
+}
+
 fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, picture: Option<SizedPicture>, baked: Option<Baked>, strip: Option<StripWindow>, model: Option<model::Prepared>) -> Option<Entity> {
     let r = piece.rect;
     let (dx, dy) = piece.clip.map_or((0.0, 0.0), |c| (c.left, c.top));
     let [cr, cg, cb, ca] = piece.colour;
     let colour = Color::srgba(cr, cg, cb, ca);
-    let node = at(f(r.left - dx), f(r.top - dy), f(r.width), f(r.height));
+    let (w, h) = if piece.turn.is_none() && matches!(piece.look, Look::Box | Look::Picture { .. }) {
+        (painted_extent(r.width, ctx.scale), painted_extent(r.height, ctx.scale))
+    } else {
+        (r.width, r.height)
+    };
+    let node = at(f(r.left - dx), f(r.top - dy), f(w), f(h));
     match &piece.look {
         Look::Box => Some(p.spawn((node, BackgroundColor(colour), Ink::Fill, Pickable::IGNORE)).id()),
         Look::Picture { fit, .. } => {
             let (image, rect, size) = picture?;
+            // A co-op player's head on the maps: its face stretched over the marker's box,
+            // not through the marker template's zoom and crop (a corner of the picture).
+            let head = piece.head;
+            let rect = if head { Some(crate::coop_mates::head_part(rect.unwrap_or(Rect::new(0.0, 0.0, size.x, size.y)))) } else { rect };
+            let fit = if head { &Fit::Stretch } else { fit };
             let picture = |image_mode| ImageNode { color: colour, rect, image_mode, ..ImageNode::new(image.clone()) };
+            if head {
+                // Over the whole box: the template's crop offset and zoom are the marker icons'.
+                return Some(p.spawn((node, picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE)).id());
+            }
             let mut cut = node.clone();
             cut.overflow = Overflow::clip();
             Some(match placed(*fit, rect.is_some(), (f64::from(size.x), f64::from(size.y))) {
@@ -1558,13 +1746,16 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
             })
         }
         Look::Model { .. } => Some(model::spawn(p, node, piece.tile, model?, colour)),
-        Look::Text { string, font, wrap, alignment } => {
-            let face = ctx.fonts.faces.get(font)?;
+        Look::Text { string, font, wrap, alignment, scale } => {
+            let factor = ctx.text_scale * scale;
+            if !factor.is_finite() || factor < 0.01 {
+                return None;
+            }
+            let face = ctx.fonts.text_face(*font, ctx.sharp)?;
             let id = p
                 .spawn((node, Pickable::IGNORE))
                 .with_children(|t| {
-                    let factor=ctx.text_scale;
-                    let _units=interface::units_at(interface::unit_scale()*factor);
+                    let _units = interface::units_at(interface::unit_scale() * factor);
                     let wrap=wrap.map(|w|w/f64::from(factor));
                     let width=piece.rect.width/f64::from(factor);
                     // A hint on one line names a button: draw its glyph in the name's place
@@ -1707,6 +1898,8 @@ pub const DIALOG_Z: i32 = 90;
 /// T15b: the tutorial menu's, over the other menus as its hand-built drawing is
 /// (`crate::tutorial_menu`) [design].
 pub const TUTORIAL_Z: i32 = 109;
+/// Standalone `BookMenu` (1026), over other menus as the tutorial menu is (`crate::book_menu`).
+pub const BOOK_Z: i32 = 109;
 /// The Pip-Boy's page drawn from tiles, in the Pip-Boy's image: over the shell's root (no
 /// level, 0), whose header it leaves the pointer to, and under the beam and the scanlines
 /// (`crate::pipboy::device_screen`) [design].
@@ -1729,6 +1922,168 @@ pub fn menu_anchor(dialog: bool) -> Vec2 {
     }
 }
 
+/// Whether the window menu `name` drawn from tiles sets its texts in the sharp font
+/// ([`Target::sharp`]) while the Menu Font row says Sharp (`sharp`): the quantity prompt
+/// [design] and the VATS target screen, its chances, part names, queue and
+/// key hints [design: "vats is still in the old font"]. The text is still
+/// measured in the game's font for the layout; drawn in the sharp one in the same boxes, a
+/// right-aligned or centred text keeps its box's edge or middle ([`text_lines`]). The
+/// Pip-Boy's pages are painted elsewhere and keep the game's font (in-world screens).
+fn sharp_menu(name: &str, sharp: bool) -> bool {
+    sharp && (name == super::menus::QUANTITY_MENU || name == super::vats_menu::VATS_MENU)
+}
+
+/// Whether the window menu `name` drawn from tiles draws its decoration pictures in vector
+/// ([`Target::vector`]) while the Menu Font row says Sharp (`sharp`): the VATS target screen's
+/// brackets, queue divider and arrows [design: "Looks like vats
+/// still uses the old decorations and not our vectorized, same for the arrows"], and the "How
+/// many?" prompt's frame, backing, meter, arrows and buttons' boxes
+/// (`super::menus::sharp_prompt`) [design: "transfer how many box
+/// still uses old box design in Sharp"], but not over the Pip-Boy's ITEMS page
+/// (`over_pipboy`, the open menu the inventory): drawn in the window there too, the prompt is
+/// the Pip-Boy's, which keeps the game's pictures in either font.
+fn vector_decorations(name: &str, sharp: bool, over_pipboy: bool) -> bool {
+    sharp && (name == super::vats_menu::VATS_MENU || (name == super::menus::QUANTITY_MENU && !over_pipboy))
+}
+
+/// A picture drawn in vector in its piece's place: its baked shape, the shape's pixels, how
+/// many pixels in its picture's top left stands, the pixels a unit it was baked at and the
+/// physical pixels to a logical one ([`vats_vector`]).
+struct VectorPicture {
+    image: Handle<Image>,
+    px: UVec2,
+    origin: f32,
+    scale: f32,
+    pixel_ratio: f32,
+}
+
+/// `piece`'s picture in vector, when it is one of the VATS screen's decorations
+/// ([`crate::vector_hud::VatsDecoration`]) drawn as the file draws it: read (`picture`, the
+/// game's, so it shows only where the picture would), unturned and at its texels' size, those
+/// of the picture the shape was measured on (a mod's other picture stays as it is). Baked once
+/// for each scale (`kept`).
+fn vats_vector(piece: &Piece, picture: Option<&SizedPicture>, kept: &mut HashMap<(crate::vector_hud::VatsDecoration, u32), Handle<Image>>, images: &mut Assets<Image>) -> Option<VectorPicture> {
+    use crate::vector_hud::{self as vh, VatsDecoration};
+    let Look::Picture { name, fit, .. } = &piece.look else { return None };
+    let kind = VatsDecoration::of(name)?;
+    let (_, rect, size) = picture?;
+    let texels = (f64::from(size.x), f64::from(size.y));
+    let natural = placed(*fit, rect.is_some(), texels) == Placed::At { width: texels.0, height: texels.1 };
+    if piece.turn.is_some() || !natural || *size != kind.texels() {
+        return None;
+    }
+    let scale = crate::vector_menu::px_per_unit();
+    let shape = kind.shape_at(scale);
+    let (w, h) = vh::pixels(&shape, scale);
+    let image = kept.entry((kind, scale.to_bits())).or_insert_with(|| images.add(vh::image(&shape, scale))).clone();
+    Some(VectorPicture { image, px: UVec2::new(w as u32, h as u32), origin: VatsDecoration::origin(scale), scale, pixel_ratio: interface::view_px().1 })
+}
+
+/// A piece drawn in vector ([`Target::vector`]).
+enum Vectored {
+    /// A shape baked in its picture's place ([`vats_vector`], the prompt's meter ground).
+    Picture(VectorPicture),
+    /// A shape with its top left on the box's, cut to the box (the prompt's meter ticks, baked
+    /// over the whole meter).
+    Cut(VectorPicture),
+    /// A vector drawing (`crate::vector_menu`) its offset in units from the box's top left: its
+    /// lines in the piece's colour, its backing the boxes' (`super::menus::SharpPart`), at least
+    /// as dark as the alpha given (`crate::vector_menu::shade_at_least`).
+    Drawing(crate::vector_menu::Drawing, Vec2, Option<f32>),
+}
+
+/// `piece` of the "How many?" prompt drawn in vector as `part` says
+/// (`super::menus::sharp_prompt`): a drawing as it is; the meter's ground and ticks baked at the
+/// screen's pixels, kept in `kept` by what they are, their sizes and the pixels a unit, the ticks
+/// only over the picture they were measured on (8 x 32 texels) repeated as the file repeats it
+/// (a mod's other picture keeps its own).
+fn prompt_vector(piece: &Piece, part: &super::menus::SharpPart, picture: Option<&SizedPicture>, kept: &mut HashMap<(u8, [u32; 4]), Handle<Image>>, images: &mut Assets<Image>) -> Option<Vectored> {
+    use super::menus::SharpPart;
+    use crate::vector_hud as vh;
+    let scale = crate::vector_menu::px_per_unit();
+    let pixel_ratio = interface::view_px().1;
+    let mut bake = |key: (u8, [u32; 4]), shape: vh::Shape| {
+        let (w, h) = vh::pixels(&shape, scale);
+        (kept.entry(key).or_insert_with(|| images.add(vh::image(&shape, scale))).clone(), UVec2::new(w as u32, h as u32))
+    };
+    match part {
+        SharpPart::Drawing(d, offset) => Some(Vectored::Drawing(d.clone(), *offset, None)),
+        SharpPart::Backed(d, alpha) => Some(Vectored::Drawing(d.clone(), Vec2::ZERO, Some(*alpha))),
+        SharpPart::Ground => {
+            let size = Vec2::new(f(piece.rect.width), f(piece.rect.height));
+            let (image, px) = bake((0, [size.x.to_bits(), size.y.to_bits(), 0, scale.to_bits()]), vh::meter_ground(size, scale));
+            Some(Vectored::Picture(VectorPicture { image, px, origin: vh::VatsDecoration::origin(scale), scale, pixel_ratio }))
+        }
+        SharpPart::Ticks { full } => {
+            let Look::Picture { fit, .. } = &piece.look else { return None };
+            let (_, rect, size) = picture?;
+            let Placed::Repeat { width, height } = placed(*fit, rect.is_some(), (f64::from(size.x), f64::from(size.y))) else { return None };
+            if *size != Vec2::new(8.0, 32.0) {
+                return None;
+            }
+            let repeat = Vec2::new(f(width), f(height));
+            let (image, px) = bake((1, [full.to_bits(), repeat.x.to_bits(), repeat.y.to_bits(), scale.to_bits()]), vh::meter_ticks(*full, repeat, scale));
+            Some(Vectored::Cut(VectorPicture { image, px, origin: 0.0, scale, pixel_ratio }))
+        }
+    }
+}
+
+/// [`fill`] for a picture drawn in vector.
+fn fill_vector(s: &mut ChildSpawnerCommands, piece: &Piece, v: &Vectored, images: &mut Assets<Image>) -> (Option<Entity>, Option<Entity>) {
+    match piece.clip {
+        Some(c) => {
+            let mut wrapper = at(f(c.left), f(c.top), f(c.width), f(c.height));
+            wrapper.overflow = Overflow::clip();
+            let mut outer = None;
+            let id = s.spawn((wrapper, Pickable::IGNORE)).with_children(|w| outer = Some(spawn_vector(w, piece, v, images))).id();
+            (Some(id), outer)
+        }
+        None => (None, Some(spawn_vector(s, piece, v, images))),
+    }
+}
+
+/// A picture drawn in vector: its piece's box, not cut (the shape's glow reaches past it) but
+/// for [`Vectored::Cut`], moved and recoloured as a picture's is ([`change`], [`Ink`]), holding
+/// the shape's picture with its picture's top left on the box's (less the piece's crop), in the
+/// shape's own whole pixels (`crate::vector_hud::whole_pixel_size`'s reason), or the drawing
+/// (`crate::vector_menu::spawn`, its lines recoloured, its backing kept).
+fn spawn_vector(p: &mut ChildSpawnerCommands, piece: &Piece, v: &Vectored, images: &mut Assets<Image>) -> Entity {
+    let r = piece.rect;
+    let (dx, dy) = piece.clip.map_or((0.0, 0.0), |c| (c.left, c.top));
+    let [cr, cg, cb, ca] = piece.colour;
+    let colour = Color::srgba(cr, cg, cb, ca);
+    let mut outer = at(f(r.left - dx), f(r.top - dy), f(r.width), f(r.height));
+    let v = match v {
+        Vectored::Picture(v) => v,
+        Vectored::Cut(v) => {
+            outer.overflow = Overflow::clip();
+            v
+        }
+        Vectored::Drawing(d, offset, least) => {
+            let shade = crate::vector_menu::shade_at_least(least.unwrap_or(0.0));
+            return p
+                .spawn((outer, Pickable::IGNORE))
+                .with_children(|c| {
+                    let lines = crate::vector_menu::spawn_shaded(c, d, offset.x, offset.y, colour, shade, images);
+                    c.commands().entity(lines).insert(Ink::Drawn);
+                })
+                .id();
+        }
+    };
+    let (cx, cy) = piece_crop(piece);
+    let o = v.origin / v.scale;
+    let mut picture = at(f(-cx) - o, f(-cy) - o, v.px.x as f32 / v.scale, v.px.y as f32 / v.scale);
+    if v.pixel_ratio > 0.0 {
+        picture.width = Val::Px(v.px.x as f32 / v.pixel_ratio);
+        picture.height = Val::Px(v.px.y as f32 / v.pixel_ratio);
+    }
+    p.spawn((outer, Pickable::IGNORE))
+        .with_children(|c| {
+            c.spawn((picture, ImageNode { color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(v.image.clone()) }, Ink::Drawn, Pickable::IGNORE));
+        })
+        .id()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw(mut commands: Commands, script: Res<ScriptState>, mut view: View, mut kit: FontKit, (mut drawn, mut others): (Local<Drawn>, Local<MenusDrawn>), mut nodes: Nodes, mut blur: ResMut<super::menus::TileMenuBlur>, glyphs: Res<crate::pad::PadGlyphs>) {
     let scale = view.windows.single().map_or(1.0, |w| w.height() / 960.0);
@@ -1743,6 +2098,9 @@ pub(crate) fn draw(mut commands: Commands, script: Res<ScriptState>, mut view: V
     let container_on = view.container.as_ref().is_some_and(|c| c.menu.is_some());
     let barter_on = view.barter.as_ref().is_some_and(|b| b.menu().is_some());
     let inventory_on = view.inventory.as_ref().is_some_and(|i| i.ready.is_some());
+    // The prompt open over the Pip-Boy's ITEMS page, drawn from tiles or by hand: the Pip-Boy's
+    // ([`vector_decorations`]).
+    let prompt_over_pipboy = view.active.as_ref().and_then(|a| a.0.as_ref()).is_some_and(|m| m.mode == crate::menu::model::Mode::Inventory);
     let mut blur_now = super::menus::TileMenuBlur::default();
     for (name, on, z, drawn) in [
         (super::menus::MESSAGE_MENU, game.is_some_and(|g| super::menus::message_tiled(switch.message, g)), MESSAGE_Z, &mut others.message),
@@ -1813,18 +2171,33 @@ pub(crate) fn draw(mut commands: Commands, script: Res<ScriptState>, mut view: V
             // queue out for a view 960 units high, and in a lower one they run into each
             // other (seen at 150 %).
             let _units = interface::units_at(interface::menu_scale());
-            paint(&mut commands, drawn, pieces, Target::window(scale * interface::menu_scale(), z), Brightness::File, heading, ui, &mut kit, &mut nodes, &glyphs);
+            let target = Target::window(scale * interface::menu_scale(), z).sharp_letters(sharp_menu(name, crate::vector_font::sharp())).vector_pictures(vector_decorations(name, crate::vector_font::sharp(), false));
+            paint(&mut commands, drawn, pieces, target, Brightness::File, heading, ui, &mut kit, &mut nodes, &glyphs);
             continue;
         }
-        paint(&mut commands, drawn, pieces, Target::window(scale * interface::menu_scale(), z).in_frame(anchor).text_sized(text_scale), Brightness::File, heading, ui, &mut kit, &mut nodes, &glyphs);
+        let sharp = sharp_menu(name, crate::vector_font::sharp());
+        let vector = vector_decorations(name, crate::vector_font::sharp(), prompt_over_pipboy);
+        let target = Target::window(scale * interface::menu_scale(), z).in_frame(anchor).text_sized(text_scale).sharp_letters(sharp).vector_pictures(vector);
+        let mut pieces = pieces;
+        if vector {
+            // The prompt's pieces in the sharp design (`super::menus::sharp_prompt`).
+            drawn.prompt = ui.map_or_else(HashMap::new, |ui| super::menus::sharp_prompt(ui, &mut pieces));
+        }
+        paint(&mut commands, drawn, pieces, target, Brightness::File, heading, ui, &mut kit, &mut nodes, &glyphs);
     }
     *blur = blur_now;
     pipboy_pages(&mut commands, game, &mut view, &mut kit, (&mut others.stats, &mut others.inventory, &mut others.map), &mut nodes, heading, &glyphs);
     repair_page(&mut commands, game, &mut view, &mut kit, &mut others.repair_page, &mut nodes, heading, &glyphs);
     item_mod_page(&mut commands, game, &mut view, &mut kit, &mut others.item_mod, &mut nodes, heading, &glyphs);
-    // T11: the Mods page, the start menu's mod tiles over the pause menu.
+    // T11: the Mods page and active StartMenu Pause overlays over the pause menu.
+    let paused_now = view.paused.as_ref().is_some_and(|p| p.0);
     let mods_on = switch.start && view.paused.as_ref().zip(view.page.as_ref()).is_some_and(|(p, page)| crate::pause::mods_open(p, page));
-    mods_page(&mut commands, &script, mods_on, &mut kit, &mut others.start, &mut nodes, scale * interface::menu_scale(), heading, &glyphs);
+    let pause_overlay_on = switch.start
+        && paused_now
+        && view.page.as_deref() == Some(&crate::pause::Page::Main)
+        && script.rt.as_ref().is_some_and(|rt| super::mods::pause_overlay_active(&rt.game.ui_tree));
+    let start_z = super::mods::pause_overlay_z(script.rt.as_ref().map(|rt| &rt.game.ui_tree), mods_on);
+    mods_page(&mut commands, &script, mods_on || pause_overlay_on, start_z, &mut kit, &mut others.start, &mut nodes, scale * interface::menu_scale(), heading, &glyphs);
     // The HUD at the UI scale (#1631): its places are written for a view 960 / scale units
     // high (`fnv_game::ui_hud::write`), a unit `scale` times the size it is in the menus.
     let _hud = crate::interface::hud_units();
@@ -1956,7 +2329,7 @@ fn item_mod_page(commands: &mut Commands, game: Option<&fnv_game::Game<'_>>, vie
 /// archived file's), in interface units, at [`super::mods::MODS_Z`]; nothing while `on` is
 /// false.
 #[allow(clippy::too_many_arguments)]
-fn mods_page(commands: &mut Commands, script: &ScriptState, on: bool, kit: &mut FontKit, drawn: &mut Drawn, nodes: &mut Nodes, scale: f32, heading: f32, glyphs: &crate::pad::PadGlyphs) {
+fn mods_page(commands: &mut Commands, script: &ScriptState, on: bool, z: i32, kit: &mut FontKit, drawn: &mut Drawn, nodes: &mut Nodes, scale: f32, heading: f32, glyphs: &crate::pad::PadGlyphs) {
     let files = script.rt.as_ref().and_then(|rt| rt.game.ui_files.as_deref());
     let ui = script.rt.as_ref().filter(|rt| rt.game.ui_files.is_some()).map(|rt| &rt.game.ui_tree);
     let menu = ui.filter(|_| on).and_then(|ui| ui.menu(super::mods::START_MENU).map(|m| (ui, m)));
@@ -1990,7 +2363,7 @@ fn mods_page(commands: &mut Commands, script: &ScriptState, on: bool, kit: &mut 
         drawn.counts = counts;
     }
     // In the middle of the view, as the pause menu's page under it (`crate::pause`).
-    paint(commands, drawn, pieces, Target::window(scale, super::mods::MODS_Z).in_frame(interface::MIDDLE), Brightness::File, heading, ui, kit, nodes, glyphs);
+    paint(commands, drawn, pieces, Target::window(scale, z).in_frame(interface::MIDDLE), Brightness::File, heading, ui, kit, nodes, glyphs);
 }
 
 /// The fonts of `pieces`' texts that are not loaded (`loaded` says which are), each once:
@@ -2384,6 +2757,8 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
         let data = kit.data.as_deref();
         let pictures = drawn.pictures.get_or_insert_with(|| Pictures::load(data));
         let mut made = Vec::with_capacity(spawn.len());
+        // The pieces drawn in vector ([`Target::vector`]).
+        let mut vectors: HashMap<usize, Vectored> = HashMap::new();
         for &i in &spawn {
             let piece = &pieces[i];
             let picture = match &piece.look {
@@ -2395,6 +2770,14 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
                 },
                 _ => None,
             };
+            if target.vector {
+                // The prompt's pieces as `super::menus::sharp_prompt` set them, else the VATS
+                // screen's pictures.
+                let prompt = drawn.prompt.get(&piece.tile).and_then(|part| prompt_vector(piece, part, picture.as_ref(), &mut drawn.prompt_baked, &mut kit.images));
+                if let Some(v) = prompt.or_else(|| vats_vector(piece, picture.as_ref(), &mut drawn.vector, &mut kit.images).map(Vectored::Picture)) {
+                    vectors.insert(i, v);
+                }
+            }
             // A `tile` picture's repeats, baked into one image.
             let baked = match (&piece.look, &picture, data) {
                 // A runtime picture's texels are not read back: Bevy's tiles repeat it.
@@ -2478,10 +2861,34 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
             };
             made.push((i, picture, baked, strip, model));
         }
-        let ctx = Ctx { fonts: &kit.fonts, glyphs, scale, heading, text_scale:target.text_scale };
+        if target.sharp {
+            kit.ensure_sharp();
+        }
+        let ctx = Ctx { fonts: &kit.fonts, sharp: target.sharp, glyphs, scale, heading, text_scale: target.text_scale };
         for (i, picture, baked, strip, model) in made {
             let piece = &pieces[i];
             let key = keys[i];
+            // Drawn in vector: as below, with its shape in its picture's place.
+            if let Some(v) = vectors.remove(&i) {
+                match drawn.slots.get_mut(&key) {
+                    Some(slot) => {
+                        let mut nodes = (None, None);
+                        commands.entity(slot.node).despawn_related::<Children>().with_children(|s| nodes = fill_vector(s, piece, &v, &mut kit.images));
+                        (slot.wrapper, slot.outer) = nodes;
+                    }
+                    None => {
+                        let full = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
+                        let mut slot = None;
+                        commands.entity(root).with_children(|r| {
+                            let mut nodes = (None, None);
+                            let node = r.spawn((full, ZIndex(i as i32), Pickable::IGNORE)).with_children(|s| nodes = fill_vector(s, piece, &v, &mut kit.images)).id();
+                            slot = Some(Slot { node, order: i, wrapper: nodes.0, outer: nodes.1, hud_size: None, hud_size_shape: (0, 0) });
+                        });
+                        drawn.slots.extend(slot.map(|s| (key, s)));
+                    }
+                }
+                continue;
+            }
             match drawn.slots.get_mut(&key) {
                 Some(slot) => {
                     let mut nodes = (None, None);
@@ -2519,6 +2926,10 @@ mod hud_text_measure_tests;
 #[cfg(test)]
 #[path = "draw/mod_text_height_tests.rs"]
 mod mod_text_height_tests;
+
+#[cfg(test)]
+#[path = "draw/prompt_name_height_tests.rs"]
+mod prompt_name_height_tests;
 
 /// A piece in its slot, in a clip wrapper when it has a clip: the wrapper and the piece's
 /// own outer node.
@@ -2774,6 +3185,32 @@ mod tests {
         assert!((drawn[0].colour[3] - (40.0f32 / 255.0).powf(2.2)).abs() < 1e-6, "the hand-built fill's curve");
     }
 
+    /// The head's file is also a HUD message's default icon and the reputation face: only a
+    /// map marker's picture of it is cropped to the face.
+    #[test]
+    fn only_a_map_markers_head_picture_is_cropped() {
+        assert!(is_map_head(true, crate::coop_mates::HEAD) && !is_map_head(false, crate::coop_mates::HEAD));
+        assert!(!is_map_head(true, r"interface\icons\world map\icon_map_vault.dds"));
+        let (mut ui, src) = hud();
+        let menu = ui.menu(HUD_MENU).unwrap();
+        ui.add_code_tile_from_template(&src, "HUDMainMenu/Piece", "row", None).unwrap();
+        let head = crate::coop_mates::HEAD;
+        assert!(ui.inject_text(
+            &src,
+            "HUDMainMenu/Piece",
+            &format!(
+                r#"<rect name="Mod"><x>5</x><y>6</y><width>50</width><height>20</height>
+                    <image name="MapMarker"><filename>{head}</filename><width>24</width><height>24</height></image>
+                    <image name="MessageIcon"><filename>{head}</filename><width>24</width><height>24</height></image></rect>"#
+            )
+        ));
+        ui.update();
+        let (drawn, _) = pieces(&ui, menu, &plain, Select::Mods { vanilla: None, by_locus: false }, false);
+        let by = |name: &str| drawn.iter().find(|p| ui.tile(p.tile).name == name).unwrap_or_else(|| panic!("{name} drawn"));
+        assert!(by("MapMarker").head, "a map head is cropped");
+        assert!(!by("MessageIcon").head, "a HUD message with the default icon is not");
+    }
+
     #[test]
     fn only_the_mods_tiles_draw_and_code_copies_never() {
         let (mut ui, src) = hud();
@@ -2801,15 +3238,23 @@ mod tests {
         let hud = interface::hud_rgb().map(|c| f32::from(c) / 255.0);
         assert_eq!(drawn[1].look, Look::Picture { name: "solid.dds".into(), source: Source::Shared, fit: Fit::Stretch });
         assert_eq!(drawn[1].colour[..3], hud);
-        assert_eq!(drawn[2].look, Look::Text { string: "abc".into(), font: 1, wrap: None, alignment: Alignment::Right });
+        assert_eq!(drawn[2].look, Look::Text { string: "abc".into(), font: 1, wrap: None, alignment: Alignment::Right, scale: 1.0 });
         assert_eq!(drawn[2].rect, TileRect { left: 75.0, top: 56.0, width: 30.0, height: 20.0 });
-        assert_eq!(drawn[2].colour, [0.0, 0.0, 0.0, 128.0 / 255.0]);
-        // The HUD hidden hides them; a zero alpha too.
+        // A parent `<rect>`'s `alpha` is not passed to its children in `HUDMainMenu`
+        // (menu-xml.md §3.1.1), so `Words` keeps its own full alpha while `Mod` uses 128/255.
+        assert_eq!(drawn[2].colour, [0.0, 0.0, 0.0, 1.0]);
+        // The HUD hidden hides them; a zero alpha on `Mod` hides only `Mod`'s own box, while
+        // `visible = 0` on `Mod` hides the whole subtree.
         let hidden = ui.find_tile("HUDMainMenu").unwrap();
         ui.set_trait(hidden, "visible", Value::Num(0.0));
         assert_eq!(pieces(&ui, menu, &plain, Select::Mods { vanilla: None, by_locus: false }, false).1, 0);
         ui.set_trait(hidden, "visible", Value::Num(1.0));
         ui.set_float("HUDMainMenu/Piece/Mod/alpha", 0.0);
+        let (after_alpha0, _) = pieces(&ui, menu, &plain, Select::Mods { vanilla: None, by_locus: false }, false);
+        let after_names: Vec<_> = after_alpha0.iter().map(|p| ui.tile(p.tile).name.as_str()).collect();
+        assert_eq!(after_names, ["Pic", "Words"]);
+        let mod_tile = ui.find_tile("HUDMainMenu/Piece/Mod").unwrap();
+        ui.set_trait(mod_tile, "visible", Value::Num(0.0));
         assert_eq!(pieces(&ui, menu, &plain, Select::Mods { vanilla: None, by_locus: false }, false).1, 0);
     }
 
@@ -2846,9 +3291,9 @@ mod tests {
         assert_eq!(drawn["HUDMainMenu/Omitted/Prompt"], (200.0, 100.0));
         assert_eq!(drawn["HUDMainMenu/Outer/Inner/Prompt"], (130.0, 70.0));
 
+        // The mods' tiles stand at the same places with the whole menu drawn.
         let whole = positions(Select::Whole { kept: &[], strip: None });
-        assert_eq!(whole["HUDMainMenu/False/Prompt"], (200.0, 100.0));
-        assert_eq!(whole["HUDMainMenu/Outer/Inner/Prompt"], (230.0, 120.0));
+        assert_eq!(whole, drawn);
     }
 
     #[test]
@@ -2870,7 +3315,29 @@ mod tests {
         assert_eq!(names, ["Back", "Clip", "Zero", "Front"]);
         assert_eq!(drawn[3].clip, Some(TileRect { left: 0.0, top: 0.0, width: 40.0, height: 40.0 }));
         assert_eq!(drawn[1].clip, None);
-        assert_eq!(drawn[2].look, Look::Text { string: "x".into(), font: 1, wrap: None, alignment: Alignment::Left });
+        assert_eq!(drawn[2].look, Look::Text { string: "x".into(), font: 1, wrap: None, alignment: Alignment::Left, scale: 1.0 });
+    }
+
+    #[test]
+    fn piece_lines_returns_empty_for_non_positive_or_non_finite_scale() {
+        let (ui, _) = hud();
+        let tile = ui.menu(HUD_MENU).unwrap();
+        let font = crate::interface::plain_font(20.0, 10.0);
+        for bad_scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let piece = Piece {
+                tile,
+                look: Look::Text { string: "abc".into(), font: 1, wrap: None, alignment: Alignment::Left, scale: bad_scale },
+                rect: TileRect { left: 0.0, top: 0.0, width: 100.0, height: 20.0 },
+                clip: None,
+                colour: [1.0; 4],
+                depth: 0.0,
+                tex: None,
+                turn: None,
+                crop: None,
+                head: false,
+            };
+            assert!(piece_lines(&piece, &font).is_empty(), "scale={bad_scale}");
+        }
     }
 
     #[test]
@@ -3380,6 +3847,7 @@ mod tests {
             tex: None,
             turn: None,
             crop: None,
+            head: false,
         };
         let mut dimmer = model.clone();
         dimmer.colour[3] = 0.5;
@@ -3431,11 +3899,11 @@ mod tests {
         assert_eq!(of("Word").turn, None, "texts are not turned");
         assert_eq!(of("Still").turn, None);
         assert_eq!(turned(of("Still")), UiTransform::IDENTITY);
-        // About its top left a quarter: moved by the shift the layout works out.
+        // About its top left a quarter (+pi/2 CCW): moved by the shift the layout works out.
         let mut corner = arrow.clone();
         corner.turn = Some(layout::Turn { angle: std::f64::consts::FRAC_PI_2, pivot: (0.0, 0.0) });
         let (x, y) = corner.turn.unwrap().shift(20.0, 30.0);
-        assert!((x - -25.0).abs() < 1e-9 && (y - -5.0).abs() < 1e-9, "({x}, {y})");
+        assert!((x - 5.0).abs() < 1e-9 && (y - -25.0).abs() < 1e-9, "({x}, {y})");
         assert_eq!(turned(&corner).translation, Val2::new(u(f(x)), u(f(y))));
         // Turned further, same look and size: in place.
         assert_eq!(change(arrow, &corner), Change::InPlace);
@@ -3785,6 +4253,200 @@ mod tests {
     }
 
     #[test]
+    fn the_quantity_prompt_is_painted_again_in_the_sharp_letters() {
+        // A flip of the Menu Font row is another target: every piece painted again.
+        let plain = Target::window(1.0, 5).in_frame(Vec2::new(0.5, 0.5));
+        let sharp = plain.sharp_letters(true);
+        assert!(plain != sharp && plain.same_root(&sharp), "the same root, the pieces again");
+        // Its texts take the sharp face once made, the game's until then and when off.
+        let raster = interface::Face { font: plain_font(36.0, 17.0), image: None, vector: None };
+        let mut fonts = TileFonts::default();
+        fonts.faces.insert(7, raster.clone());
+        assert!(fonts.text_face(7, true).is_some_and(|f| f.vector.is_none()), "not made yet: the game's");
+        let m = crate::vector_font::metrics().unwrap();
+        fonts.sharp.insert(7, crate::vector_font::face(m, crate::vector_font::FONT_HANDLE, 31.0, crate::vector_font::REGULAR, 36.0));
+        assert!(fonts.text_face(7, true).is_some_and(|f| f.vector.is_some()));
+        assert!(fonts.text_face(7, false).is_some_and(|f| f.vector.is_none()));
+        assert!(fonts.text_face(6, true).is_none());
+    }
+
+    #[test]
+    fn the_vats_screen_and_the_prompt_follow_the_menu_font_row() {
+        use super::super::{dialog_menu, inventory_menu, map_menu, menus, stats_menu, vats_menu};
+        for name in [vats_menu::VATS_MENU, menus::QUANTITY_MENU] {
+            assert!(sharp_menu(name, true), "{name} in the sharp font while the row says Sharp");
+            assert!(!sharp_menu(name, false), "{name} in the game's font while it says Original");
+        }
+        // Not opted in: the Pip-Boy's pages (in-world screens) and the menus not asked for.
+        for name in [stats_menu::STATS_MENU, inventory_menu::INVENTORY_MENU, map_menu::MAP_MENU, menus::MESSAGE_MENU, dialog_menu::DIALOG_MENU, HUD_MENU] {
+            assert!(!sharp_menu(name, true), "{name} keeps the game's font");
+        }
+        // A right-aligned text (the key hints' button words) drawn in the sharp face still
+        // ends on its box's right edge, a centred one (a part's name) on its middle.
+        let m = crate::vector_font::metrics().unwrap();
+        let sharp = crate::vector_font::face(m, crate::vector_font::FONT_HANDLE, 31.0, crate::vector_font::REGULAR, 36.0);
+        let raster = plain_font(36.0, 17.0);
+        let box_width = f64::from(raster.lines("Return", None)[0].width);
+        let right = text_lines(&sharp.font, 7, "Return", None, Alignment::Right, box_width);
+        assert!((right[0].1 + right[0].0.width - box_width as f32).abs() < 1e-3);
+        let centre = text_lines(&sharp.font, 7, "Torso", None, Alignment::Center, 100.0);
+        assert!((centre[0].1 * 2.0 + centre[0].0.width - 100.0).abs() < 1e-3);
+    }
+
+    /// While the row says Sharp the VATS screen, and only it, draws its decoration pictures
+    /// in vector, each where the file draws its picture (at its texels' size, unturned); a
+    /// flip is another target, so every piece is painted again; Original keeps the pictures.
+    #[test]
+    fn the_vats_screens_decorations_are_drawn_in_vector_while_sharp() {
+        use super::super::{menus, vats_menu};
+        use crate::vector_hud::VatsDecoration;
+        assert!(vector_decorations(vats_menu::VATS_MENU, true, false) && !vector_decorations(vats_menu::VATS_MENU, false, false));
+        for name in [menus::MESSAGE_MENU, HUD_MENU] {
+            assert!(!vector_decorations(name, true, false), "{name} keeps its pictures");
+        }
+        let plain = Target::window(1.0, 5);
+        assert!(!plain.vector && !Target::image(Entity::PLACEHOLDER, Vec2::ONE, 1.0, 1).vector);
+        let vector = plain.vector_pictures(true);
+        assert!(plain != vector && plain.same_root(&vector), "the same root, the pieces again");
+        let piece = |name: &str, fit: Fit| Piece {
+            head: false,
+            tile: Ui::new().screen(),
+            look: Look::Picture { name: name.into(), source: Source::Own, fit },
+            rect: TileRect { left: 30.0, top: 203.0, width: 86.0, height: 134.0 },
+            clip: None,
+            colour: [1.0, 0.7, 0.3, 1.0],
+            depth: 0.0,
+            tex: None,
+            turn: None,
+            crop: None,
+        };
+        let mut images = Assets::<Image>::default();
+        let mut kept = HashMap::new();
+        let read = |size: Vec2| Some((Handle::<Image>::default(), None, size));
+        let arrow = piece(" Interface\\Barter\\barter_arrow_sell.dds ", Fit::Natural);
+        let v = vats_vector(&arrow, read(Vec2::new(128.0, 256.0)).as_ref(), &mut kept, &mut images).expect("the arrow in vector");
+        let scale = crate::vector_menu::px_per_unit();
+        let (w, h) = crate::vector_hud::pixels(&VatsDecoration::Arrow { right: false, hover: false }.shape_at(scale), scale);
+        assert_eq!((v.px, v.origin), (UVec2::new(w as u32, h as u32), VatsDecoration::origin(scale)));
+        // Baked once for its scale.
+        let again = vats_vector(&arrow, read(Vec2::new(128.0, 256.0)).as_ref(), &mut kept, &mut images).unwrap();
+        assert_eq!((again.image, kept.len()), (v.image, 1));
+        // Not: a picture not read, of another size (a mod's), stretched, turned, or another.
+        assert!(vats_vector(&arrow, None, &mut kept, &mut images).is_none());
+        assert!(vats_vector(&arrow, read(Vec2::new(256.0, 256.0)).as_ref(), &mut kept, &mut images).is_none());
+        assert!(vats_vector(&piece("Interface\\Barter\\barter_arrow_sell.dds", Fit::Stretch), read(Vec2::new(128.0, 256.0)).as_ref(), &mut kept, &mut images).is_none());
+        let turned = Piece { turn: Some(layout::Turn { angle: 0.5, pivot: (0.0, 0.0) }), ..arrow.clone() };
+        assert!(vats_vector(&turned, read(Vec2::new(128.0, 256.0)).as_ref(), &mut kept, &mut images).is_none());
+        assert!(vats_vector(&piece("Interface\\VATS\\vats_right_divider_shadow.dds", Fit::Natural), read(Vec2::new(256.0, 128.0)).as_ref(), &mut kept, &mut images).is_none());
+        assert!(vats_vector(&piece("Interface\\VATS\\vats_right_divider.dds", Fit::Natural), read(Vec2::new(256.0, 128.0)).as_ref(), &mut kept, &mut images).is_some());
+    }
+
+    /// While the row says Sharp the "How many?" prompt draws its decorations in vector too, but
+    /// not over the Pip-Boy's ITEMS page (the Pip-Boy's), and Original keeps its pictures
+    /// [design: "transfer how many box still uses old box design in
+    /// Sharp"]. Its meter's ground and ticks are baked once a scale, the ticks only over the
+    /// picture they were measured on, repeated as the file repeats it.
+    #[test]
+    fn the_prompts_decorations_are_drawn_in_vector_while_sharp_but_over_the_pipboy() {
+        use super::super::menus::{self, SharpPart};
+        use super::super::{inventory_menu, map_menu, stats_menu};
+        assert!(vector_decorations(menus::QUANTITY_MENU, true, false));
+        assert!(!vector_decorations(menus::QUANTITY_MENU, true, true), "over the ITEMS page: the Pip-Boy's");
+        assert!(!vector_decorations(menus::QUANTITY_MENU, false, false), "Original keeps the pictures");
+        for name in [stats_menu::STATS_MENU, inventory_menu::INVENTORY_MENU, map_menu::MAP_MENU] {
+            assert!(!vector_decorations(name, true, false), "{name}");
+        }
+        let piece = |name: &str, fit: Fit, width: f64| Piece {
+            head: false,
+            tile: Ui::new().screen(),
+            look: Look::Picture { name: name.into(), source: Source::Own, fit },
+            rect: TileRect { left: 441.5, top: 452.0, width, height: 24.0 },
+            clip: None,
+            colour: [1.0, 0.7, 0.3, 0.25],
+            depth: 0.0,
+            tex: None,
+            turn: None,
+            crop: None,
+        };
+        let mut images = Assets::<Image>::default();
+        let mut kept = HashMap::new();
+        let read = |size: Vec2| Some((Handle::<Image>::default(), None, size));
+        let scale = crate::vector_menu::px_per_unit();
+        let ground = piece("solid.dds", Fit::Stretch, 391.0);
+        let Some(Vectored::Picture(g)) = prompt_vector(&ground, &SharpPart::Ground, None, &mut kept, &mut images) else { panic!("the ground in vector") };
+        let shape = crate::vector_hud::meter_ground(Vec2::new(391.0, 24.0), scale);
+        let (w, h) = crate::vector_hud::pixels(&shape, scale);
+        assert_eq!((g.px, g.origin), (UVec2::new(w as u32, h as u32), crate::vector_hud::VatsDecoration::origin(scale)));
+        let ticks = piece("Interface\\HUD\\hud_tick_mark.dds", Fit::Tiled(100.0), 195.5);
+        let part = SharpPart::Ticks { full: 391.0 };
+        let Some(Vectored::Cut(t)) = prompt_vector(&ticks, &part, read(Vec2::new(8.0, 32.0)).as_ref(), &mut kept, &mut images) else { panic!("the ticks in vector") };
+        let (w, _) = crate::vector_hud::pixels(&crate::vector_hud::meter_ticks(391.0, Vec2::new(8.0, 32.0), scale), scale);
+        assert_eq!((t.px.x, t.origin), (w as u32, 0.0), "over the whole meter, cut to the box");
+        // Baked once: a fuller meter takes the same picture.
+        let fuller = piece("Interface\\HUD\\hud_tick_mark.dds", Fit::Tiled(100.0), 300.0);
+        let Some(Vectored::Cut(again)) = prompt_vector(&fuller, &part, read(Vec2::new(8.0, 32.0)).as_ref(), &mut kept, &mut images) else { panic!() };
+        assert_eq!((again.image, kept.len()), (t.image, 2));
+        // Not: the picture not read, of another size (a mod's), or stretched.
+        assert!(prompt_vector(&ticks, &part, None, &mut kept, &mut images).is_none());
+        assert!(prompt_vector(&ticks, &part, read(Vec2::new(16.0, 32.0)).as_ref(), &mut kept, &mut images).is_none());
+        let stretched = piece("Interface\\HUD\\hud_tick_mark.dds", Fit::Stretch, 195.5);
+        assert!(prompt_vector(&stretched, &part, read(Vec2::new(8.0, 32.0)).as_ref(), &mut kept, &mut images).is_none());
+    }
+
+    #[derive(Resource)]
+    struct PaintedPrompt(Ui, TileId, bool);
+
+    /// The prompt painted as `super::draw` paints it, in the sharp design when the resource says.
+    fn paint_prompt(mut commands: Commands, painted: Res<PaintedPrompt>, mut kit: FontKit, mut nodes: Nodes, glyphs: Res<crate::pad::PadGlyphs>, mut drawn: Local<Drawn>) {
+        let (mut set, _) = pieces(&painted.0, painted.1, &plain, Select::Whole { kept: &[], strip: None }, true);
+        // The pictures alone: no font is read here.
+        set.retain(|p| !matches!(p.look, Look::Text { .. }));
+        let vector = painted.2;
+        if vector {
+            drawn.prompt = super::super::menus::sharp_prompt(&painted.0, &mut set);
+        }
+        let target = Target::window(1.0, 1).sharp_letters(vector).vector_pictures(vector);
+        paint(&mut commands, &mut drawn, set, target, Brightness::File, 0.0, Some(&painted.0), &mut kit, &mut nodes, &glyphs);
+    }
+
+    /// Through the real painting: while Sharp the prompt's frame (its lines in the piece's
+    /// colour, recoloured in place, over its backing in the boxes' shade), arrows, Ok's box and
+    /// meter ground are drawn in vector; Original draws none of them. (The tick picture is not
+    /// read without the game's files, so the ticks keep the picture path here.)
+    #[test]
+    fn the_prompt_is_painted_in_the_sharp_design() {
+        let src = MemSource::default().with("q.xml", super::super::menus::SHARP_PROMPT_TEST_LAYOUT);
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&src, "q.xml").unwrap();
+        ui.update();
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<TileFonts>()
+            .init_resource::<crate::pad::PadGlyphs>()
+            .init_resource::<super::super::runtime_images::RuntimeImages>()
+            .insert_resource(ScriptState::over_no_plugins())
+            .insert_resource(PaintedPrompt(ui, menu, true))
+            .add_systems(Update, paint_prompt);
+        let images = |app: &mut App| -> (Vec<Color>, Vec<Color>) {
+            let world = app.world_mut();
+            let all: Vec<(Option<Ink>, Color)> = world.query::<(Option<&Ink>, &ImageNode)>().iter(world).map(|(ink, i)| (ink.copied(), i.color)).collect();
+            (all.iter().filter(|a| a.0 == Some(Ink::Drawn)).map(|a| a.1).collect(), all.iter().filter(|a| a.0.is_none()).map(|a| a.1).collect())
+        };
+        app.update();
+        let (lines, backings) = images(&mut app);
+        assert_eq!(lines.len(), 5, "the frame, two arrows, Ok's box and the ground: {lines:?}");
+        assert_eq!(backings.len(), 1, "the frame's backing alone: {backings:?}");
+        let shade = backings[0].to_srgba();
+        assert!(shade.red == 0.0 && shade.green == 0.0 && shade.blue == 0.0, "black at the boxes' shade: {shade:?}");
+        // As dark as the file's background (the layout's 237) or the Box Background row's.
+        assert!(shade.alpha >= 237.0 / 255.0 - 1e-6 && shade.alpha >= crate::interface::box_backing(), "{shade:?}");
+        app.world_mut().resource_mut::<PaintedPrompt>().2 = false;
+        app.update();
+        let (lines, backings) = images(&mut app);
+        assert!(lines.is_empty() && backings.is_empty(), "Original: the game's pictures only (none read here): {lines:?} {backings:?}");
+    }
+
+    #[test]
     fn text_base_for_preserves_vanilla_and_computes_extended_ascent_baseline() {
         use crate::interface::font_tex_tests::synthetic_fnt_sized;
         let big = Font::parse(&synthetic_fnt_sized("mapmo_hud_caps_font", 76.7, 24.0, 58.0)).unwrap();
@@ -3983,6 +4645,120 @@ mod tests {
         assert_eq!(face_slot_path(21, Some(&extra)), "textures\\fonts\\mapmo_hud_caps_font.fnt");
         assert_eq!(face_slot_path(42, Some(&extra)), interface::FONT_FILES[0]);
         assert_eq!(face_slot_path(21, None), interface::FONT_FILES[0]);
+    }
+
+    #[test]
+    fn start_menu_overlay_dynamic_template_entries_draw() {
+        let mut ui = Ui::new();
+        let src = MemSource::default().with(
+            r"menus\options\start_menu.xml",
+            r#"<menu name="StartMenu">
+                <_Overlay+Visible>1</_Overlay+Visible>
+                <_Overlay+Font>3</_Overlay+Font>
+                <_Overlay+Systemcolor>1</_Overlay+Systemcolor>
+                <rect name="NOGLOW_BRANCH"><systemcolor>1</systemcolor></rect>
+                <rect name="CustomOverlay">
+                    <visible><copy src="io()" trait="_Overlay+Visible"/></visible>
+                    <locus>1</locus><x>100</x><y>100</y>
+                    <hotrect name="WindowEntry">
+                        <visible>1</visible><x>5</x><y>60</y><width>260</width><height>400</height>
+                        <locus>1</locus><clipwindow>1</clipwindow>
+                    </hotrect>
+                </rect>
+                <template name="OverlayListTemplate">
+                    <rect name="OverlayListTemplate">
+                        <visible>1</visible><alpha>255</alpha><y>-9</y><locus>1</locus>
+                    </rect>
+                </template>
+                <template name="OverlayCategoryTemplate">
+                    <hotrect name="OverlayCategoryTemplate">
+                        <_index>0</_index><_entries>0</_entries><_expanded>0</_expanded><_string>Topic</_string>
+                        <_height><copy src="me()" trait="_entries"/><mul>36</mul><mul src="me()" trait="_expanded"/><add>36</add></_height>
+                        <visible>1</visible><locus>1</locus><alpha>0</alpha><clips>1</clips><target>1</target>
+                        <x>10</x>
+                        <y><copy src="sibling(Entry)" trait="y"/><add src="sibling(Entry)" trait="_height"/><max>0</max></y>
+                        <width><copy src="child(Title)" trait="x"/><add src="child(Title)" trait="width"/></width>
+                        <height>36</height>
+                        <image name="Arrow"><visible>1</visible><alpha>255</alpha><x>0</x><y>8</y><width>20</width><height>20</height><filename>Interface\Shared\Arrow.dds</filename></image>
+                        <text name="Title"><visible>1</visible><x>25</x><y>11</y><font><copy src="io()" trait="_Overlay+Font"/></font><string><copy src="parent()" trait="_string"/></string></text>
+                    </hotrect>
+                </template>
+            </menu>"#,
+        );
+        let menu = ui.load_menu(&src, r"menus\options\start_menu.xml").unwrap();
+        ui.add_from_template(&src, "StartMenu/CustomOverlay/WindowEntry", "OverlayListTemplate", Some("ListBox")).unwrap();
+        for (i, cat) in ["Gameplay", "Combat", "Controls"].iter().enumerate() {
+            ui.add_from_template(&src, "StartMenu/CustomOverlay/WindowEntry/ListBox", "OverlayCategoryTemplate", Some("Entry")).unwrap();
+            let e = ui.find_tile("StartMenu/CustomOverlay/WindowEntry/ListBox/Entry:0").unwrap();
+            ui.set_trait(e, "_index", Value::Num(i as f64));
+            ui.set_trait(e, "_string", Value::Str((*cat).to_string()));
+        }
+        ui.update();
+        let measure = |_: f64, s: &str, _: Option<f64>| (s.len() as f64 * 10.0, 20.0);
+        let resolve = |f: f64| f as u8;
+        let (pieces, _) = pieces_with_fonts(&ui, menu, &measure, &resolve, Select::Mods { vanilla: None, by_locus: true }, true);
+        let texts: Vec<&str> = pieces.iter().filter_map(|p| match &p.look {
+            Look::Text { string, .. } => Some(string.as_str()),
+            _ => None,
+        }).collect();
+        let arrows = pieces.iter().filter(|p| matches!(&p.look, Look::Picture { name, .. } if name.contains("Arrow.dds"))).count();
+        assert_eq!(texts.len(), 3, "expected 3 category titles, got {texts:?} (pieces={})", pieces.len());
+        assert_eq!(arrows, 3, "expected 3 category arrows, got {arrows}");
+    }
+
+    #[test]
+    fn hairline_pictures_preserve_at_least_one_pixel_so_half_pixel_corners_do_not_collapse() {
+        // A 0.8889-unit (`960/1080`) hairline divider at `left = 917.5` on a `1.0`-scale
+        // canvas collapses to 0 px under unguarded Taffy rounding
+        // (`round(917.5) == round(918.389) == 918`).
+        let w = painted_extent(960.0 / 1080.0, 1.0);
+        assert!((w - 1.0).abs() < 1e-9);
+        assert_eq!((917.5_f64 + w).round() - 917.5_f64.round(), 1.0);
+        // Zero-length (`0.0`) segments remain 0, and `2.0`-unit normal borders are unchanged.
+        assert_eq!(painted_extent(0.0, 1.0), 0.0);
+        assert_eq!(painted_extent(2.0, 1.0), 2.0);
+        // At 1080p desktop scale (1.125 px/unit), 960/1080 is already 1.0 px.
+        assert!((painted_extent(960.0 / 1080.0, 1.125) - (960.0 / 1080.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn explicit_alpha_leaf_hotrect_paints_linear_fill_while_vanilla_hotrect_stays_unpainted() {
+        let xml = r#"<menu name="BarterMenu">
+            <rect name="PanelBackground">
+                <locus>1</locus><x>100</x><y>80</y><width>400</width><height>300</height><alpha>255</alpha>
+                <hotrect name="Background">
+                    <x>0</x><y>0</y><width>400</width><height>300</height>
+                    <alpha><copy src="parent" trait="alpha"/><div>2</div></alpha>
+                    <brightness>0</brightness>
+                </hotrect>
+                <hotrect name="RgbProbeLeaf">
+                    <x>10</x><y>10</y><width>120</width><height>40</height>
+                    <red>255</red><green>0</green><blue>255</blue><alpha>255</alpha>
+                </hotrect>
+                <hotrect name="VanillaHighlight">
+                    <x>0</x><y>0</y><width>400</width><height>300</height>
+                    <alpha>255</alpha>
+                </hotrect>
+                <hotrect name="OmittedAlpha">
+                    <x>0</x><y>0</y><width>400</width><height>300</height>
+                </hotrect>
+            </rect>
+        </menu>"#;
+        let src = MemSource::default().with("barter.xml", xml);
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&src, "barter.xml").unwrap();
+        ui.update();
+        let measure = |_: f64, _: &str, _: Option<f64>| (0.0, 0.0);
+        let drawn = pieces(&ui, menu, &measure, Select::Whole { kept: &[], strip: None }, true).0;
+        let bg = drawn.iter().find(|p| ui.tile(p.tile).name == "Background").expect("Background fill box");
+        assert_eq!(bg.look, Look::Box);
+        assert!((bg.colour[3] - 0.5).abs() < 1e-4, "linear alpha matches adjacent borders: {}", bg.colour[3]);
+        assert_eq!(bg.colour[..3], [0.0, 0.0, 0.0], "darkened by brightness 0");
+        let probe = drawn.iter().find(|p| ui.tile(p.tile).name == "RgbProbeLeaf").expect("RgbProbeLeaf fill box");
+        assert_eq!(probe.look, Look::Box);
+        assert_eq!(probe.colour, [1.0, 0.0, 1.0, 1.0], "explicit-RGB leaf hotrect paints solid magenta");
+        assert!(drawn.iter().all(|p| ui.tile(p.tile).name != "VanillaHighlight"), "unmarked vanilla hotrect stays unpainted");
+        assert!(drawn.iter().all(|p| ui.tile(p.tile).name != "OmittedAlpha"), "omitted-alpha hotrect stays unpainted");
     }
 
 }
