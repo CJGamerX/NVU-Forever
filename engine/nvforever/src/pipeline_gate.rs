@@ -116,6 +116,13 @@ impl PipelineGate {
     pub fn list_busy(&self) {
         self.0.list_next.store(true, Relaxed);
     }
+
+    /// Tests: publish `busy` as a render frame's count would, and count that frame.
+    #[cfg(test)]
+    pub(crate) fn set_busy_for_test(&self, busy: u32) {
+        self.0.busy.store(busy, Relaxed);
+        self.0.frames.fetch_add(1, Release);
+    }
 }
 
 pub struct PipelineGatePlugin;
