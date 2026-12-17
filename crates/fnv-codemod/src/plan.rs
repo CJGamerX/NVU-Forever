@@ -10,7 +10,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const DATA_MODS: &str = "NVForever/CodeMods";
+/// Where code mods installed as game files lie under `Data`.
+pub const DATA_MODS: &str = "NVForever/CodeMods";
 pub const DEFAULT_VISUAL_BUDGET_MS: f64 = 2.0;
 
 #[derive(Debug)]

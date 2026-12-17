@@ -3130,6 +3130,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         // actors and scripts are ready (nvf_play::loading::StartCover).
         app.insert_resource(nvf_play::loading::StartCover);
     }
+    // One value for every start-up question "is this developer mode" (#8186).
+    let dev_cfg = codemod_devtools::CodemodDevToolsConfig::from_args_and_env(
+        args.codemod_dev,
+        args.codemod_dev_open,
+    );
     if let Some(data) = play {
         // Travel reloads cells before streaming runs again; the play systems run in
         // nvf-play's own sets.
@@ -3144,7 +3149,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         if benchmarking {
             app.insert_resource(nvf_play::BenchmarkRun);
         } else {
-            install_code_mods(&mut app, &args, fnv_install::EngineHome::user);
+            install_code_mods(&mut app, &args, &dev_cfg, fnv_install::EngineHome::user);
         }
         app.add_plugins(nvf_play::PlayPlugin(data))
             .init_resource::<world::ZeroEspClimateBackup>()
@@ -3610,10 +3615,6 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_plugins(tool_panel::ToolPanelPlugin);
         // The visual preset editor (#5831) on that panel; closed until its binding.
         app.add_plugins(preset_editor::PresetEditorPlugin);
-        let dev_cfg = codemod_devtools::CodemodDevToolsConfig::from_args_and_env(
-            args.codemod_dev,
-            args.codemod_dev_open,
-        );
         register_codemod_devtools(&mut app, dev_cfg);
     }
 
@@ -3861,15 +3862,19 @@ fn start_from_save(name: &str, opened: &world::OpenedPlugins, args: &mut Args, s
 fn install_code_mods(
     app: &mut App,
     args: &Args,
+    dev: &codemod_devtools::CodemodDevToolsConfig,
     home: impl FnOnce() -> Option<fnv_install::EngineHome>,
 ) {
     if args.no_codemods {
         return;
     }
     let vfs = app.world().resource::<GameData>().vfs.clone();
-    if let Some(mut launch) = nvf_play::codemods::Launch::discover(
-        home().as_ref(), vfs, &args.plugins, args.codemod.as_deref(),
-    ) {
+    let discover = if dev.dev_mode {
+        nvf_play::codemods::Launch::discover_for_development
+    } else {
+        nvf_play::codemods::Launch::discover
+    };
+    if let Some(mut launch) = discover(home().as_ref(), vfs, &args.plugins, args.codemod.as_deref()) {
         let bridge = app
             .world()
             .get_resource::<nvf_play::codemod_p2a::Phase2aBridge>()
@@ -3972,6 +3977,8 @@ fn install_code_mods(
             .get_resource::<nvf_play::codemod_p3g::Phase3gBridge>()
             .cloned()
             .unwrap_or_default();
+        // Before the visual plan is asked: developer mode keeps its adapter ready.
+        bridge3g.set_dev_mode(dev.dev_mode);
         if let Some(b2b) = app.world().get_resource::<nvf_play::codemod_p2b::Phase2bBridge>() {
             b2b.set_phase3g_bridge(bridge3g.clone());
         }

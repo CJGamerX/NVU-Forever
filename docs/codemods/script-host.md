@@ -77,7 +77,9 @@ Under APIs 0.3 and 0.3.1, Luau exposes `coop_net`, `world_builder`, `render_fx`,
 callbacks `on_event_v03(kind, data)` and `on_interop_call(caller, fn_name, payload)`.
 Launch with `--codemod-dev` for live hot-reload. Press `F8` when it is unbound in
 Controls to open DevTools and use the sandboxed
-Luau REPL; see the [API 0.3 authoring guide](api-0.3.md).
+Luau REPL. After installing, updating or switching a mod outside the game, press
+**Refresh code mods** there (or your refresh key); see the
+[API 0.3 authoring guide](api-0.3.md).
 
 ## Host bindings and permissions
 

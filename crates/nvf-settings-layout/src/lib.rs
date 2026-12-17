@@ -53,6 +53,11 @@ pub struct Section {
 
 /// The tabs, in the order the page lists them [design: #1953; the overhaul].
 pub const TAB_ORDER: [&str; 9] = ["Gameplay", "Display", "Audio", "Controls", "Graphics", NVF_FEATURES_TAB, TWEAKS_TAB, "Debug", "Code Mods"];
+/// Code-mod developer mode's rows of `codemods.ini`, section `[CodeMods]`, written by the
+/// launcher and read by the game (#8186). Their `_` keeps them apart from mod IDs, which
+/// are `[a-z0-9-]` [design].
+pub mod codemod_dev;
+
 /// The tab whose own rows (the game's `crate::bindings`) the table names by [`CONTROL_PREFIX`].
 pub const CONTROLS_TAB: &str = "Controls";
 /// The tab #1892's tweaks register under.
