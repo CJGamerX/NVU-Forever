@@ -1150,6 +1150,16 @@ fn next_unit(state: &mut u64) -> f32 {
     (z >> 40) as f32 / (1u64 << 24) as f32
 }
 
+/// One weather's part of the fog the sky draws ([`SkyState::weather_fogs`]): near, far, power
+/// and strength (0..1, the share of the drawn fog colour's alpha it carries).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WeatherFog {
+    pub near: f32,
+    pub far: f32,
+    pub power: f32,
+    pub strength: f32,
+}
+
 impl SkyState {
     /// The worldspace's climate (or its parent's) and the weather: `pinned` (`--weather`)
     /// for good, else `start` (a loaded game's) or the climate's most likely, followed by
@@ -2016,16 +2026,56 @@ impl SkyState {
             }
             None => cur.map(|(n, f)| (n, f, 1.0)),
         };
-        if let Some(ov) = self.codemod_override.as_deref() {
-            if ov.fog_start.is_some() || ov.fog_end.is_some() || ov.fog_density.is_some() {
-                let (bn, bf, bs) = base.unwrap_or((500.0, 10_000.0, 1.0));
-                let near = ov.fog_start.unwrap_or(bn);
-                let far = ov.fog_end.unwrap_or(bf).max(near + 1.0);
-                let strength = ov.fog_density.map_or(bs, |d| d.clamp(0.0, 1.0));
-                return Some((near, far, strength));
-            }
+        self.codemod_fog(base).or(base)
+    }
+
+    /// A code mod's fog (`fog_start`, `fog_end`, `fog_density`) laid over a fog's near, far
+    /// and strength, `base` (500..10,000 at full strength when `None`); `None` when the code
+    /// mod sets none of the three. The last step of [`Self::fog`].
+    fn codemod_fog(&self, base: Option<(f32, f32, f32)>) -> Option<(f32, f32, f32)> {
+        let ov = self.codemod_override.as_deref().filter(|ov| ov.fog_start.is_some() || ov.fog_end.is_some() || ov.fog_density.is_some())?;
+        let (bn, bf, bs) = base.unwrap_or((500.0, 10_000.0, 1.0));
+        let near = ov.fog_start.unwrap_or(bn);
+        let far = ov.fog_end.unwrap_or(bf).max(near + 1.0);
+        let strength = ov.fog_density.map_or(bs, |d| d.clamp(0.0, 1.0));
+        Some((near, far, strength))
+    }
+
+    /// Each weather's fog as [`Self::fog`] and [`Self::fog_power`] draw it, for the readers
+    /// that take a term per weather and blend the terms by `fade` (heat haze's `sky_heat`, the
+    /// physical sky's clearness): `(current, previous)`, the previous `None` outside a fade, a
+    /// weather's `None` when it has no fog. `--fog` is not read here (each reader keeps its
+    /// own rule for it). Each weather is read with its own session `SetWeatherTraitNumeric`
+    /// fog values ([`Self::weather_fog_overrides`]), as [`Self::fog`] reads it.
+    ///
+    /// [design, #8598] A code mod's fog replaces the blended fog as a whole in [`Self::fog`];
+    /// here it is laid over each weather's fog in turn, so that outside a fade the one term is
+    /// exactly the drawn fog (near, far, strength; the power is [`Self::fog_power`]'s), and in
+    /// a fade the two terms are the drawn fog at the fade's two ends, which the readers blend
+    /// as they blend every other term. A distance or the density the code mod sets is then the
+    /// same in both terms, as it is in the drawn fog all through the fade. A weather without
+    /// fog of its own takes what [`Self::fog`]'s blend keeps for it: the other weather's range
+    /// and power at strength 0 (the drawn strength fades to it), or with neither weather fogged
+    /// the code mod's default range, at the power [`Self::fog_power`] then draws.
+    pub(crate) fn weather_fogs(&self) -> (Option<WeatherFog>, Option<WeatherFog>) {
+        let session = |w: &Weather| self.weather_fog_overrides.get(&w.form_id).copied();
+        let power = |w: &Weather| w.fog_power_at_with(&self.climate, self.hour, session(w));
+        let own = |w: &Weather| w.fog_at_with(&self.climate, self.hour, session(w)).map(|(near, far)| WeatherFog { near, far, power: power(w), strength: 1.0 });
+        let cur = own(&self.weather);
+        let prev = self.prev.as_ref().and_then(own);
+        if self.codemod_fog(None).is_none() {
+            return (cur, prev);
         }
-        base
+        let unfogged_power = power(self.prev.as_ref().unwrap_or(&self.weather));
+        let laid = |mine: Option<WeatherFog>, other: Option<WeatherFog>| {
+            let (base, power) = match (mine, other) {
+                (Some(f), _) => (Some((f.near, f.far, 1.0)), f.power),
+                (None, Some(o)) => (Some((o.near, o.far, 0.0)), o.power),
+                (None, None) => (None, unfogged_power),
+            };
+            self.codemod_fog(base).map(|(near, far, strength)| WeatherFog { near, far, power, strength })
+        };
+        (laid(cur, prev), self.prev.as_ref().and_then(|_| laid(prev, cur)))
     }
 
     /// Fog power now (the weather's FNAM day/night power, blended across a weather fade;
@@ -2088,9 +2138,12 @@ impl SkyState {
 
     /// Clearness factor (`0.05..=1.0`) driving the physical Rayleigh/Mie desert sky model
     /// across weather classes, fog range, and non-blue stylized skies (e.g. Dead Money).
+    /// Each weather's fog is the fog the sky draws for it ([`Self::weather_fogs`]: the
+    /// session's fog values and a code mod's fog, #8598); `--fog` is not read here.
     pub(crate) fn physical_sky_clearness(&self) -> f32 {
         let sun_y = self.sun_dir().y;
-        let weather_clearness = |w: &Weather| -> f32 {
+        let (cur_fog, prev_fog) = self.weather_fogs();
+        let weather_clearness = |w: &Weather, fog: Option<WeatherFog>| -> f32 {
             let class_factor = if w.rainy || (w.classification & 4) != 0 {
                 0.25
             } else if (w.classification & 2) != 0 {
@@ -2098,9 +2151,13 @@ impl SkyState {
             } else {
                 1.0
             };
-            let fog_factor = w
-                .fog_at(&self.climate, self.hour)
-                .map_or(1.0, |(_, far)| smoothstep(4_000.0, 28_000.0, far).clamp(0.25, 1.0));
+            // A fog drawn at part strength (a code mod's density, or the strength-0 side of a
+            // fade under a code mod's fog) clears it that much toward none [design, #8598].
+            let fog_factor = fog.map_or(1.0, |f| {
+                let thick = smoothstep(4_000.0, 28_000.0, f.far).clamp(0.25, 1.0);
+                let strength = if f.strength.is_finite() { f.strength.clamp(0.0, 1.0) } else { 1.0 };
+                if strength == 1.0 { thick } else { 1.0 + (thick - 1.0) * strength }
+            });
             let blueness = if sun_y > 0.08 {
                 let u = w.color(&self.climate, ColorType::SkyUpper, self.hour);
                 let sum = u[0] + u[1] + u[2];
@@ -2114,10 +2171,10 @@ impl SkyState {
             };
             class_factor * fog_factor * blueness
         };
-        let cur = weather_clearness(&self.weather);
+        let cur = weather_clearness(&self.weather, cur_fog);
         let blended = match &self.prev {
             Some(p) => {
-                let old = weather_clearness(p);
+                let old = weather_clearness(p, prev_fog);
                 old + (cur - old) * self.fade
             }
             None => cur,
@@ -5565,6 +5622,141 @@ mod tests {
             ..default()
         };
         assert!(s.physical_sky_clearness() <= 0.3, "stylized crimson sky stays faithful: {}", s.physical_sky_clearness());
+    }
+
+    /// [`SkyState::physical_sky_clearness`] as it was before #8598 (each weather's record fog),
+    /// copied here to hold the change bit for bit while no script and no code mod changes the fog.
+    fn old_physical_sky_clearness(s: &SkyState) -> f32 {
+        let sun_y = s.sun_dir().y;
+        let weather_clearness = |w: &Weather| -> f32 {
+            let class_factor = if w.rainy || (w.classification & 4) != 0 {
+                0.25
+            } else if (w.classification & 2) != 0 {
+                0.55
+            } else {
+                1.0
+            };
+            let fog_factor = w.fog_at(&s.climate, s.hour).map_or(1.0, |(_, far)| smoothstep(4_000.0, 28_000.0, far).clamp(0.25, 1.0));
+            let blueness = if sun_y > 0.08 {
+                let u = w.color(&s.climate, ColorType::SkyUpper, s.hour);
+                let sum = u[0] + u[1] + u[2];
+                if sum > 1e-4 { (((u[2] - u[0] * 0.8) / sum) * 3.0 + 0.5).clamp(0.15, 1.0) } else { 1.0 }
+            } else {
+                1.0
+            };
+            class_factor * fog_factor * blueness
+        };
+        let cur = weather_clearness(&s.weather);
+        let blended = match &s.prev {
+            Some(p) => {
+                let old = weather_clearness(p);
+                old + (cur - old) * s.fade
+            }
+            None => cur,
+        };
+        blended.clamp(0.05, 1.0)
+    }
+
+    /// Weathers for the clearness's fog: a clear one, a near-fogged one, one without fog and a
+    /// rainy one, each with a blue upper sky and a form id of its own (made-up values).
+    fn clearness_weathers() -> Vec<Weather> {
+        let mut cols = vec![vec![[0, 0, 0]; 4]; 10];
+        cols[ColorType::SkyUpper as usize] = vec![[50, 60, 250]; 4];
+        let w = |form_id: u32, fog: [f32; 6]| Weather { form_id, classification: 1, fog, colors: cols.clone(), ..default() };
+        vec![
+            w(0x10, [4_000.0, 110_000.0, 0.0, 0.0, 1.0, 1.0]),
+            w(0x11, [1_500.0, 9_000.0, 700.0, 21_000.0, 0.65, 0.85]),
+            w(0x12, [0.0; 6]),
+            Weather { rainy: true, classification: 4, ..w(0x13, [-200.0, 55_000.0, -200.0, 55_000.0, 0.45, 0.45]) },
+        ]
+    }
+
+    /// A sky at 13:00 under a climate with made-up sunrise and sunset, outside a fade.
+    fn clearness_sky() -> SkyState {
+        let mut s = SkyState::default();
+        s.climate.sunrise = (5.0, 7.0);
+        s.climate.sunset = (18.0, 20.0);
+        s.hour = 13.0;
+        s.prev = None;
+        s.fade = 1.0;
+        s
+    }
+
+    #[test]
+    fn physical_sky_clearness_without_a_scripts_or_a_code_mods_fog_is_unchanged_bit_for_bit() {
+        let weathers = clearness_weathers();
+        let mut s = clearness_sky();
+        s.weather_fog_overrides.insert(0x99, [Some(1_500.0), Some(9_000.0), None, None, None, None]);
+        // A code mod that sets no fog field (an ambient strength, a cloud opacity) changes nothing.
+        let no_fog_mod = crate::codemod_weather::CodemodSkyOverride { ambient_intensity: Some(1.3), cloud_opacity: Some(0.5), ..Default::default() };
+        for (codemod, fog_override) in [(None, None), (None, Some((300.0, 9_000.0))), (Some(no_fog_mod.clone()), None), (Some(no_fog_mod), Some((300.0, 9_000.0)))] {
+            s.codemod_override = codemod.map(Box::new);
+            s.fog_override = fog_override;
+            for hour in [0.0, 5.5, 6.0, 9.25, 13.0, 18.5, 19.75, 22.0] {
+                s.hour = hour;
+                for cur in &weathers {
+                    s.weather = cur.clone();
+                    s.prev = None;
+                    s.fade = 1.0;
+                    assert_eq!(s.physical_sky_clearness().to_bits(), old_physical_sky_clearness(&s).to_bits(), "{hour} {:x}", cur.form_id);
+                    for prev in &weathers {
+                        s.prev = Some(prev.clone());
+                        for fade in [0.0, 0.3, 0.5, 1.0] {
+                            s.fade = fade;
+                            assert_eq!(s.physical_sky_clearness().to_bits(), old_physical_sky_clearness(&s).to_bits(), "{hour} {fade}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn physical_sky_clearness_reads_a_scripts_and_a_code_mods_fog() {
+        let clear = clearness_weathers()[0].clone();
+        let near_fogged = Weather { fog: [4_000.0, 9_000.0, 0.0, 0.0, 1.0, 1.0], ..clear.clone() };
+        let mut s = clearness_sky();
+        s.weather = near_fogged.clone();
+        let fogged = s.physical_sky_clearness();
+        s.weather = clear.clone();
+        let open = s.physical_sky_clearness();
+        assert!(fogged < open, "{fogged} {open}");
+        // A script's fog far of 9,000 on the clear weather: the near-fogged weather's clearness.
+        s.weather_fog_overrides.insert(clear.form_id, [None, Some(9_000.0), None, None, None, None]);
+        assert_eq!(s.physical_sky_clearness(), fogged);
+        s.weather_fog_overrides.clear();
+        // A code mod's fog end of 9,000 does the same; its density 0 clears it as no fog does.
+        s.codemod_override = Some(Box::new(crate::codemod_weather::CodemodSkyOverride { fog_end: Some(9_000.0), ..Default::default() }));
+        assert_eq!(s.physical_sky_clearness(), fogged);
+        s.codemod_override.as_mut().unwrap().fog_density = Some(0.0);
+        let mut none = clearness_sky();
+        none.weather = Weather { fog: [0.0; 6], ..clear.clone() };
+        assert_eq!(s.physical_sky_clearness(), none.physical_sky_clearness());
+        s.codemod_override.as_mut().unwrap().fog_density = Some(0.5);
+        let half = s.physical_sky_clearness();
+        assert!(fogged < half && half < none.physical_sky_clearness(), "{fogged} {half}");
+    }
+
+    #[test]
+    fn physical_sky_clearness_in_a_fade_reads_a_scripts_fog_for_the_changed_weather_only() {
+        let plain = clearness_weathers()[0].clone();
+        let scripted = Weather { form_id: 0x20, ..plain.clone() };
+        let mut alone = clearness_sky();
+        alone.weather = plain.clone();
+        let open = alone.physical_sky_clearness();
+        alone.weather = Weather { fog: [4_000.0, 9_000.0, 0.0, 0.0, 1.0, 1.0], ..plain.clone() };
+        let fogged = alone.physical_sky_clearness();
+        let mut s = clearness_sky();
+        s.weather_fog_overrides.insert(0x20, [None, Some(9_000.0), None, None, None, None]);
+        for (from, to, want_from, want_to) in [(&plain, &scripted, open, fogged), (&scripted, &plain, fogged, open)] {
+            s.prev = Some(from.clone());
+            s.weather = to.clone();
+            for fade in [0.0, 0.25, 0.5, 1.0] {
+                s.fade = fade;
+                let want = (want_from + (want_to - want_from) * fade).clamp(0.05, 1.0);
+                assert!((s.physical_sky_clearness() - want).abs() < 1e-6, "{fade}: {} {want}", s.physical_sky_clearness());
+            }
+        }
     }
 
     fn assert_fog_falloff(actual: &FogFalloff, expected: &FogFalloff) {
