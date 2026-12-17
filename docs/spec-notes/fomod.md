@@ -127,8 +127,8 @@ sources leave a rule open, the launcher's choice is tagged `[design]`.
   holds. A `fommDependency` is left out of its condition list, as if it were not there
   [`is_dep_name`].
 - The installer window works the flags, shown steps and option types out once when the installer
-  opens and again only after a choice changes; the installed paths are indexed once, so a file
-  condition is one lookup [design; `Wizard::eval`, `Facts::from_input`].
+  opens and again only after a choice changes; the installed paths are indexed once by their last name part, so a file
+  condition looks only at the paths ending in the same name [design; `Wizard::eval`, `PathIndex`].
 
 ## Priority
 

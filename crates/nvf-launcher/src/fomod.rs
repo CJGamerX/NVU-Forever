@@ -346,9 +346,35 @@ struct When {
 struct Facts {
     active: HashSet<String>,
     present: HashSet<String>,
-    /// Every installed path, and every tail of it that starts after a `/`, so a file
-    /// condition is one lookup.
-    paths: HashSet<String>,
+    /// Every installed path, indexed so a file condition looks at few of them.
+    paths: PathIndex,
+}
+
+/// Normalized installed paths (`/`, lower case), each stored once, grouped by the part after
+/// their last `/`: a condition's path can only match paths that share that last part.
+#[derive(Default)]
+struct PathIndex {
+    by_name: HashMap<String, Vec<String>>,
+}
+
+impl PathIndex {
+    fn new(paths: impl IntoIterator<Item = String>) -> PathIndex {
+        let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
+        for path in paths {
+            let path = path.replace('\\', "/").to_ascii_lowercase();
+            let name = path.rsplit('/').next().unwrap_or("").to_string();
+            by_name.entry(name).or_default().push(path);
+        }
+        PathIndex { by_name }
+    }
+
+    /// True when `path` (normalized) is an installed path or the tail of one after a `/`.
+    fn contains(&self, path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or("");
+        self.by_name.get(name).is_some_and(|list| {
+            list.iter().any(|p| p == path || p.strip_suffix(path).is_some_and(|head| head.ends_with('/')))
+        })
+    }
 }
 
 pub enum Decision {
@@ -398,18 +424,10 @@ pub struct FactsInput {
 
 impl Facts {
     fn from_input(input: FactsInput) -> Facts {
-        let mut paths = HashSet::new();
-        for path in input.paths {
-            let path = path.replace('\\', "/").to_ascii_lowercase();
-            for (slash, _) in path.match_indices('/') {
-                paths.insert(path[slash + 1..].to_string());
-            }
-            paths.insert(path);
-        }
         Facts {
             active: input.active.into_iter().map(|s| s.to_ascii_lowercase()).collect(),
             present: input.present.into_iter().map(|s| s.to_ascii_lowercase()).collect(),
-            paths,
+            paths: PathIndex::new(input.paths),
         }
     }
 }
@@ -3156,7 +3174,7 @@ mod tests {
             </installStep>
           </installSteps>
         </config>"#;
-        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: HashSet::new() };
+        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: PathIndex::default() };
         let w = parse_wizard(xml, Path::new("."), None, "Example", facts).unwrap();
         assert!(w.needs_choice());
         assert_eq!(w.steps.len(), 1);
@@ -3252,7 +3270,7 @@ mod tests {
             </installStep>
           </installSteps>
         </config>"#;
-        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: HashSet::new() };
+        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: PathIndex::default() };
         let mut w = parse_wizard(xml, &root, None, "Example", facts).unwrap();
         assert!(w.needs_choice());
         let mods = t.join("mods");
@@ -3282,7 +3300,7 @@ mod tests {
         // Equal priority: the later file is kept.
         files.push_str(r#"<file source="first.esp" destination="Tie.esp"/><file source="second.esp" destination="Tie.esp"/>"#);
         let xml = format!("<config><moduleName>Priority</moduleName><requiredInstallFiles>{files}</requiredInstallFiles></config>");
-        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: HashSet::new() };
+        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: PathIndex::default() };
         let mut w = parse_wizard(&xml, &t, None, "Priority", facts).unwrap();
         let mods = t.join("mods");
         std::fs::create_dir_all(&mods).unwrap();
@@ -3307,7 +3325,7 @@ mod tests {
             option("b"),
             option("c")
         );
-        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: HashSet::new() };
+        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: PathIndex::default() };
         let mut w = parse_wizard(&xml, &t, None, "One", facts).unwrap();
         w.chosen[0][0] = vec![false, true, true];
         w.normalize();
@@ -4342,7 +4360,7 @@ mod tests {
         let xml = format!(
             r#"<config><moduleName>Cond</moduleName><installSteps order="Explicit"><installStep name="One"><optionalFileGroups><group name="Mode" type="SelectExactlyOne"><plugins order="Explicit">{one}</plugins></group></optionalFileGroups></installStep><installStep name="Two"><visible><flagDependency flag="mode" value="b"/></visible><optionalFileGroups><group name="Extras" type="SelectAny"><plugins order="Explicit">{two}</plugins></group></optionalFileGroups></installStep></installSteps></config>"#
         );
-        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: HashSet::new() };
+        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: PathIndex::default() };
         parse_wizard(&xml, Path::new("."), None, "Cond", facts).unwrap()
     }
 
