@@ -845,17 +845,24 @@ fn unlifted_plane(own: bool, current: f32, remembered: Option<f32>) -> f32 {
     }
 }
 
+/// The archetype ground map's plane (Bevy y): the producer's plane `base_plane` lifted by the
+/// weather's `lift` and the Cloud height row's `raise`, the base the archetype march draws its
+/// clouds on (cloud_archetypes.rs `archetype_plane`). `base_plane + lift` exactly at `raise` 0.
+pub fn archetype_shadow_plane(base_plane: f32, lift: f32, raise: f32) -> f32 {
+    crate::cloud_archetypes::archetype_plane(base_plane, PLANE_ABOVE_GROUND, lift, raise).plane_height
+}
+
 /// While the archetype march draws the clouds (Physical lighting,
 /// [`crate::cloud_archetypes::CloudMarch::Archetype`]), replace the published cloud shadow output
 /// with a 512x512 R8Unorm map composed directly from the Phase 1 `cloud_archetypes` maps at
 /// `ARCHETYPE_WORLD_SPAN` and identical wind drift, so ground shadows register 1:1 under the
 /// overhead clouds. While the refined march draws (or nothing volumetric does) the weather's
 /// layers stay the ground map, the producer's own output given back [design, #6078].
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn override_archetype_cloud_shadows(
     sky: Option<Res<crate::sky::SkyState>>,
     archetypes: Option<Res<crate::cloud_archetypes::CloudArchetypeCpuMaps>>,
-    (cover, march): (Option<Res<CloudCoverPublished>>, Option<Res<crate::cloud_archetypes::CloudMarch>>),
+    (cover, march, height): (Option<Res<CloudCoverPublished>>, Option<Res<crate::cloud_archetypes::CloudMarch>>, Option<Res<crate::cloud_height::CloudHeight>>),
     atmo: Option<Res<crate::cloud_archetypes::CloudAtmosphereState>>,
     work: Res<CloudShadowWork>,
     time: Res<Time>,
@@ -955,11 +962,14 @@ pub(crate) fn override_archetype_cloud_shadows(
         cache.last_key = Some(key);
     }
 
+    // The Cloud height row's raise (cloud_height.rs; 0 at Default), as the clouds take it
+    // (cloud_archetypes.rs `archetype_plane`), so the shadows stay under their clouds.
+    let raise = height.as_deref().map_or(0.0, crate::cloud_height::CloudHeight::raise);
     let out = CloudShadowOutput {
         image: handle,
         uv_scale: Vec2::splat(inv_span),
         uv_offset: drift_uv,
-        plane_height: base_plane + total_lift,
+        plane_height: archetype_shadow_plane(base_plane, total_lift, raise),
         strength: current.strength,
     };
     let moved = (current.uv_offset - out.uv_offset).abs();

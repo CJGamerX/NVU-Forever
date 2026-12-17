@@ -2650,6 +2650,11 @@ impl Plugin for CloudArchetypesPlugin {
         app.init_resource::<MainCloudArchetype>()
             .init_resource::<CloudAtmosphereState>()
             .init_resource::<CloudMarch>()
+            .init_resource::<crate::cloud_height::CloudHeight>()
+            .add_systems(
+                Update,
+                crate::cloud_height::follow_cloud_height.before(crate::cloud_shadows::override_archetype_cloud_shadows),
+            )
             .add_systems(Update, ensure_cloud_archetypes.run_if(not(resource_exists::<CloudArchetypeAssets>)))
             .add_systems(
                 Update,
@@ -3123,6 +3128,36 @@ pub fn cloud_lift(w: [f32; 4], storm: f32) -> f32 {
     }
 }
 
+/// The distance at which the archetype slab's bent base meets a horizontal ray from the ground
+/// reference, game units. Curve the shell to meet the horizon around 420k while tracing out to
+/// [`ARCHETYPE_HORIZON`] so overcast and heavy-fog skies tuck smoothly behind distant mountain
+/// ridges even from elevated viewpoints (eliminates the bright sky-dome slit at dir.y == 0 on
+/// Searchlight, Dead Money, and Zion).
+pub const ARCHETYPE_HORIZON_BEND: f32 = 420_000.0;
+/// How far the archetype march traces, game units (the uniform's `domain.w`).
+pub const ARCHETYPE_HORIZON: f32 = 620_000.0;
+
+/// Where the archetype march's slab stands: its base (Bevy y), its height over the ground
+/// reference and the bend's shell radius ([`archetype_plane`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArchetypePlane {
+    pub plane_height: f32,
+    pub above_ground: f32,
+    pub shell_radius: f32,
+}
+
+/// The archetype slab over the cloud shadows' plane `cover_plane` (Bevy y; `above` over the ground
+/// reference), lifted by the weather's `lift` ([`cloud_lift`]) and the Cloud height row's `raise`
+/// (cloud_height.rs `raise_for`; 0 at Default, which gives the values of before the row bit for
+/// bit). The bend is worked out from the whole height over the reference (held to 1,000 or more),
+/// so the base meets the reference's horizontal at [`ARCHETYPE_HORIZON_BEND`] at every height.
+pub fn archetype_plane(cover_plane: f32, above: f32, lift: f32, raise: f32) -> ArchetypePlane {
+    let plane_height = cover_plane + lift + raise;
+    let above_ground = (above + lift + raise).max(1_000.0);
+    let shell_radius = (ARCHETYPE_HORIZON_BEND * ARCHETYPE_HORIZON_BEND) / (2.0 * above_ground);
+    ArchetypePlane { plane_height, above_ground, shell_radius }
+}
+
 /// Physical solar spectral transmittance evaluated at cloud altitude: matches ground-level
 /// transmittance by day (`sun_y >= 0.14`) and smoothly rises to +2.8 km above the Mojave
 /// terrain as the sun approaches and dips below the horizon, so clouds catch reddened
@@ -3533,7 +3568,7 @@ pub(crate) fn cloud_graze_fade(sun_y: f32) -> f32 {
 fn update_cloud_archetype_uniform(
     sky: Option<Res<crate::sky::SkyState>>,
     cover: Option<Res<crate::cloud_shadows::CloudCoverPublished>>,
-    atmo: Option<Res<CloudAtmosphereState>>,
+    (atmo, height): (Option<Res<CloudAtmosphereState>>, Option<Res<crate::cloud_height::CloudHeight>>),
     assets: Option<Res<CloudArchetypeAssets>>,
     cam: Query<&GlobalTransform, With<crate::fly::FlyCam>>,
     time: Res<Time>,
@@ -3655,14 +3690,11 @@ fn update_cloud_archetype_uniform(
     let drift_uv = archetype_drift_uv_at(c.drift, cloud_secs, day_uv);
 
     let fair_share = weights.x.clamp(0.0, 1.0);
-    let plane_height = c.plane_height + lift;
-    let above_ground = (crate::cloud_shadows::plane_above_ground() + lift).max(1_000.0);
-    // Curve the shell to meet the horizon around 420k while tracing out to 620k so overcast and
-    // heavy-fog skies tuck smoothly behind distant mountain ridges even from elevated viewpoints
-    // (eliminates the bright sky-dome slit at dir.y == 0 on Searchlight, Dead Money, and Zion).
-    let horizon_bend = 420_000.0f32;
-    let horizon = 620_000.0f32;
-    let shell_radius = (horizon_bend * horizon_bend) / (2.0 * above_ground);
+    // The Cloud height row's raise (cloud_height.rs; 0 at Default) over the lifted base.
+    let raise = height.as_deref().map_or(0.0, crate::cloud_height::CloudHeight::raise);
+    let ArchetypePlane { plane_height, shell_radius, .. } =
+        archetype_plane(c.plane_height, crate::cloud_shadows::plane_above_ground(), lift, raise);
+    let horizon = ARCHETYPE_HORIZON;
     let domain_h = slab_height(fair_share);
     // The core's extinction, per unit. Fair and broken cells [design: tuned by eye, lab t1, b5]:
     // mean free path ~525 units at the peak core, falling smoothly across 4.8 stops to ~14,700 u
@@ -4119,6 +4151,41 @@ mod tests {
         (0..ARCHETYPE_MIPS)
             .map(|m| ((ARCHETYPE_SIZE >> m).max(1) * (ARCHETYPE_SIZE >> m).max(1) * 4) as usize)
             .sum()
+    }
+
+    /// #4727 part B: the Cloud height row's Default (no raise) gives the slab's base, its height
+    /// over the ground reference and the bend's radius exactly as before the row, and the
+    /// archetype ground map's plane with them; a raise moves the base and the shadows' plane
+    /// together and keeps the bend meeting the reference's horizontal at the same distance.
+    #[test]
+    fn the_default_cloud_height_keeps_the_plane_of_before_bit_for_bit() {
+        let above = crate::cloud_shadows::PLANE_ABOVE_GROUND;
+        let default_raise = crate::cloud_height::raise_for(crate::cloud_height::CHOICES[0].1, above);
+        for cover_plane in [26_144.0f32, 20_000.0, 0.0, -3_104.0, 41_983.7] {
+            for lift in [0.0f32, FAIR_ALTITUDE_LIFT, 1_234.5, -STORM_DROP, FAIR_ALTITUDE_LIFT * 0.37 - STORM_DROP * 0.6] {
+                let p = archetype_plane(cover_plane, above, lift, default_raise);
+                // The expressions of update_cloud_archetype_uniform before the row.
+                let old_plane = cover_plane + lift;
+                let old_above = (above + lift).max(1_000.0);
+                let horizon_bend = 420_000.0f32;
+                let old_radius = (horizon_bend * horizon_bend) / (2.0 * old_above);
+                assert_eq!(p.plane_height.to_bits(), old_plane.to_bits(), "base at {cover_plane}, lift {lift}");
+                assert_eq!(p.above_ground.to_bits(), old_above.to_bits(), "height at {cover_plane}, lift {lift}");
+                assert_eq!(p.shell_radius.to_bits(), old_radius.to_bits(), "radius at {cover_plane}, lift {lift}");
+                // The shadow override's `base_plane + total_lift` before the row.
+                let shadow = crate::cloud_shadows::archetype_shadow_plane(cover_plane, lift, default_raise);
+                assert_eq!(shadow.to_bits(), (cover_plane + lift).to_bits(), "shadow plane at {cover_plane}, lift {lift}");
+            }
+        }
+        for (_, factor) in crate::cloud_height::CHOICES {
+            let raise = crate::cloud_height::raise_for(factor, above);
+            let p = archetype_plane(26_144.0, above, FAIR_ALTITUDE_LIFT, raise);
+            assert_eq!(p.plane_height, crate::cloud_shadows::archetype_shadow_plane(26_144.0, FAIR_ALTITUDE_LIFT, raise), "x{factor}: the shadows under their clouds");
+            assert!((p.above_ground - (factor * above + FAIR_ALTITUDE_LIFT)).abs() < 0.5, "x{factor}: the lift stays an offset over the raised base");
+            // A horizontal ray from the reference meets the bent base at the bend's distance.
+            let meet = (2.0 * p.shell_radius * p.above_ground).sqrt();
+            assert!((meet - ARCHETYPE_HORIZON_BEND).abs() < 1.0, "x{factor}: the base meets the horizontal at {meet}");
+        }
     }
 
     #[test]
