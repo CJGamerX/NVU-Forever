@@ -1166,6 +1166,7 @@ unhandled other vanilla functions: {other:?}");
             "ChallengeLocked",
             "IsContinuingPackagePCNear",
             "GetTalkedToPCParam",
+            "IsActorEvil",
         ]
             .into_iter()
             .filter(|name| super::super::lookup_name(name).is_some())
