@@ -313,6 +313,15 @@ The names with no record in the vanilla masters, by spelling:
 `sVatsBodyPart`, `sVatsSelect`, `sVatsTarget`, `sWinLossText`, `sXPProgressMarker`,
 `squit`.
 
+**Mod-derived `BUILT_IN` addition (`sRadsPerSecond`)** [hypothesis]: outside the vanilla
+menu census above, mod HUD XML such as MAPMO - Main and Pause Menus Overhaul (Nexus
+`#74365`, preset `MAPMOVER=621`, `menus/prefabs/mapmo/hudmainmenu/rads_counter.xml`) reads
+unprefixed `<string>&sRadsPerSecond;</string>`. The `"RAD/SEC"` wording itself is
+[observed: `docs/spec-notes/hud.md §14.2` (`RadiationMeter/radiation_text`), `docs/spec-notes/radiation.md §5` (`+9 RAD/SEC`, issue #894)], while mapping `sRadsPerSecond`
+to `"RAD/SEC"` in `fnv_ui::strings::BUILT_IN` is [hypothesis] because no `GMST` record with
+that Editor ID appears in the vanilla masters or MAPMO plugins. Load-order `GMST` overrides
+still take precedence.
+
 ## 3. Traits
 
 - A trait holds a number or a string; in the original it is both at once [documented:
