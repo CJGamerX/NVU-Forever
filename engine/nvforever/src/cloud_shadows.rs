@@ -816,7 +816,7 @@ impl Plugin for CloudShadowsPlugin {
 #[derive(Default)]
 pub(crate) struct ArchetypeShadowCache {
     image: Option<Handle<Image>>,
-    last_key: Option<([i32; 4], i32)>,
+    last_key: Option<([i32; 4], i32, crate::cloud_archetypes::GroundKey)>,
     /// The producer's plane height (without the fair-weather lift) last seen under this image.
     base_plane: Option<f32>,
     /// The producer's own output last replaced, given back when the archetype march stops
@@ -892,9 +892,9 @@ pub(crate) fn override_archetype_cloud_shadows(
         } else {
             work.deck().map_or(0.35, |d| (1.0 - d.transmittance).clamp(0.0, 1.0))
         };
-        let w_cur = crate::cloud_archetypes::archetype_weights(mc, sky.weather.classification);
+        let w_cur = crate::cloud_archetypes::lab_archetype_weights(mc, sky.weather.classification);
         let w = if let Some(prev) = sky.prev.as_ref().filter(|_| sky.fade < 1.0) {
-            let w_prev = crate::cloud_archetypes::archetype_weights(mc, prev.classification);
+            let w_prev = crate::cloud_archetypes::lab_archetype_weights(mc, prev.classification);
             let f = sky.fade.clamp(0.0, 1.0);
             [
                 w_prev[0] + (w_cur[0] - w_prev[0]) * f,
@@ -905,12 +905,21 @@ pub(crate) fn override_archetype_cloud_shadows(
         } else {
             w_cur
         };
-        (mc, w, cs, crate::cloud_archetypes::fair_altitude_lift(w[0]))
+        (mc, w, cs, crate::cloud_archetypes::cloud_lift(w, crate::cloud_archetypes::cloud_lab().edges.storm))
     };
+    // LAB `daylayout`: the same move of the maps' lookup by the game day as the cloud uniform's
+    // (zero while it is 0), so the shadows stay under their clouds.
+    let day_t = crate::cloud_archetypes::sky_cloud_day(&sky);
+    let (day_uv, _) = crate::cloud_archetypes::day_layout(day_t, crate::cloud_archetypes::cloud_lab().edges.daylayout);
+    // LAB: the per-cloud density and the thin fade thin the ground shadows as they do the clouds.
+    let mut ground_lab = crate::cloud_archetypes::ground_lab(day_t);
+    // LAB varheight: a raised cloud's shadow lies along the light from the floor's (the fair and
+    // broken layers' only: under a full deck there is nothing to raise, and the key stays still).
+    ground_lab.raise_shift = crate::cloud_archetypes::ground_raise_shift_for(ground_lab.l19, weights, sky.sun_dir().normalize_or(Vec3::Y));
     let drift_uv = if let Some(c) = cover.as_deref().and_then(|p| p.0.as_ref()) {
-        crate::cloud_archetypes::archetype_drift_uv(c.drift, cloud_secs)
+        crate::cloud_archetypes::archetype_drift_uv_at(c.drift, cloud_secs, day_uv)
     } else {
-        crate::cloud_archetypes::archetype_drift_uv([0.0, 0.0], cloud_secs)
+        crate::cloud_archetypes::archetype_drift_uv_at([0.0, 0.0], cloud_secs, day_uv)
     };
 
     let key = (
@@ -921,6 +930,7 @@ pub(crate) fn override_archetype_cloud_shadows(
             (weights[3] * 64.0).round() as i32,
         ],
         (mean_cover * 64.0).round() as i32,
+        ground_lab.key(),
     );
     let own = cache.image.as_ref() == Some(&current.image);
     if !own {
@@ -938,7 +948,7 @@ pub(crate) fn override_archetype_cloud_shadows(
         }
     };
     if cache.last_key != Some(key) {
-        let bytes = archetypes.compose_shadow_map(weights, mean_cover);
+        let bytes = archetypes.compose_shadow_map_lab(weights, mean_cover, &ground_lab);
         if let Some(mut img) = images.get_mut(&handle) {
             img.data = Some(bytes);
         }

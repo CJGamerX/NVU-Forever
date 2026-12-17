@@ -5053,8 +5053,8 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     [design: tuned by eye, lab t4, w1]), and the result maps to extinction exponentially (`2^(-stops (1 -
     s))`), so a ramp that is even in space is even in optical depth and the outer part of a cloud is
     see-through. The share of that ramp over which a tuft reaches the core's extinction runs from 0.85
-    on small detached pieces to 0.72 at the base and 0.24 at the crown of thick bodies (`edgebot`,
-    `edgetop`); `ARCH_EDGE`, 0.45, is the ramp when those two are off [design: tuned by eye, lab f1 and
+    on small detached pieces to 0.62 at the base and 0.24 at the crown of thick bodies (`edgebot`,
+    `edgetop`; the base 0.72 until 14 Dec 2026, see the depth from below below); `ARCH_EDGE`, 0.45, is the ramp when those two are off [design: tuned by eye, lab f1 and
     f2]. The fair core's mean free path is `1 / 0.00190`, about 530 units. The tops lean downwind by up to 4,200 units
     over the layer and a slow curl field moves the map's lookup sideways with height (bulges and
     overhangs). The overcast and storm deck uses the same volumes with a wider edge where the cover is
@@ -5069,14 +5069,29 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
   - *The light* [design, starting values; the octave form documented: Bauer 2019, slides 28-30, as cited
     in cloud_archetype_march.wesl]: two octaves of direct light, the first by the full optical depth toward
     the light with Draine's phase for 10 um droplets (Jendersie and d'Eon's fit, as the code cites it),
-    the second by 0.24 of the depth with a Henyey-Greenstein lobe of g 0.22 and weight 0.45 [design:
-    tuned by eye, lab w1, w2], a lobe peak capped at 12, a back-scatter floor of 0.55 on dense cloud, and a
+    the second by 0.30 of the depth with a Henyey-Greenstein lobe of g 0.22 and weight 0.385 [design:
+    tuned by eye, lab w1, w2; 0.24 and 0.45 until 14 Dec 2026], a lobe peak capped at 12, a back-scatter floor of 0.55 on dense cloud, and a
     third isotropic octave of weight 0.06 at 0.08 of the depth that keeps thick bellies from going black.
     The depth toward the light is two short local taps (480 and 1,400 units along the light, the second
     without the detail lookup) plus the blurred shadow field read past them [documented: Bauer 2019,
     slides 33-36, as cited]. The sky's light is three lobes the uniform carries: the zenith under what the
     shadow field leaves open above, the horizon's ring under the crowns, a little of the ground's bounce
-    (a fixed warm albedo 0.36, 0.27, 0.19). The sky's share grows from about 24 degrees of sun elevation
+    (a fixed warm albedo 0.36, 0.27, 0.19; on the fair cells its gain `ground` 1.4, 2.0 until 14 Dec
+    2026), the fair cells' three lobes times `exp(-0.18 tau)` of the depth toward the sun (`ambk`,
+    0 until 14 Dec 2026). *Depth from below at half strength* [design: chosen from stills and in
+    game, 14 Dec 2026, cloud_archetypes.rs `CloudLab::shipped`]: `att` 0.30, `w1` 0.385, `ambk`
+    0.18, `ground` 1.4, `edgebot` 0.62 give less sunlight through a cloud's body, a base shaded from
+    the sky and ground light and a tighter base; the clouds' shapes are unchanged. `att` and `w1`
+    also light the overcast and storm deck and the cloud image-based light, `ambk` and `ground` the
+    storm deck's share lit by the cells' model (0.65 of it), `edgebot` the fair and broken cells
+    only. Known limit: the cloud image-based light (cloud_ibl.wesl, the light the clouds give the
+    scene) reads `att` and `w1` but neither `ambk` nor `ground`: its cells' sky light has no
+    `exp(-0.18 tau)` and its ground bounce a fixed 0.60 where the march takes `ground` (1.4) times
+    0.5..1 [code]. The missing shade from below should make the light from cloud bases somewhat
+    brighter than the clouds drawn, the smaller bounce (at most a twentieth of the bounce colour)
+    a little darker [hypothesis: read from the shaders, not measured]; left as it is, since
+    matching it would change the scene's lighting, which nobody has looked at under these values
+    [design]. The sky's share grows from about 24 degrees of sun elevation
     down [design: tuned by eye, lab g2, g4]; the light left under the thickest cloud is 0.22 with a high
     sun, 0.50 low, 0.42 at night, 0.20 in the deck [design: tuned by eye, lab c1, k3, d2, n1]. The light's
     colours come from the sky model (`physical_cloud_light`, the sun's transmittance taken at cloud height
@@ -5192,10 +5207,118 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     under Physical lighting when it has a front; under the archetype march it has none, so the air
     then takes no cloud shadow either, rather than the lean model's. medium_air_local.rs binds the
     same published image as the grid (`AirState::cloud_view`), so it follows the same choice.
+  - *The look that ships* [design: tuned by eye from stills, 13 Dec 2026, with `NVF_CLOUD_LAB`; cloud_archetypes.rs `EdgeLab::SHIPPED`, test
+    `shipped_defaults_are_the_approved_look`]: whenever Physical lighting and Volumetric clouds are on, a
+    normal build (no `dev-aids` feature, no variable) draws the archetype clouds with the values below.
+    There is no settings row for it. With Volumetric clouds off the march and its keys do not run; the
+    maps' bake still runs when Cloud shadows is on (the ground shadows' archetype map takes the per-cloud
+    terms only while the archetype march draws). Every key also has an
+    off value (`EdgeLab::OFF`) at which its code is skipped or its term is the one it replaced, so the
+    clouds draw as they did before the keys existed; the tests hold each switch to that
+    (`edge_lab_at_off_values_changes_nothing`, `per_cloud_terms_are_shared`). The fair and broken skies:
+
+    | Key | Shipped | What it does [design] |
+    |---|---|---|
+    | `feather`, `vapour`, `toe` | 0.5, 0.3, 0.28 | the edge ramp's outer part relaxes toward the thin pieces' soft ramp (0.85), thin vapour reaches 0.3 of the ramp past the noise's cut, the thinnest density eases in over 0.28 of the ramp (off: 0, 0, 0.10) |
+    | `carvevar` | -0.45 | the shape noise's carve swings with the map's regime channel: stretches of big merged heaps and of small broken ones |
+    | `shapewarp` | 6000 | the slow bulge field moves the shape lookup by up to 6,000 world units |
+    | `shapemix`, `shapescale` | 0.6, 0.45 | a second, coarser lookup of the shape volume (0.45 of the frequency) mixed in where the regime is high: one more read of the shape volume per density sample |
+    | `varsoft`, `vardens`, `varcarve`, `varwarp`, `varmix` | 0.6, 1, 1, 0.8, 0.8 | each cloud's own values (value noise on a 13-cell lattice across the maps' 280,000-unit repeat, about 21,500 units a cell, integer hashes, no texture) move its edge softness, thin its density (a cloud's density is never under 0.6 of the shipped density, or the global density where that is lower), and set its carve swing, bulge move and coarse-lookup share |
+    | `dayvar`, `daylayout` | 1, 1 | the game day deals the per-cloud values afresh (turning to the next day's between 21:00 and midnight) and moves the look keys' centres by a slow swing of the day within set limits [design: tuned by eye from stills, 13 Dec 2026]; the maps' lookup moves on about 78,000 units a day, continuously, so each day has its own layout |
+    | `thinfade`, `thinstart` | 0.6, 0.5 | thin columns let the sky through: a column keeps 0.4 of its extinction at a cloud's outline, all of it from half a coverage window above the threshold; the shadow field, the cloud IBL and the ground shadows take it |
+    | `varsize`, `tufts`, `varflat`, `fragments` | 0.7, 0.35, 0.6, 0.5 | each cloud's footprint grows or shrinks by up to 0.35 of the window; about a third of the sky's clouds, by a slow 70,000-unit field, shrink to small tufts while the rest merge (the cover about kept); clouds are flattened toward wide, low forms; small detached pieces stand in a ring outside the outlines (one more map read there) |
+    | `varheight` | 1 | the clouds' base is raised by a smooth 70,000-unit field, up to 0.14 of the slab, less under a deck; no cloud is cut (at most 551 units of base change across 5,000 units of ground) |
+    | `fringe` | 1 | the full edge fill: in the outer edge band of fair and broken clouds (below 0.28 of the ramp, full at the cut) the detail's thin wisp sheets are replaced by a read 1.5 levels coarser, wisp and billow half and half about their own means, and the curl displacement is damped to 0.45 there, so the curled wisps ("hooked tufts") and small round beads at cloud edges seen from below give way to torn, uneven, translucent edges; the far-off mean is kept. One more detail read in the band's inner part only; in its outer part (at or under the cut where the billow share is 0: thin, wispy pieces) the fine read is weighed by 0 and skipped, so the coarse read replaces it (cloud_archetype_march.wesl `arch_density_cells`; the counts under Cost below). Chosen from stills and in game, 14 Dec 2026 |
+    | `softshade` | 0 | kept as a lab key; shipped 0: no visible difference in from-below sweeps [observed: stills of 13 Dec 2026, softshade 0 against 0.45]. At 1 the medium-scale sun-ward light tap (1,400 units) reads the clouds at a footprint as wide as its distance instead of a point, so the light inside a cloud turns from lit to shaded over about that distance (cloud_archetype_march.wesl `arch_light_tap_dist`; by the fair and broken share, so a full overcast or storm deck keeps the point tap) |
+    | `overhaze` | 0 | kept as a lab key, not shipped: overhead clouds take the weather's distance fog of only the stretch of their ray in `deckfog`'s low layer (below), faded in from a ray's rise of 0.22 (sine, about 12.7 degrees) to full from 0.55 (about 33.4 degrees), so high fair clouds keep their contrast; rays at or under 0.22 are as without it. It takes the larger of its relief and `deckfog`'s, never both: a deck whose own relief (`deckfog` times the deck's share of the sky) is at least the overhaze's is unchanged, a partial deck's sky above 0.22 takes the overhaze's where that is the larger (medium_trace.wesl `medium_apply_aerial`) |
+    | `highbreak` | 1 | makes the high layer's cell patches airy, which seen from below were overlapping round discs of one size on a continuous pale haze. At a patch's margin the erosion takes 0.6 of the coarser cells (tufts of mixed sizes that join) over a wider window (0.06..0.94, so a tuft thins out instead of ending at a rim) and the squaring drops toward 0.15. In its interior the fine term moves 0.8 of the way to the overlap of the two fine cell layers (`min`: smaller irregular flakes where both are high, a disc of one layer alone fades), the fill threshold's lower edge rises by 0.08 (sky between the flakes) and the haze under them keeps 0.45 of its density. All of it scales with how well the cells are resolved, so cells too far to resolve (the horizon) are as without it; no extra read (cloud_archetype_march.wesl `arch_high_cell_density_soft`) |
+    | `high`, `highscale`, `highwisp` | 1, 1, 0.5 | a thin high layer well above the slab, drawn by the march's own pass: cirrocumulus cells, cirrus fibres or both (the cells round dapples kept at constant 1.10 and 1.05 stretch along the wind under a 600 by 150-unit warp at every form so mixed days never divide large drifted coordinates by a spatially varying stretch [design]; the fibres under a purely along-strand 1,500-unit shear and 1,200-unit per-strand stagger applied after fanning with zero across-strand warp, their three scales 3.75, 5.5 and 4.25 times as long along the wind as across — half the original 7.5, 11 and 8.5, after 5.0, 7.3 and 5.7 still read slightly stretched — and their single-octave 12-cell Worley fine scales un-squared and gated by incommensurate broad scales so no regular comb shows [design]; a day between the two blending them; a day's own form is spread evenly over 0..1, so about one shown day in seven has a form of 0.85 or more, and patches reach the fibre end on other days too by the sky's variation), its amount from the weather's upper cloud layer and cloud amount times the day's cover, its form from the day; capped at 0.35 opacity, no ground shadow; the shipped cirrus veil fades out as it comes in. It drifts on its own (`high_drift`), from half of a 2^23-unit wrap; it reads its noise along turned axes, so no wrap length is whole in all its periods and the pattern moves at a wrap: the first comes after about 60,000 seconds of the cloud clock (some 17 hours of play at real time, sooner after long waits), a known limit |
+
+    The lattice's cells are a constant (13). Known limits: the skies for a given save and
+    day differ from those before the update (the per-cloud values, the day's deal and the layout all
+    change), and the same date may look different from one release to the next if a key moves
+    [design]; the day keys read the calendar's own day count of the date plus the hour
+    (sky.rs `SkyState::cloud_day_clock`), so a date has one sky whatever hour a session began and in
+    every save [design]; the cloud image-based light (cloud_ibl.wesl) has neither the high layer nor the
+    cirrus veil's fade under it, so the sky light under a high-layer day is a little off [design]. Cost,
+    read from the shaders, not measured [hypothesis: affordable on the reference machines, not
+    profiled]: the high layer, once per sky pixel that meets it: 1 read of the curl map on clear sky; in
+    a patch of pure cells 3 of the curl map and 2 of the detail volume, of pure fibres 5 and 2, mixed
+    6 and 4; with `highwisp` strictly between 0 and 1 (as shipped) one more curl read for the upwind
+    patch in the pure patches too; on the evening turn one more per patch read (2 in a mixed patch);
+    per
+    density sample of the fair and broken clouds, up to 24 integer hashes for the per-cloud and per-day
+    values (4 each for the edge, body, shapemix and form sets, the tufts' field and the raise; twice
+    that between 21:00 and midnight), one more shape-volume read where `shapemix` has a share and one
+    more map read in the fragments' ring; each lit sample takes two more density samples (its light
+    taps). Detail-volume reads per detailed density sample (the primary sample and the near light
+    tap, where the detail is read at all), with `fringe` at 1 as shipped [code]: the cloud body
+    (`raw1` at or over 0.28) 1, as without the key; the band's inner part (`raw1` under 0.28 and
+    over 0, or at or under 0 with a billow share) 2, the fine read and the coarse one; the band's
+    outer part (`raw1` at or under 0 and no billow share, `f_bil` 0) 1, the coarse read alone (2
+    until the fine read, weighed by 0 there, was skipped). With `fringe` between 0 and 1 the whole
+    band takes 2; at 0 every sample takes 1. Under the overcast and storm deck each deck density sample reads the curl map once more
+    for its domain warp (below), the light taps too, so a lit step takes 3 more curl reads, 6 in the
+    scud's band (its own warp); the light taps must see the same deck as the one drawn, so they
+    keep the warp. Empty air ahead of the form's hashes returns early where no shift can reach a cloud. The CPU ground shadow
+    map (512x512, composed on the main thread) is composed again only when its key moves: the raise's
+    shift along the light in half texels at the most raise, the per-cloud thinning in 1/64, the
+    evening turn in sixteenths, so a raised cloud's shadow lags the sun by under half a texel (about
+    270 world units; the raised clouds are read between the map's texels, so a recompose moves their
+    shadows by that half texel, not by a whole 547-unit texel) and the map is composed about every 4 s with the sun 20 degrees up and every 26 s
+    at 60 (timescale 30; test `ground_key_follows_the_sun_slowly`) [design]. Composing it off the main
+    thread is a follow-up if a profile shows the compose [design].
+    The rain and overcast deck (the overcast and storm archetypes' share of the sky):
+
+    | Key | Shipped | What it does [design] |
+    |---|---|---|
+    | `relief` | 1 | the deck's underside rolls by a smooth field a few kilometres across that moves with the deck: thick parts come down by up to 2,600 units, reach 40 % higher and hold more cover, thin parts the reverse; the shadow field, the cloud IBL and the ground shadows take it |
+    | `deckshade` | 1 | the deck's light follows the column above the point against four columns 18,000 units around (0.4..1.6 of it): dark rolls and lighter thin places, the mean light about as before; the cloud IBL takes it |
+    | `storm` | 1 | the storm weight brings the slab down by up to 2,500 units (the ground shadows' plane with it), darkens the storm deck's light by up to 30 % and its floor by up to 40 % more, and hangs torn low pieces (scud) in its lowest 2,700 units under thick deck (one more read of the shape volume there, and one of the curl map: the scud's lookup is moved by a slow field 91,500 units across, so its tufts do not repeat every 14,250 units, the shape volume's repeat at the scud's scale) |
+    | `rainstorm` | 1 | with the weather's rainy bit the storm archetype takes at least 0.7 of the weights at any cloud amount and all of them from 0.6 (`archetype_weights_rain`) |
+    | `lidcap` | 1 | above cloud amount 0.85 the deck's thinnest few percent keep 0.6 of their cover: brighter patches, not blue gaps |
+    | `deckfog` | 1 | the clouds take the weather's distance fog of only the stretch of their ray in a low layer a twentieth of the fog's range deep, so the deck keeps its contrast overhead and still fades into the fog toward the horizon (medium_trace.wesl `medium_apply_aerial`); weighted by the deck's share of the sky, so a fair sky takes its fog as before, and faded in over the lowest 0.02 of the ray's rise (about 1.1 degrees) so the horizon line seen from high ground shows no step; land, the cloud IBL and the reflections keep their fog |
+    | `underlight` | 1 (the rule's gain) | the deck's underside gets the diffuse light that comes through it: the sky's colour times what a thick layer lets through by the column above (held to 0.3..1.6 against a column of 20), plus a tenth of the horizon's colour; the deck's share takes the larger of it and its own light |
+
+    The deck's share of the clouds' extinction is its weight (overcast plus storm) eased to 0
+    over weights 0.005..0.02, the weight itself from 0.02 up (`arch_deck_gain` in the march, the
+    shadow field and the cloud IBL, `deck_gain` for the ground shadow map; #5492) [design]: under
+    0.005 the deck is not traced, and its share was the weight itself down to that cut, so the
+    last 0.005 of an optically thick deck, a pale veil over the whole sky, went in one frame late
+    in a fade from rain to clear. Each of its two layers is read while its share of the deck's
+    weight is over 0.005 (`ARCH_DECK_LAYER_CUT`; the ground map's layers by the same rule,
+    `ground_deck_weights`): the weights are eased and never reach 0, so a layer a weather change
+    leaves behind (the storm's after storm to overcast) would otherwise be read on every deck sample
+    for good; it stops some 35 s after a 30 s change ends (test `the_deck_fades_out_at_its_cut`),
+    and the deck's normalised cover moves by less than 0.005 when it goes [design].
+    The deck's billows and base undulation (the shape volume read at 0.82 of its frequency, a
+    39,960-unit repeat) and its detail carving (19,980) are read through a slow domain warp, the curl
+    map over 230,000 units moving both lookups, so the deck's lower edge near the horizon shows no
+    evenly spaced lumps [design]; the noise and its cuts are unchanged. The warp is set to reach 6,000
+    units (the scud's 0.35 of the volume, about 5,000 units), but it reads the curl map at level 4,
+    where its two finer octaves are averaged out: the real displacement is about half of that at
+    most and about a fifth to a quarter typically, some 1,200 to 1,500 units for the deck and 1,000
+    to 1,250 for the scud [hypothesis: from the bake, `bake_curl_map`: three curl octaves of equal
+    strength over 64, 32 and 16 texels, the 16-texel box of level 4 keeping about 0.9, 0.6 and 0 of
+    them; not measured]. The cloud image-based light keeps its own top fade on the cells instead of
+    the march's top closing for enlarged clouds.
+    The underside light's strength is one rule by the sky's storm weight (the fourth archetype weight,
+    which `archetype_weights_rain` derives from the weather record's cloud amount and rainy bit, eased
+    over a weather change as the weights are), never by a weather's name: `underlight` times
+    0.4 + 0.6 w_storm, so 0.4 under a plain overcast and 1.0 under a full storm or rain deck
+    (`under_light_rule`, test `underlight_rule_runs_from_overcast_to_storm`) [design: tuned by eye from stills, 13 Dec
+    2026]. Known limit: the cloud image-based light (cloud_ibl.wesl) does not get
+    the underside light, so the light the deck gives the scene does not brighten with it [design]. Not
+    shipped and removed from the code: rain shafts under the deck, a pale band low on the sky under a
+    high-cover deck and a glow of the deck around a lightning strike (the scene's lightning flash and the
+    clouds' broad flash light are as before).
   - *Developer aid*: `NVF_CLOUD_LAB="key=value,..."` sets the look's values without a rebuild (`dens`,
-    `light`, `shadow`, `phase`, the lobes and gains; cloud_archetypes.rs `CloudLab`). It is read only through
-    `dev_aids::var`, so like the aids above it exists in tests, debug builds and a build with the
-    `dev-aids` feature; a release build never reads it and draws with the values given here.
+    `light`, `shadow`, `phase`, the lobes and gains, and every key of the tables above;
+    cloud_archetypes.rs `CloudLab`, `EdgeLab`). Unset keys keep the shipped values. It is read only
+    through `dev_aids::var`, so like the aids above it exists in tests, debug builds and a build with the
+    `dev-aids` feature; a release build never reads it and draws with the values given here (test
+    `shipped_build_ignores_the_cloud_lab_variable`). `NVF_PLAY_DEBUG_CLOUD_DAY=<n>` (the same gate) puts
+    the day keys on day `n`, counting on from there, for stills.
   - Log: `cloud archetypes: cloud amount <a>, weights fair .. broken .. overcast .. storm .., threshold t ..
     (map share above it ..), window ..` when the clouds first draw and whenever the amount moves by more
     than 0.05; `volumetric clouds: drawn by ...` when the march that draws changes (above). GPU spans
