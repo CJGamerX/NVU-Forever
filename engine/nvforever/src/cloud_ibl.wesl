@@ -225,6 +225,18 @@ fn arch_frag_cap(uv: vec2<f32>, d_cap: f32, mip: f32) -> f32 {
     return max(d_cap, 0.5 * ring * f);
 }
 
+// Scalar first channel of `arch_hash3_deal(x, y, 0u, salt)` for `arch_value2` (bit-identical to
+// `arch_hash3_deal(x, y, 0u, salt).x` without unpacking the two unused channels).
+fn arch_hash1_salt(x: u32, y: u32, salt: u32) -> f32 {
+    var h = ((x ^ (salt * 0x632be5abu)) * 0x8da6b343u)
+        ^ ((y + salt * 0x27d4eb2fu) * 0xd8163841u)
+        ^ 0x2c1b3c6du;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    return f32(h & 1023u) * (2.0 / 1023.0) - 1.0;
+}
+
 // LAB deck relief and lid (lab18.x relief, lab18.w lidcap; both 0: no hash) [design]: smooth
 // value noise in -1..1 on the unit torus, on a lattice of `n` cells (whole numbers) a side, the
 // lattice hash's first value (`salt`, deal 0) at the corners (smooth, unlike the per-cloud
@@ -237,10 +249,10 @@ fn arch_value2(uv: vec2<f32>, n: vec2<f32>, salt: u32) -> f32 {
     let ni = vec2<u32>(n);
     let c0 = vec2<u32>(c);
     let c1 = (c0 + vec2<u32>(1u)) % ni;
-    let a = arch_hash3_deal(c0.x, c0.y, 0u, salt).x;
-    let b = arch_hash3_deal(c1.x, c0.y, 0u, salt).x;
-    let d = arch_hash3_deal(c0.x, c1.y, 0u, salt).x;
-    let e = arch_hash3_deal(c1.x, c1.y, 0u, salt).x;
+    let a = arch_hash1_salt(c0.x, c0.y, salt);
+    let b = arch_hash1_salt(c1.x, c0.y, salt);
+    let d = arch_hash1_salt(c0.x, c1.y, salt);
+    let e = arch_hash1_salt(c1.x, c1.y, salt);
     return mix(mix(a, b, s.x), mix(d, e, s.x), s.y);
 }
 
@@ -410,6 +422,11 @@ fn arch_deck_gain(w_deck: f32) -> f32 {
 // longer read once it cannot matter; the cover moves by less than the gate when it goes).
 const ARCH_DECK_LAYER_CUT: f32 = 0.005;
 
+// Symmetric upper cutoff for the cell path under a heavy overcast/storm deck (matching
+// cloud_archetype_march.wesl and cloud_shadow_field.wesl).
+const ARCH_CELLS_FULL: f32 = 0.88;
+const ARCH_CELLS_CUT: f32 = 0.95;
+
 // Fast macro cloud density + height fraction matching `cloud_shadow_field.wesl::shadow_macro_sigma`
 // (2D archetype maps + height LUT only — exact at 32x32 cubemap angular resolution).
 fn ibl_macro_density(pos: vec3<f32>, cam_xz: vec2<f32>) -> vec2<f32> {
@@ -425,7 +442,7 @@ fn ibl_macro_density(pos: vec3<f32>, cam_xz: vec2<f32>) -> vec2<f32> {
     let w_deck = clamp(w.z + w.w, 0.0, 1.0);
 
     var sigma_cells = 0.0;
-    if w_deck < 0.995 {
+    if w_deck < ARCH_CELLS_CUT {
         let lean_uv = vec2<f32>(1.0, 0.55) * (4200.0 * h_norm * inv_span);
         let uv_c = base_uv + lean_uv;
         var pvr = vec3<f32>(0.0);
@@ -487,6 +504,7 @@ fn ibl_macro_density(pos: vec3<f32>, cam_xz: vec2<f32>) -> vec2<f32> {
                 }
             }
         }
+        sigma_cells *= (1.0 - smoothstep(ARCH_CELLS_FULL, ARCH_CELLS_CUT, w_deck));
     }
 
     var sigma_deck = 0.0;
@@ -663,7 +681,7 @@ fn ibl_trace_clouds(origin: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
                 // deck (the storm share's light, and its floor by the height in the slab here, the
                 // lowest 12 %; the scud is in the density's mean only). Without a deck the mix
                 // below takes `cell_lit` alone: skipped.
-                if (vc_arch.lab18.y > 0.0 || vc_arch.lab18.z > 0.0) && overcast_w > 0.0 {
+                if (vc_arch.lab18.y > 0.0 || vc_arch.lab18.z > 0.0) && overcast_w > ARCH_DECK_CUT {
                     let w_storm_l = clamp(vc_arch.weights.w / max(vc_arch.weights.z + vc_arch.weights.w, 1e-5), 0.0, 1.0);
                     let floor_k = 1.0 - 0.40 * vc_arch.lab18.z * w_storm_l * (1.0 - smoothstep(0.0, 0.12, h_norm));
                     let storm_k = 1.0 - 0.30 * vc_arch.lab18.z * w_storm_l;
@@ -695,10 +713,11 @@ fn ibl_trace_clouds(origin: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
                 let hit_xz = (origin + dir * tc).xz;
                 let uv_c = hit_xz * 0.68 * inv_span + vc_arch.map_xform.xy;
                 let w = vc_arch.weights;
-                let c_a = w.x * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 0, 2.0).a
-                    + w.y * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 1, 2.0).a
-                    + w.z * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 2, 2.0).a
-                    + w.w * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 3, 2.0).a;
+                var c_a = 0.0;
+                if w.x > 0.005 { c_a += w.x * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 0, 2.0).a; }
+                if w.y > 0.005 { c_a += w.y * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 1, 2.0).a; }
+                if w.z > 0.005 { c_a += w.z * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 2, 2.0).a; }
+                if w.w > 0.005 { c_a += w.w * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 3, 2.0).a; }
                 let alpha = clamp(c_a * cirrus_strength * 0.42 * vc_arch.lab5.w * smoothstep(420000.0, 190000.0, tc), 0.0, 0.35);
                 if alpha > 1e-4 {
                     let ph_c = min(mix(0.62, ibl_hg(cos_t, 0.64), 0.50), 2.8);

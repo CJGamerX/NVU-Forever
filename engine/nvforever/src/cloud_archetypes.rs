@@ -56,8 +56,8 @@ pub const HEIGHT_LUT_W: u32 = 128;
 pub const HEIGHT_LUT_H: u32 = 8;
 
 /// Tileable 2D displacement map (256×256 RGBA8 with its level chain): RG a divergence-free curl
-/// vector, B and A two unrelated scalars (B the vertical part of the detail's displacement, A
-/// spare) [design].
+/// vector, B and A two independent smooth fBm fields (used by the high cloud layer and warp
+/// helpers) [design].
 pub const CURL_SIZE: u32 = 256;
 pub const CURL_MIPS: u32 = 9;
 
@@ -394,8 +394,14 @@ fn dither_byte(x: f32, px: usize, py: usize, salt: u32) -> u8 {
 
 /// Fill `buf` row by row (`row_len` items a row) on up to `workers` threads: `fill(y, row)`.
 fn par_rows<T: Send>(buf: &mut [T], row_len: usize, workers: usize, fill: impl Fn(usize, &mut [T]) + Sync) {
+    if workers <= 1 {
+        for (y, row) in buf.chunks_mut(row_len).enumerate() {
+            fill(y, row);
+        }
+        return;
+    }
     let rows = buf.len() / row_len;
-    let rows_per_chunk = rows.div_ceil(workers.max(1)).max(1);
+    let rows_per_chunk = rows.div_ceil(workers).max(1);
     let fill = &fill;
     std::thread::scope(|scope| {
         for (chunk_idx, chunk) in buf.chunks_mut(rows_per_chunk * row_len).enumerate() {
@@ -835,26 +841,32 @@ fn build_gpu_images(images: &mut Assets<Image>, baked: &BakedCloudArchetypes) ->
     });
     let height_lut = images.add(lut_img);
 
-    // Level 0 first, then the rest of the chain in place of it (one layer: mip-major order).
-    let level0 = (CURL_SIZE * CURL_SIZE * 4) as usize;
-    let mut curl_img = Image::new(
-        Extent3d { width: CURL_SIZE, height: CURL_SIZE, depth_or_array_layers: 1 },
-        TextureDimension::D2,
-        baked.curl_bytes[..level0].to_vec(),
-        TextureFormat::Rgba8Unorm,
-        RenderAssetUsages::RENDER_WORLD,
-    );
-    curl_img.texture_descriptor.mip_level_count = CURL_MIPS;
-    curl_img.data_order = bevy::render::render_resource::TextureDataOrder::MipMajor;
-    curl_img.data = Some(baked.curl_bytes.clone());
-    curl_img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: ImageAddressMode::Repeat,
-        address_mode_v: ImageAddressMode::Repeat,
-        mag_filter: ImageFilterMode::Linear,
-        min_filter: ImageFilterMode::Linear,
-        mipmap_filter: ImageFilterMode::Linear,
+    // Full mip chain (mip-major order for a single 2D layer).
+    let mut curl_img = Image {
+        data: Some(baked.curl_bytes.clone()),
+        texture_descriptor: bevy::render::render_resource::TextureDescriptor {
+            label: Some("nvf_cloud_curl_map"),
+            size: Extent3d { width: CURL_SIZE, height: CURL_SIZE, depth_or_array_layers: 1 },
+            mip_level_count: CURL_MIPS,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: bevy::render::render_resource::TextureUsages::TEXTURE_BINDING
+                | bevy::render::render_resource::TextureUsages::COPY_DST,
+            view_formats: &[],
+        },
+        sampler: ImageSampler::Descriptor(ImageSamplerDescriptor {
+            address_mode_u: ImageAddressMode::Repeat,
+            address_mode_v: ImageAddressMode::Repeat,
+            mag_filter: ImageFilterMode::Linear,
+            min_filter: ImageFilterMode::Linear,
+            mipmap_filter: ImageFilterMode::Linear,
+            ..default()
+        }),
+        asset_usage: RenderAssetUsages::RENDER_WORLD,
         ..default()
-    });
+    };
+    curl_img.data_order = bevy::render::render_resource::TextureDataOrder::MipMajor;
     let curl_map = images.add(curl_img);
 
     CloudArchetypeAssets { archetype_array, height_lut, curl_map, shape: None, detail: None, detail_means: [0.5; 2] }
@@ -1627,8 +1639,9 @@ pub fn tuft_field(uv: Vec2, l15: Vec4) -> f32 {
     smooth_field(uv, l15, 1)
 }
 
-/// `arch_raise_field`'s channel `ch` (0 the raise, 1 the tufts) at `uv` on the day of `l15`.
-fn smooth_field(uv: Vec2, l15: Vec4, ch: usize) -> f32 {
+/// `arch_raise_field`'s channels `[x, y]` (0 the raise, 1 the tufts) at `uv` on the day of `l15`,
+/// computed in a single lattice evaluation so callers needing both do not re-hash the corners.
+fn smooth_field_xy(uv: Vec2, l15: Vec4) -> [f32; 2] {
     let n = RAISE_CELLS;
     let q = (uv - uv.floor()) * n;
     let cell = q.floor().min(Vec2::splat(n - 1.0));
@@ -1637,17 +1650,29 @@ fn smooth_field(uv: Vec2, l15: Vec4, ch: usize) -> f32 {
     let (x0, y0) = (cell.x as u32, cell.y as u32);
     let (x1, y1) = ((x0 + 1) % ni, (y0 + 1) % ni);
     let lattice = |deal: u32| {
-        let h = |x: u32, y: u32| lattice_hash3_deal(x, y, deal, 4)[ch];
-        let v0 = h(x0, y0) + (h(x1, y0) - h(x0, y0)) * f.x;
-        let v1 = h(x0, y1) + (h(x1, y1) - h(x0, y1)) * f.x;
-        v0 + (v1 - v0) * f.y
+        let h00 = lattice_hash3_deal(x0, y0, deal, 4);
+        let h10 = lattice_hash3_deal(x1, y0, deal, 4);
+        let h01 = lattice_hash3_deal(x0, y1, deal, 4);
+        let h11 = lattice_hash3_deal(x1, y1, deal, 4);
+        let lerp_ch = |ch: usize| {
+            let v0 = h00[ch] + (h10[ch] - h00[ch]) * f.x;
+            let v1 = h01[ch] + (h11[ch] - h01[ch]) * f.x;
+            v0 + (v1 - v0) * f.y
+        };
+        [lerp_ch(0), lerp_ch(1)]
     };
     let v = lattice(l15.x as u32);
     if l15.z > 0.0 {
-        v + (lattice(l15.y as u32) - v) * l15.z
+        let b = lattice(l15.y as u32);
+        [v[0] + (b[0] - v[0]) * l15.z, v[1] + (b[1] - v[1]) * l15.z]
     } else {
         v
     }
+}
+
+/// `arch_raise_field`'s channel `ch` (0 the raise, 1 the tufts) at `uv` on the day of `l15`.
+fn smooth_field(uv: Vec2, l15: Vec4, ch: usize) -> f32 {
+    smooth_field_xy(uv, l15)[ch]
 }
 
 /// [`raise_field`]'s lattice: cells a side across the maps' repeat (70,000 units each) [design].
@@ -2461,6 +2486,101 @@ type ArchetypeBindKey = (
     AssetId<Image>,
 );
 
+type ShadowMarchBindKey = (
+    bevy::render::render_resource::BufferId,
+    bevy::render::render_resource::TextureViewId,
+    bevy::render::render_resource::TextureViewId,
+);
+
+/// Quantized input key for `cloud_shadow_field.wesl` (`shadow_march` + separable blur).
+/// `cloud_shadow_field.wesl` operates in canonical periodic map-UV space `[0, 1)^2` and never
+/// reads `map_xform.xy` (drift), camera state, or lighting colours, so steady frames with
+/// unchanged weights, cover, sun direction, and shape/lab terms can skip the 3-dispatch compute
+/// pass without visual drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShadowFieldKey {
+    arr: AssetId<Image>,
+    lut: AssetId<Image>,
+    quant: [i32; 16],
+    bits: [u32; 39],
+}
+
+impl ShadowFieldKey {
+    pub(crate) fn from_uniform(u: &CloudArchetypeUniform, arr: AssetId<Image>, lut: AssetId<Image>) -> Self {
+        let q = |v: f32, scale: f32| -> i32 {
+            if v.is_finite() {
+                (v * scale).round() as i32
+            } else {
+                i32::MIN
+            }
+        };
+        let b = |v: f32| -> u32 { if v == 0.0 { 0 } else { v.to_bits() } };
+        Self {
+            arr,
+            lut,
+            quant: [
+                q(u.weights.x, 1024.0),
+                q(u.weights.y, 1024.0),
+                q(u.weights.z, 1024.0),
+                q(u.weights.w, 1024.0),
+                q(u.map_xform.w, 1024.0),
+                q(u.light_dir.x, 1024.0),
+                q(u.light_dir.y, 1024.0),
+                q(u.light_dir.z, 1024.0),
+                q(u.domain.y, 1.0),
+                q(u.ground_bounce.w, 100_000.0),
+                q(u.shape.y, 1024.0),
+                q(u.shape.z, 1024.0),
+                q(u.carve.x, 1024.0),
+                q(u.carve.w, 256.0),
+                q(u.lab15.z, 256.0),
+                q(u.lab14.x, 512.0),
+            ],
+            bits: [
+                b(u.map_xform.z),
+                b(u.flash.w),
+                b(u.shape.x),
+                b(u.shape2.x),
+                b(u.shape2.y),
+                b(u.shape2.z),
+                b(u.shape2.w),
+                b(u.carve.y),
+                b(u.carve.z),
+                b(u.lab0.y),
+                b(u.lab1.x),
+                b(u.lab5.z),
+                b(u.lab7.z),
+                b(u.lab7.w),
+                b(u.lab8.x),
+                b(u.lab9.x),
+                b(u.lab9.y),
+                b(u.lab9.z),
+                b(u.lab10.z),
+                b(u.lab11.x),
+                b(u.lab12.x),
+                b(u.lab12.y),
+                b(u.lab12.z),
+                b(u.lab12.w),
+                b(u.lab14.y),
+                b(u.lab14.z),
+                b(u.lab14.w),
+                b(u.lab15.x),
+                b(u.lab15.y),
+                b(u.lab16.x),
+                b(u.lab16.y),
+                b(u.lab17.x),
+                b(u.lab17.y),
+                b(u.lab17.z),
+                b(u.lab17.w),
+                b(u.lab18.x),
+                b(u.lab18.z),
+                b(u.lab18.w),
+                b(u.lab19.x),
+            ],
+        }
+    }
+}
+
 /// Persistent GPU resources for the Physical Cloud Archetype pass (`@group(2)`)
 /// and its 256×256 blurred Cloud Shadow Field compute pass.
 #[derive(Resource)]
@@ -2476,6 +2596,10 @@ pub struct CloudArchetypeGpu {
     shadow_march_pipeline: CachedComputePipelineId,
     shadow_blur_h_pipeline: CachedComputePipelineId,
     shadow_blur_v_pipeline: CachedComputePipelineId,
+    shadow_march_bg: Option<(ShadowMarchBindKey, BindGroup)>,
+    shadow_blur_h_bg: Option<BindGroup>,
+    shadow_blur_v_bg: Option<BindGroup>,
+    last_shadow_key: Option<ShadowFieldKey>,
     bind_group: Option<(ArchetypeBindKey, BindGroup)>,
     ready: bool,
 }
@@ -2605,142 +2729,169 @@ impl CloudArchetypeCpuMaps {
     /// ([`GroundLab`]: the per-cloud density, the thin fade), so the ground shadows thin where the
     /// clouds do. With them off ([`GroundLab::default`]) the map is the one without the lab.
     pub fn compose_shadow_map_lab(&self, weights: [f32; 4], mean_cover: f32, lab: &GroundLab) -> Vec<u8> {
-        let n = (ARCHETYPE_SIZE * ARCHETYPE_SIZE) as usize;
+        let side = ARCHETYPE_SIZE as usize;
+        let n = side * side;
         let cover_gain = (0.86 + 0.36 * mean_cover.clamp(0.0, 1.0)).clamp(0.86, 1.24);
         let overcast = (weights[2] + 0.85 * weights[3]).clamp(0.0, 1.0);
         let tau = 3.55 - 0.90 * overcast;
         let shape = shape_params(weights, mean_cover);
         let cells_w: f32 = weights[..2].iter().filter(|w| **w > 1e-4).sum();
         let deck_w = ground_deck_weights(weights);
+        let deck_active = deck_w[0] > 0.0 || deck_w[1] > 0.0;
+        let lab_on = lab.on();
+        let deck_lab_on = lab.deck_on() && deck_active;
+        let inv_cells = if cells_w > 0.0 { 1.0 / (255.0 * cells_w) } else { 0.0 };
+        let inv_side = 1.0 / side as f32;
+        let inv_window = 1.0 / shape.window.max(0.01);
+        let march_cov_scale = 0.76 + 0.42 * smoothstep(0.08, 0.90, mean_cover);
+        let workers = if lab_on || deck_lab_on {
+            std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).clamp(1, 8)
+        } else {
+            1
+        };
         let mut raw = vec![1.0f32; n];
-        let mut hist = [0u32; 256];
-        for (i, slot) in raw.iter_mut().enumerate() {
-            let mut opt = 0.0f32;
-            // Fair and broken: the blended percentile against the threshold, as the shader does,
-            // with its floor under thin coverage; the column's top from the vigour.
-            if cells_w > 0.0 {
-                let (mut p, mut v) = (0.0f32, 0.0f32);
-                for (k, &w) in weights[..2].iter().enumerate() {
-                    if w > 1e-4 {
-                        let [r, g] = self.rg[k][i];
-                        p += w * f32::from(r);
-                        v += w * f32::from(g);
+        par_rows(&mut raw, side, workers, |ty, row| {
+            let row_base = ty * side;
+            let uv_y = (ty as f32 + 0.5) * inv_side;
+            for (tx, slot) in row.iter_mut().enumerate() {
+                let i = row_base + tx;
+                let mut opt = 0.0f32;
+                // Fair and broken: the blended percentile against the threshold, as the shader does,
+                // with its floor under thin coverage; the column's top from the vigour.
+                if cells_w > 0.0 {
+                    let (mut p, mut v) = (0.0f32, 0.0f32);
+                    for (k, &w) in weights[..2].iter().enumerate() {
+                        if w > 1e-4 {
+                            let [r, g] = self.rg[k][i];
+                            p += w * f32::from(r);
+                            v += w * f32::from(g);
+                        }
                     }
-                }
-                let inv = 1.0 / (255.0 * cells_w);
-                if !lab.on() {
-                    let cov = shape.cover(p * inv);
-                    let cov = cov * smoothstep(0.10, 0.26, cov);
-                    opt += cells_w * cov * (0.35 + 0.65 * shape.top_at(v * inv));
-                } else {
-                    let side = ARCHETYPE_SIZE as usize;
-                    let (tx, ty) = (i % side, i / side);
-                    let uv = Vec2::new(tx as f32 + 0.5, ty as f32 + 0.5) / side as f32;
-                    // LAB varheight: a raised cloud casts from higher up, so the cloud whose shadow
-                    // falls on this point of the floor's map lies further along the light (one
-                    // step: the raise read here, then the cloud's own read there).
-                    let (uv, p, v, raise) = if lab.l19.x > 0.0 {
-                        let r0 = cloud_raise(lab.l19, weights, raise_field(uv, lab.l15));
-                        let uv_s = uv + lab.raise_shift * r0;
-                        let uv_s = uv_s - uv_s.floor();
-                        // Read between the texels (bilinear, wrapping), not the nearest one: a key
-                        // step of half a texel then moves a raised cloud's shadow by half a texel,
-                        // not a whole one on the frames it crosses a texel's middle.
-                        let (x, y) = (uv_s.x * side as f32 - 0.5, uv_s.y * side as f32 - 0.5);
-                        let (x0, y0) = (x.floor(), y.floor());
-                        let (fx, fy) = (x - x0, y - y0);
-                        let wrap = |c: f32| (c as i64).rem_euclid(side as i64) as usize;
-                        let (xa, xb, ya, yb) = (wrap(x0), wrap(x0 + 1.0), wrap(y0), wrap(y0 + 1.0));
-                        let taps = [(ya * side + xa, (1.0 - fx) * (1.0 - fy)), (ya * side + xb, fx * (1.0 - fy)), (yb * side + xa, (1.0 - fx) * fy), (yb * side + xb, fx * fy)];
-                        let (mut ps, mut vs) = (0.0f32, 0.0f32);
-                        for (k, &w) in weights[..2].iter().enumerate() {
-                            if w > 1e-4 {
-                                for &(j, t) in &taps {
-                                    let [r, g] = self.rg[k][j];
-                                    ps += w * t * f32::from(r);
-                                    vs += w * t * f32::from(g);
+                    if !lab_on {
+                        let cov = shape.cover(p * inv_cells);
+                        let cov = cov * smoothstep(0.10, 0.26, cov);
+                        opt += cells_w * cov * (0.35 + 0.65 * shape.top_at(v * inv_cells));
+                    } else {
+                        let uv = Vec2::new((tx as f32 + 0.5) * inv_side, uv_y);
+                        // LAB varheight: a raised cloud casts from higher up, so the cloud whose shadow
+                        // falls on this point of the floor's map lies further along the light (one
+                        // step: the raise read here, then the cloud's own read there).
+                        let (uv, p, v, raise, tv_cached) = if lab.l19.x > 0.0 {
+                            let r0 = cloud_raise(lab.l19, weights, raise_field(uv, lab.l15));
+                            let uv_s = uv + lab.raise_shift * r0;
+                            let uv_s = uv_s - uv_s.floor();
+                            // Read between the texels (bilinear, wrapping), not the nearest one: a key
+                            // step of half a texel then moves a raised cloud's shadow by half a texel,
+                            // not a whole one on the frames it crosses a texel's middle.
+                            let (x, y) = (uv_s.x * side as f32 - 0.5, uv_s.y * side as f32 - 0.5);
+                            let (x0, y0) = (x.floor(), y.floor());
+                            let (fx, fy) = (x - x0, y - y0);
+                            let wrap = |c: f32| (c as i64).rem_euclid(side as i64) as usize;
+                            let (xa, xb, ya, yb) = (wrap(x0), wrap(x0 + 1.0), wrap(y0), wrap(y0 + 1.0));
+                            let taps = [
+                                (ya * side + xa, (1.0 - fx) * (1.0 - fy)),
+                                (ya * side + xb, fx * (1.0 - fy)),
+                                (yb * side + xa, (1.0 - fx) * fy),
+                                (yb * side + xb, fx * fy),
+                            ];
+                            let (mut ps, mut vs) = (0.0f32, 0.0f32);
+                            for (k, &w) in weights[..2].iter().enumerate() {
+                                if w > 1e-4 {
+                                    for &(j, t) in &taps {
+                                        let [r, g] = self.rg[k][j];
+                                        ps += w * t * f32::from(r);
+                                        vs += w * t * f32::from(g);
+                                    }
                                 }
                             }
+                            let sf = smooth_field_xy(uv_s, lab.l15);
+                            (uv_s, ps, vs, cloud_raise(lab.l19, weights, sf[0]), Some(sf[1]))
+                        } else {
+                            (uv, p, v, 0.0, None)
+                        };
+                        // The cloud's form (varsize, tufts, varflat) and the fragments, as the march.
+                        let [shift, flat_k] = if lab.l17.truncate() != Vec3::ZERO {
+                            let tv = if lab.l17.y > 0.0 {
+                                tv_cached.unwrap_or_else(|| tuft_field(uv, lab.l15))
+                            } else {
+                                0.0
+                            };
+                            cloud_form(lab.l17, cloud_vars(uv, lab.l15, 3), tv)
+                        } else {
+                            [0.0, 1.0]
+                        };
+                        let mut d_cap = (p * inv_cells - shape.t) * inv_window - shift;
+                        if lab.l17.w > 0.0 && d_cap <= 0.0 && d_cap > -0.5 {
+                            let uv2 = Vec2::new(3.0 * uv.x + uv.y, 3.0 * uv.y - uv.x) + Vec2::new(0.373, 0.619);
+                            let uv2 = uv2 - uv2.floor();
+                            let j = ((uv2.y * side as f32) as usize).min(side - 1) * side + ((uv2.x * side as f32) as usize).min(side - 1);
+                            let mut pf = 0.0f32;
+                            for (k, &w) in weights[..2].iter().enumerate() {
+                                if w > 1e-4 {
+                                    pf += w * f32::from(self.rg[k][j][0]);
+                                }
+                            }
+                            d_cap = frag_cap(lab.l17, d_cap, pf * inv_cells);
                         }
-                        (uv_s, ps, vs, cloud_raise(lab.l19, weights, raise_field(uv_s, lab.l15)))
-                    } else {
-                        (uv, p, v, 0.0)
-                    };
-                    // The cloud's form (varsize, tufts, varflat) and the fragments, as the march.
-                    let [shift, flat_k] = if lab.l17.truncate() != Vec3::ZERO {
-                        let tv = if lab.l17.y > 0.0 { tuft_field(uv, lab.l15) } else { 0.0 };
-                        cloud_form(lab.l17, cloud_vars(uv, lab.l15, 3), tv)
-                    } else {
-                        [0.0, 1.0]
-                    };
-                    let mut d_cap = (p * inv - shape.t) / shape.window.max(0.01) - shift;
-                    if lab.l17.w > 0.0 && d_cap <= 0.0 && d_cap > -0.5 {
-                        let uv2 = Vec2::new(3.0 * uv.x + uv.y, 3.0 * uv.y - uv.x) + Vec2::new(0.373, 0.619);
-                        let uv2 = uv2 - uv2.floor();
-                        let j = ((uv2.y * side as f32) as usize).min(side - 1) * side + ((uv2.x * side as f32) as usize).min(side - 1);
-                        let mut pf = 0.0f32;
-                        for (k, &w) in weights[..2].iter().enumerate() {
-                            if w > 1e-4 {
-                                pf += w * f32::from(self.rg[k][j][0]);
+                        let cov = d_cap.clamp(0.0, 1.0);
+                        let cov = cov * smoothstep(0.10, 0.26, cov);
+                        // A raised cloud keeps its height unless it would pass the slab's top (the
+                        // shaders' `top_c`).
+                        let top = shape.top_at(v * inv_cells) * flat_k;
+                        let top = if raise > 0.0 { top.min(1.0 - raise) } else { top };
+                        let mut cell_opt = cells_w * cov * (0.35 + 0.65 * top);
+                        if cell_opt > 0.0 {
+                            cell_opt *= thin_keep(lab.l16, d_cap);
+                            if lab.l14.x != 0.0 {
+                                let cw = cloud_vars(uv, lab.l15, 1);
+                                cell_opt *= 1.0 - lab.l14.x * (0.5 + 0.5 * cw[0]);
                             }
                         }
-                        d_cap = frag_cap(lab.l17, d_cap, pf * inv);
+                        opt += cell_opt;
                     }
-                    let cov = d_cap.clamp(0.0, 1.0);
-                    let cov = cov * smoothstep(0.10, 0.26, cov);
-                    // A raised cloud keeps its height unless it would pass the slab's top (the
-                    // shaders' `top_c`).
-                    let top = shape.top_at(v * inv) * flat_k;
-                    let top = if raise > 0.0 { top.min(1.0 - raise) } else { top };
-                    let mut cell_opt = cells_w * cov * (0.35 + 0.65 * top);
-                    if cell_opt > 0.0 {
-                        cell_opt *= thin_keep(lab.l16, d_cap);
-                        if lab.l14.x != 0.0 {
-                            let cw = cloud_vars(uv, lab.l15, 1);
-                            cell_opt *= 1.0 - lab.l14.x * (0.5 + 0.5 * cw[0]);
-                        }
-                    }
-                    opt += cell_opt;
                 }
-            }
-            // LAB relief and lidcap: the deck's cover and top factors here (1 and 1 without).
-            let deck_k = if lab.deck_on() && weights[2] + weights[3] > 1e-4 {
-                let side = ARCHETYPE_SIZE as usize;
-                let uv = Vec2::new((i % side) as f32 + 0.5, (i / side) as f32 + 0.5) / side as f32;
-                let [_, top_k, cov_k] = deck_terms(lab.l18, mean_cover, deck_relief(lab.l18, uv));
-                [top_k, cov_k]
-            } else {
-                [1.0, 1.0]
-            };
-            // Overcast and storm: the baked optical thickness `cov * (0.35 + 0.65 * height)`, each
-            // by its weight as the shaders take the deck ([`ground_deck_weights`]).
-            for (k, &w) in deck_w.iter().enumerate().map(|(j, w)| (j + 2, w)) {
-                if w > 0.0 {
-                    let [r, g] = self.rg[k][i];
-                    let mut cov = f32::from(r) * (1.0 / 255.0);
-                    let mut h = f32::from(g) * (1.0 / 255.0);
-                    if lab.deck_on() {
-                        cov = (cov * deck_k[1]).clamp(0.0, 1.0);
-                        h = (h * deck_k[0]).clamp(0.0, 1.0);
-                        // LAB storm: the scud under thick storm deck (its mean share, as the shadow field).
-                        if k == 3 && lab.l18.z > 0.0 {
-                            let march_cov = (cov * (0.76 + 0.42 * smoothstep(0.08, 0.90, mean_cover))).min(1.0);
-                            opt += w * lab.l18.z * smoothstep(0.5, 0.9, march_cov) * 0.25;
+                // LAB relief and lidcap: the deck's cover and top factors here (1 and 1 without).
+                // Skipped when `deck_w` is zero (`w_deck <= DECK_CUT`) so fair skies after a fade
+                // never compute unused relief hashes.
+                let deck_k = if deck_lab_on {
+                    let uv = Vec2::new((tx as f32 + 0.5) * inv_side, uv_y);
+                    let [_, top_k, cov_k] = deck_terms(lab.l18, mean_cover, deck_relief(lab.l18, uv));
+                    [top_k, cov_k]
+                } else {
+                    [1.0, 1.0]
+                };
+                // Overcast and storm: the baked optical thickness `cov * (0.35 + 0.65 * height)`, each
+                // by its weight as the shaders take the deck ([`ground_deck_weights`]).
+                for (k, &w) in deck_w.iter().enumerate().map(|(j, w)| (j + 2, w)) {
+                    if w > 0.0 {
+                        let [r, g] = self.rg[k][i];
+                        let mut cov = f32::from(r) * (1.0 / 255.0);
+                        let mut h = f32::from(g) * (1.0 / 255.0);
+                        if deck_lab_on {
+                            cov = (cov * deck_k[1]).clamp(0.0, 1.0);
+                            h = (h * deck_k[0]).clamp(0.0, 1.0);
+                            // LAB storm: the scud under thick storm deck (its mean share, as the shadow field).
+                            if k == 3 && lab.l18.z > 0.0 {
+                                let march_cov = (cov * march_cov_scale).min(1.0);
+                                opt += w * lab.l18.z * smoothstep(0.5, 0.9, march_cov) * 0.25;
+                            }
                         }
+                        let thickness = (cov * (0.35 + 0.65 * h)).clamp(0.0, 1.0);
+                        opt += w * (((thickness * 255.0 + 0.5) as u8) as f32 * (1.0 / 255.0)) * cover_gain;
                     }
-                    let thickness = (cov * (0.35 + 0.65 * h)).clamp(0.0, 1.0);
-                    opt += w * (((thickness * 255.0 + 0.5) as u8) as f32 * (1.0 / 255.0)) * cover_gain;
                 }
+                *slot = (-tau * opt.clamp(0.0, 1.25)).exp().clamp(0.0, 1.0);
             }
-            let t = (-tau * opt.clamp(0.0, 1.25)).exp().clamp(0.0, 1.0);
-            *slot = t;
-            hist[((t * 255.0 + 0.5) as usize).min(255)] += 1;
-        }
+        });
         // Under overcast/storm decks, gently lift the 92nd-percentile sky breaks toward full sun
         // so bright breaks cast unmistakable luminous pools across the Mojave valley without
         // crushing uniform overcast flat.
         let mut ref_t = 1.0f32;
         if overcast > 0.15 {
+            let mut hist = [0u32; 256];
+            for &t in &raw {
+                hist[((t * 255.0 + 0.5) as usize).min(255)] += 1;
+            }
             let target = ((n as f32) * 0.92) as u32;
             let mut acc = 0u32;
             for (bin, &cnt) in hist.iter().enumerate() {
@@ -3774,6 +3925,10 @@ fn init_cloud_archetype_gpu(
         shadow_march_pipeline,
         shadow_blur_h_pipeline,
         shadow_blur_v_pipeline,
+        shadow_march_bg: None,
+        shadow_blur_h_bg: None,
+        shadow_blur_v_bg: None,
+        last_shadow_key: None,
         bind_group: None,
         ready: false,
     });
@@ -3857,33 +4012,61 @@ pub(crate) fn prepare_cloud_archetype(
                 gpu.bind_group = Some((key, bg));
             }
         }
+        let shadow_key = (buf.id(), arr_gpu.texture_view.id(), lut_gpu.texture_view.id());
+        if gpu.shadow_march_bg.as_ref().is_none_or(|(k, _)| *k != shadow_key) {
+            let march_layout = cache.get_bind_group_layout(&gpu.shadow_march_layout);
+            if let Some(binding) = gpu.uniform.binding() {
+                let march_bg = device.create_bind_group(
+                    "nvf_cloud_shadow_march_bg",
+                    &march_layout,
+                    &BindGroupEntries::sequential((
+                        binding,
+                        &arr_gpu.texture_view,
+                        &lut_gpu.texture_view,
+                        &gpu.repeat_sampler,
+                        &gpu.clamp_sampler,
+                        &gpu.shadow_a_view,
+                    )),
+                );
+                gpu.shadow_march_bg = Some((shadow_key, march_bg));
+                gpu.last_shadow_key = None;
+            }
+        }
+        if gpu.shadow_blur_h_bg.is_none() || gpu.shadow_blur_v_bg.is_none() {
+            let blur_layout = cache.get_bind_group_layout(&gpu.shadow_blur_layout);
+            gpu.shadow_blur_h_bg = Some(device.create_bind_group(
+                "nvf_cloud_shadow_blur_h_bg",
+                &blur_layout,
+                &BindGroupEntries::with_indices(((6, &gpu.shadow_a_view), (7, &gpu.shadow_b_view))),
+            ));
+            gpu.shadow_blur_v_bg = Some(device.create_bind_group(
+                "nvf_cloud_shadow_blur_v_bg",
+                &blur_layout,
+                &BindGroupEntries::with_indices(((6, &gpu.shadow_b_view), (7, &gpu.shadow_a_view))),
+            ));
+        }
         gpu.ready = gpu.bind_group.is_some();
     }
 }
 
-/// The field is world-anchored (it depends on the uniform alone, not on the view), so it is
-/// computed once a frame, by the first 3D camera's graph; the views after it read that one. Under
-/// [`MIN_DRAWN_AMOUNT`] nothing reads it (the march and cloud_ibl.wesl return before sampling
-/// it), so nothing is computed.
+/// The field is world-anchored (it depends on canonical map-UV uniform terms alone, not on the
+/// view or cloud drift `map_xform.xy`), so it is computed at most once a frame and skipped when
+/// its quantized [`ShadowFieldKey`] is unchanged since the last dispatch. Under [`MIN_DRAWN_AMOUNT`]
+/// nothing reads it (the march and cloud_ibl.wesl return before sampling it), so nothing is computed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_cloud_shadow_field(
     extracted: Res<ExtractedCloudArchetype>,
-    gpu: Option<Res<CloudArchetypeGpu>>,
-    gpu_images: Res<RenderAssets<GpuImage>>,
+    mut gpu: Option<ResMut<CloudArchetypeGpu>>,
     cache: Res<PipelineCache>,
-    device: Res<RenderDevice>,
     frame: Res<bevy::diagnostic::FrameCount>,
     mut computed: Local<Option<u32>>,
     mut ctx: RenderContext,
 ) {
-    let Some(gpu) = gpu.as_deref() else { return };
+    let Some(gpu) = gpu.as_deref_mut() else { return };
     if !extracted.active || !gpu.ready || *computed == Some(frame.0) || !drawn_amount(extracted.uniform.map_xform.w) {
         return;
     }
     let (Some(arr_h), Some(lut_h)) = (extracted.archetype_array.as_ref(), extracted.height_lut.as_ref()) else {
-        return;
-    };
-    let (Some(arr_gpu), Some(lut_gpu)) = (gpu_images.get(arr_h.id()), gpu_images.get(lut_h.id())) else {
         return;
     };
     let (Some(p_march), Some(p_bh), Some(p_bv)) = (
@@ -3893,32 +4076,18 @@ pub(crate) fn compute_cloud_shadow_field(
     ) else {
         return;
     };
-    let Some(uniform_binding) = gpu.uniform.binding() else { return };
-
-    let march_layout = cache.get_bind_group_layout(&gpu.shadow_march_layout);
-    let march_bg = device.create_bind_group(
-        "nvf_cloud_shadow_march_bg",
-        &march_layout,
-        &BindGroupEntries::sequential((
-            uniform_binding,
-            &arr_gpu.texture_view,
-            &lut_gpu.texture_view,
-            &gpu.repeat_sampler,
-            &gpu.clamp_sampler,
-            &gpu.shadow_a_view,
-        )),
-    );
-    let blur_layout = cache.get_bind_group_layout(&gpu.shadow_blur_layout);
-    let blur_h_bg = device.create_bind_group(
-        "nvf_cloud_shadow_blur_h_bg",
-        &blur_layout,
-        &BindGroupEntries::with_indices(((6, &gpu.shadow_a_view), (7, &gpu.shadow_b_view))),
-    );
-    let blur_v_bg = device.create_bind_group(
-        "nvf_cloud_shadow_blur_v_bg",
-        &blur_layout,
-        &BindGroupEntries::with_indices(((6, &gpu.shadow_b_view), (7, &gpu.shadow_a_view))),
-    );
+    let (Some((_, march_bg)), Some(blur_h_bg), Some(blur_v_bg)) = (
+        gpu.shadow_march_bg.as_ref(),
+        gpu.shadow_blur_h_bg.as_ref(),
+        gpu.shadow_blur_v_bg.as_ref(),
+    ) else {
+        return;
+    };
+    let key = ShadowFieldKey::from_uniform(&extracted.uniform, arr_h.id(), lut_h.id());
+    if gpu.last_shadow_key == Some(key) {
+        *computed = Some(frame.0);
+        return;
+    }
 
     let wg = SHADOW_FIELD_SIZE.div_ceil(8);
     let diagnostics = ctx.diagnostic_recorder();
@@ -3929,15 +4098,16 @@ pub(crate) fn compute_cloud_shadow_field(
     });
     let span = diagnostics.time_span(&mut pass, "nvf_cloud_shadow_field");
     pass.set_pipeline(p_march);
-    pass.set_bind_group(0, &march_bg, &[]);
+    pass.set_bind_group(0, march_bg, &[]);
     pass.dispatch_workgroups(wg, wg, 1);
     pass.set_pipeline(p_bh);
-    pass.set_bind_group(0, &blur_h_bg, &[]);
+    pass.set_bind_group(0, blur_h_bg, &[]);
     pass.dispatch_workgroups(wg, wg, 1);
     pass.set_pipeline(p_bv);
-    pass.set_bind_group(0, &blur_v_bg, &[]);
+    pass.set_bind_group(0, blur_v_bg, &[]);
     pass.dispatch_workgroups(wg, wg, 1);
     span.end(&mut pass);
+    gpu.last_shadow_key = Some(key);
     *computed = Some(frame.0);
 }
 
@@ -6752,5 +6922,111 @@ mod tests {
         st.update(Vec3::ZERO, Vec2::new(1200.0, -400.0), Vec2::X, (20_000.0, 26_000.0), 2.5, false);
         let p2 = st.update(Vec3::new(0.9, 0.9, 1.0), Vec2::new(1200.0, -400.0), Vec2::X, (20_000.0, 26_000.0), 8.0, false);
         assert!((p2.truncate() - p1.truncate()).length() > 100.0, "new strike should pick a distinct location");
+    }
+
+    #[test]
+    fn shadow_field_key_ignores_drift_and_tracks_shadow_inputs() {
+        let arr = AssetId::<Image>::default();
+        let lut = AssetId::<Image>::default();
+        let base = CloudArchetypeUniform {
+            weights: Vec4::new(0.9, 0.1, 0.0, 0.0),
+            map_xform: Vec4::new(0.12, 0.34, 1.0 / ARCHETYPE_WORLD_SPAN, 0.35),
+            light_dir: Vec4::new(0.3, 0.9, 0.2, 1.0),
+            domain: Vec4::new(22_000.0, 26_000.0, 1e6, 620_000.0),
+            ground_bounce: Vec4::new(0.2, 0.15, 0.1, 0.0019),
+            lab18: EdgeLab::SHIPPED.uniform_deck(),
+            ..Default::default()
+        };
+        let k0 = ShadowFieldKey::from_uniform(&base, arr, lut);
+
+        // Pure drift, sky/sun colours, flash, and camera-only fields must not invalidate the key.
+        let mut drifted = base;
+        drifted.map_xform.x = 0.87;
+        drifted.map_xform.y = 0.65;
+        drifted.sun_color = Vec4::new(5.0, 4.0, 3.0, 99.0);
+        drifted.sky_upper = Vec4::new(0.1, 0.2, 0.8, 1.0);
+        drifted.sky_horizon = Vec4::new(0.4, 0.5, 0.6, 0.9);
+        drifted.wind = Vec4::new(12345.0, 67890.0, -1.0, 1.0);
+        drifted.lab20 = Vec4::new(100.0, 200.0, 0.5, 1.0);
+        assert_eq!(ShadowFieldKey::from_uniform(&drifted, arr, lut), k0);
+
+        // Sun direction, weights, cover amount, and deck relief must invalidate the key.
+        let mut moved_sun = base;
+        moved_sun.light_dir.x += 0.005;
+        assert_ne!(ShadowFieldKey::from_uniform(&moved_sun, arr, lut), k0);
+
+        let mut moved_w = base;
+        moved_w.weights = Vec4::new(0.85, 0.1, 0.05, 0.0);
+        assert_ne!(ShadowFieldKey::from_uniform(&moved_w, arr, lut), k0);
+
+        let mut moved_cov = base;
+        moved_cov.map_xform.w = 0.40;
+        assert_ne!(ShadowFieldKey::from_uniform(&moved_cov, arr, lut), k0);
+
+        let mut moved_rel = base;
+        moved_rel.lab18.x = 0.0;
+        assert_ne!(ShadowFieldKey::from_uniform(&moved_rel, arr, lut), k0);
+    }
+
+    #[test]
+    fn deck_lighting_gates_at_cut_and_skips_dead_shipped_work() {
+        let march = include_str!("cloud_archetype_march.wesl");
+        let ibl = include_str!("cloud_ibl.wesl");
+        let field = include_str!("cloud_shadow_field.wesl");
+        // Post-transition leak fix: deck underside lighting and 4-tap shade stop at ARCH_DECK_CUT.
+        assert!(march.contains("if vc_arch.lab21.y > 0.0 && rl.w_deck > ARCH_DECK_CUT {"));
+        assert!(march.contains("if (vc_arch.lab18.y > 0.0 || vc_arch.lab18.z > 0.0) && rl.w_deck > ARCH_DECK_CUT {"));
+        assert!(ibl.contains("if (vc_arch.lab18.y > 0.0 || vc_arch.lab18.z > 0.0) && overcast_w > ARCH_DECK_CUT {"));
+        // Shadow field has the same d_hi early-out before arch_cloud_form as the march.
+        assert!(field.contains("if d_hi > select(0.0, -0.5, vc_arch.lab17.w > 0.0) {"));
+        // Dead function removed.
+        assert!(!march.contains("fn arch_sample_shape("));
+        // Highbreak 1.0 skips the superseded arch_high_cell_density evaluation.
+        assert!(march.contains("if high_break >= 1.0 {"));
+    }
+
+    #[test]
+    fn smooth_field_xy_matches_raise_and_tuft_fields_bit_for_bit() {
+        let l15 = day_deal_terms(3.92, 1.0);
+        for iy in 0..16 {
+            for ix in 0..16 {
+                let uv = Vec2::new((ix as f32 + 0.5) / 16.0, (iy as f32 + 0.5) / 16.0);
+                let xy = smooth_field_xy(uv, l15);
+                assert_eq!(xy[0].to_bits(), raise_field(uv, l15).to_bits());
+                assert_eq!(xy[1].to_bits(), tuft_field(uv, l15).to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn heavy_overcast_cell_cutoff_and_thin_veil_gates_are_continuous() {
+        // Mirror of arch_cells_gain: matches (1 - w_deck) up to 0.88, eases smoothly to 0 at 0.95
+        // using ascending smoothstep edges (SPIR-V GLSL.std.450 requires edge0 < edge1).
+        let cells_gain = |w_deck: f32| (1.0 - w_deck) * (1.0 - smoothstep(0.88, 0.95, w_deck));
+        assert!((cells_gain(0.0) - 1.0).abs() < 1e-6);
+        assert!((cells_gain(0.88) - 0.12).abs() < 1e-6);
+        assert_eq!(cells_gain(0.95), 0.0);
+        assert_eq!(cells_gain(0.96), 0.0);
+        let mut prev = 1.0f32;
+        for i in 0..=100 {
+            let w = i as f32 / 100.0;
+            let g = cells_gain(w);
+            assert!(g <= prev + 1e-6 && g >= 0.0, "monotone at {w}: {g} after {prev}");
+            prev = g;
+        }
+        let march = include_str!("cloud_archetype_march.wesl");
+        let field = include_str!("cloud_shadow_field.wesl");
+        let ibl = include_str!("cloud_ibl.wesl");
+        for (name, src) in [("march", march), ("field", field), ("ibl", ibl)] {
+            assert!(src.contains("const ARCH_CELLS_FULL: f32 = 0.88;"), "{name}");
+            assert!(src.contains("const ARCH_CELLS_CUT: f32 = 0.95;"), "{name}");
+            assert!(src.contains("1.0 - smoothstep(ARCH_CELLS_FULL, ARCH_CELLS_CUT, w_deck)"), "{name}");
+        }
+        assert!(march.contains("if cell_w > 1e-4 {"));
+        assert!(march.contains("if rl.overcast_w > 1e-4 {"));
+        assert!(march.contains("let dense_hit = sigma * base_dt > 0.08;"));
+        assert!(march.contains("empty_streak = 0u;\n                in_cloud = dense_hit;")
+            || march.contains("empty_streak = 0u;\r\n                in_cloud = dense_hit;"));
+        assert!(march.contains("taken >= 0.003"));
     }
 }

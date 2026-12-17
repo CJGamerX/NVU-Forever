@@ -230,6 +230,18 @@ fn arch_frag_cap(uv: vec2<f32>, d_cap: f32, mip: f32) -> f32 {
     return max(d_cap, 0.5 * ring * f);
 }
 
+// Scalar first channel of `arch_hash3_deal(x, y, 0u, salt)` for `arch_value2` (bit-identical to
+// `arch_hash3_deal(x, y, 0u, salt).x` without unpacking the two unused channels).
+fn arch_hash1_salt(x: u32, y: u32, salt: u32) -> f32 {
+    var h = ((x ^ (salt * 0x632be5abu)) * 0x8da6b343u)
+        ^ ((y + salt * 0x27d4eb2fu) * 0xd8163841u)
+        ^ 0x2c1b3c6du;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    return f32(h & 1023u) * (2.0 / 1023.0) - 1.0;
+}
+
 // LAB deck relief and lid (lab18.x relief, lab18.w lidcap; both 0: no hash) [design]: smooth
 // value noise in -1..1 on the unit torus, on a lattice of `n` cells (whole numbers) a side, the
 // lattice hash's first value (`salt`, deal 0) at the corners (smooth, unlike the per-cloud
@@ -242,10 +254,10 @@ fn arch_value2(uv: vec2<f32>, n: vec2<f32>, salt: u32) -> f32 {
     let ni = vec2<u32>(n);
     let c0 = vec2<u32>(c);
     let c1 = (c0 + vec2<u32>(1u)) % ni;
-    let a = arch_hash3_deal(c0.x, c0.y, 0u, salt).x;
-    let b = arch_hash3_deal(c1.x, c0.y, 0u, salt).x;
-    let d = arch_hash3_deal(c0.x, c1.y, 0u, salt).x;
-    let e = arch_hash3_deal(c1.x, c1.y, 0u, salt).x;
+    let a = arch_hash1_salt(c0.x, c0.y, salt);
+    let b = arch_hash1_salt(c1.x, c0.y, salt);
+    let d = arch_hash1_salt(c0.x, c1.y, salt);
+    let e = arch_hash1_salt(c1.x, c1.y, salt);
     return mix(mix(a, b, s.x), mix(d, e, s.x), s.y);
 }
 
@@ -399,6 +411,12 @@ fn arch_deck_gain(w_deck: f32) -> f32 {
 // longer read once it cannot matter; the cover moves by less than the gate when it goes).
 const ARCH_DECK_LAYER_CUT: f32 = 0.005;
 
+// Symmetric upper cutoff for the cell path under a heavy overcast/storm deck (matching
+// cloud_archetype_march.wesl): eases the small remaining cell share smoothly to zero over
+// ARCH_CELLS_FULL..ARCH_CELLS_CUT so heavy overcast skips unused cell work 1:1 with the march.
+const ARCH_CELLS_FULL: f32 = 0.88;
+const ARCH_CELLS_CUT: f32 = 0.95;
+
 fn shadow_macro_sigma(uv: vec2<f32>, h_norm: f32) -> f32 {
     if h_norm <= 0.0 || h_norm >= 1.0 {
         return 0.0;
@@ -410,86 +428,91 @@ fn shadow_macro_sigma(uv: vec2<f32>, h_norm: f32) -> f32 {
     let w_deck = clamp(w.z + w.w, 0.0, 1.0);
 
     var sigma_cells = 0.0;
-    if w_deck < 0.995 {
+    if w_deck < ARCH_CELLS_CUT {
         let lean_uv = vec2<f32>(1.0, 0.55) * (4200.0 * h_norm * inv_span);
         let pv = shadow_sample_cells(uv + lean_uv);
         let p_b = clamp(0.5 + (pv.x - 0.5) * vc_arch.shape.x, 0.0, 1.0);
         let thr = vc_arch.shape.y;
         let inv_w = 1.0 / max(vc_arch.shape.z, 0.01);
-        let form = arch_cloud_form(uv + lean_uv);
-        // LAB fragments: the pieces read at the cells' own level here (1), as the march reads them
-        // one level above its map's.
-        let d_cap0 = (p_b - thr) * inv_w - form.x;
-        let d_cap = arch_frag_cap(uv + lean_uv, d_cap0, 1.0);
-        // A fragment (a piece the ring cut outside a cloud's own outline, `d_cap0` under 0): the
-        // march draws it where the shape and detail noise dip under their means, so the means a
-        // cloud body is carved by here would take all of it (its profile is at most 0.5). It is
-        // carved by a third of them, so its shadow keeps about what the march shows [design;
-        // the share a guess, not measured]. 1 for every cloud body (always without `fragments`).
-        let frag_k = select(1.0, 0.35, d_cap0 <= 0.0);
-        // LAB varheight: the cloud's height over its raised base, as arch_density_cells reads it.
-        var raise = 0.0;
-        if d_cap > 0.0 {
-            raise = arch_cloud_raise(uv);
-        }
-        let above_c = above - raise * domain_h;
-        if d_cap > 0.0 && above_c > 0.0 {
-            let h_c = select(h_norm, above_c / domain_h, raise > 0.0);
-            let tower_exp = max(vc_arch.lab8.x, 0.25);
-            let vig = pow(clamp(pv.y, 0.0, 1.0), tower_exp);
-            let regime = clamp(pv.z, 0.0, 1.0);
-            let top = clamp(mix(vc_arch.shape2.x, vc_arch.shape2.y, vig) * mix(0.84, 1.18, regime) * form.y, 0.06, 1.0);
-            let top_c = select(top, min(top, 1.0 - raise), raise > 0.0);
-            let h_local = h_c / top_c;
-            if h_local < 1.0 {
-                let row = clamp(mix(vc_arch.shape2.z, vc_arch.shape2.w, vig) + (regime - 0.5) * 0.44, 0.0, 1.0);
-                let lut = textureSampleLevel(vc_height_lut, vc_clamp_sampler, vec2<f32>(h_local, (4.5 + row * 3.0) / 8.0), 0.0);
-                let lip = clamp(1.0 - above_c / ARCH_LIP, 0.0, 1.0);
-                // An enlarged cloud closes at its top as in arch_density_cells (not a fragment).
-                let close_k = select(0.0, max(-form.x, 0.0), d_cap0 > 0.0);
-                let d_prof = min(d_cap - (1.0 - thr) * inv_w * max(lut.r, 0.55 * lip * lip) - close_k * lut.r, 1.0);
-                if d_prof > 0.0 {
-                    let z_soft = max(0.35 + 1.4 * lut.g, 1.0);
-                    // Mean shape removal (~0.46) and mean detail removal (carve.yz) so the macro
-                    // shadow matches the average extinction of the 3D-carved cloud volume. The LAB
-                    // edge and variety terms as arch_density_cells applies them (lab9, lab10.zw).
-                    let edge = arch_edge_terms(uv + lean_uv);
-                    let carve_k = max(1.0 + vc_arch.lab10.z * mix(2.0 * regime - 1.0, edge.carve, vc_arch.lab14.y), 0.2);
-                    let c_s = vc_arch.carve.x * carve_k * 0.46 * frag_k;
-                    let raw1 = (d_prof - c_s) / max(z_soft - c_s, ARCH_RAMP_FLOOR);
-                    let vapour = edge.vapour * smoothstep(0.0, ARCH_VAPOUR_FADE, d_prof);
-                    if raw1 > -vapour {
-                        let s1 = clamp(raw1, 0.0, 1.0);
-                        let wisp = lut.b;
-                        let f_bil = clamp(0.5 + 0.8 * s1 - 1.2 * wisp, 0.0, 1.0);
-                        let n_d = mix(vc_arch.carve.y, vc_arch.carve.z, f_bil);
-                        let c_d = mix(0.60, 0.80, wisp) * n_d * (ARCH_DETAIL_GAIN * vc_arch.lab1.x) * frag_k;
-                        let s2raw = (min(raw1, 1.0) - c_d) / max(1.0 - vc_arch.lab5.z * c_d, 0.25);
-                        let s2 = clamp(s2raw, 0.0, 1.0);
-                        if s2raw > -vapour {
-                            var z_edge = select(
-                                select(ARCH_EDGE_FALLBACK, vc_arch.lab0.y, vc_arch.lab0.y > 0.0),
-                                clamp(1.4 * lut.g, 0.22, 1.0),
-                                vc_arch.lab0.y < 0.0,
-                            );
-                            if vc_arch.lab7.z > 0.0 && vc_arch.lab7.w > 0.0 {
-                                let regime_soft = smoothstep(0.55, 0.95, regime) * 0.14;
-                                let edge_h = mix(vc_arch.lab7.w, vc_arch.lab7.z, smoothstep(0.06, 0.55, h_local)) + regime_soft;
-                                let body_firm = smoothstep(0.10, 0.55, d_cap);
-                                z_edge = clamp(mix(max(vc_arch.lab7.w, ARCH_EDGE_THIN), edge_h, body_firm), 0.10, 1.0);
+        // Exact early-out before `arch_cloud_form`'s hashes (matching cloud_archetype_march.wesl).
+        let d_hi = (p_b - thr) * inv_w + 0.35 * clamp(vc_arch.lab17.x, 0.0, 1.0) + 0.55 * clamp(vc_arch.lab17.y, 0.0, 1.0) + 1e-3;
+        if d_hi > select(0.0, -0.5, vc_arch.lab17.w > 0.0) {
+            let form = arch_cloud_form(uv + lean_uv);
+            // LAB fragments: the pieces read at the cells' own level here (1), as the march reads them
+            // one level above its map's.
+            let d_cap0 = (p_b - thr) * inv_w - form.x;
+            let d_cap = arch_frag_cap(uv + lean_uv, d_cap0, 1.0);
+            // A fragment (a piece the ring cut outside a cloud's own outline, `d_cap0` under 0): the
+            // march draws it where the shape and detail noise dip under their means, so the means a
+            // cloud body is carved by here would take all of it (its profile is at most 0.5). It is
+            // carved by a third of them, so its shadow keeps about what the march shows [design;
+            // the share a guess, not measured]. 1 for every cloud body (always without `fragments`).
+            let frag_k = select(1.0, 0.35, d_cap0 <= 0.0);
+            // LAB varheight: the cloud's height over its raised base, as arch_density_cells reads it.
+            var raise = 0.0;
+            if d_cap > 0.0 {
+                raise = arch_cloud_raise(uv);
+            }
+            let above_c = above - raise * domain_h;
+            if d_cap > 0.0 && above_c > 0.0 {
+                let h_c = select(h_norm, above_c / domain_h, raise > 0.0);
+                let tower_exp = max(vc_arch.lab8.x, 0.25);
+                let vig = pow(clamp(pv.y, 0.0, 1.0), tower_exp);
+                let regime = clamp(pv.z, 0.0, 1.0);
+                let top = clamp(mix(vc_arch.shape2.x, vc_arch.shape2.y, vig) * mix(0.84, 1.18, regime) * form.y, 0.06, 1.0);
+                let top_c = select(top, min(top, 1.0 - raise), raise > 0.0);
+                let h_local = h_c / top_c;
+                if h_local < 1.0 {
+                    let row = clamp(mix(vc_arch.shape2.z, vc_arch.shape2.w, vig) + (regime - 0.5) * 0.44, 0.0, 1.0);
+                    let lut = textureSampleLevel(vc_height_lut, vc_clamp_sampler, vec2<f32>(h_local, (4.5 + row * 3.0) / 8.0), 0.0);
+                    let lip = clamp(1.0 - above_c / ARCH_LIP, 0.0, 1.0);
+                    // An enlarged cloud closes at its top as in arch_density_cells (not a fragment).
+                    let close_k = select(0.0, max(-form.x, 0.0), d_cap0 > 0.0);
+                    let d_prof = min(d_cap - (1.0 - thr) * inv_w * max(lut.r, 0.55 * lip * lip) - close_k * lut.r, 1.0);
+                    if d_prof > 0.0 {
+                        let z_soft = max(0.35 + 1.4 * lut.g, 1.0);
+                        // Mean shape removal (~0.46) and mean detail removal (carve.yz) so the macro
+                        // shadow matches the average extinction of the 3D-carved cloud volume. The LAB
+                        // edge and variety terms as arch_density_cells applies them (lab9, lab10.zw).
+                        let edge = arch_edge_terms(uv + lean_uv);
+                        let carve_k = max(1.0 + vc_arch.lab10.z * mix(2.0 * regime - 1.0, edge.carve, vc_arch.lab14.y), 0.2);
+                        let c_s = vc_arch.carve.x * carve_k * 0.46 * frag_k;
+                        let raw1 = (d_prof - c_s) / max(z_soft - c_s, ARCH_RAMP_FLOOR);
+                        let vapour = edge.vapour * smoothstep(0.0, ARCH_VAPOUR_FADE, d_prof);
+                        if raw1 > -vapour {
+                            let s1 = clamp(raw1, 0.0, 1.0);
+                            let wisp = lut.b;
+                            let f_bil = clamp(0.5 + 0.8 * s1 - 1.2 * wisp, 0.0, 1.0);
+                            let n_d = mix(vc_arch.carve.y, vc_arch.carve.z, f_bil);
+                            let c_d = mix(0.60, 0.80, wisp) * n_d * (ARCH_DETAIL_GAIN * vc_arch.lab1.x) * frag_k;
+                            let s2raw = (min(raw1, 1.0) - c_d) / max(1.0 - vc_arch.lab5.z * c_d, 0.25);
+                            let s2 = clamp(s2raw, 0.0, 1.0);
+                            if s2raw > -vapour {
+                                var z_edge = select(
+                                    select(ARCH_EDGE_FALLBACK, vc_arch.lab0.y, vc_arch.lab0.y > 0.0),
+                                    clamp(1.4 * lut.g, 0.22, 1.0),
+                                    vc_arch.lab0.y < 0.0,
+                                );
+                                if vc_arch.lab7.z > 0.0 && vc_arch.lab7.w > 0.0 {
+                                    let regime_soft = smoothstep(0.55, 0.95, regime) * 0.14;
+                                    let edge_h = mix(vc_arch.lab7.w, vc_arch.lab7.z, smoothstep(0.06, 0.55, h_local)) + regime_soft;
+                                    let body_firm = smoothstep(0.10, 0.55, d_cap);
+                                    z_edge = clamp(mix(max(vc_arch.lab7.w, ARCH_EDGE_THIN), edge_h, body_firm), 0.10, 1.0);
+                                }
+                                if edge.feather > 0.0 {
+                                    z_edge = mix(max(z_edge, ARCH_EDGE_THIN), z_edge, smoothstep(0.0, edge.feather, s2));
+                                }
+                                let z_c = max(z_edge, 0.05);
+                                let s3 = clamp((s2raw + vapour * z_c) / (z_c * (1.0 + vapour)), 0.0, 1.0);
+                                sigma_cells = vc_arch.ground_bounce.w * exp2(-vc_arch.carve.w * (1.0 - s3))
+                                    * smoothstep(0.0, edge.toe, s3) * smoothstep(0.0, 600.0, above_c) * edge.dens * arch_thin_keep(d_cap);
                             }
-                            if edge.feather > 0.0 {
-                                z_edge = mix(max(z_edge, ARCH_EDGE_THIN), z_edge, smoothstep(0.0, edge.feather, s2));
-                            }
-                            let z_c = max(z_edge, 0.05);
-                            let s3 = clamp((s2raw + vapour * z_c) / (z_c * (1.0 + vapour)), 0.0, 1.0);
-                            sigma_cells = vc_arch.ground_bounce.w * exp2(-vc_arch.carve.w * (1.0 - s3))
-                                * smoothstep(0.0, edge.toe, s3) * smoothstep(0.0, 600.0, above_c) * edge.dens * arch_thin_keep(d_cap);
                         }
                     }
                 }
             }
         }
+        sigma_cells *= (1.0 - smoothstep(ARCH_CELLS_FULL, ARCH_CELLS_CUT, w_deck));
     }
 
     var sigma_deck = 0.0;
