@@ -8462,9 +8462,8 @@ impl App {
     }
 
     fn loose_clashes(&self, incoming: &[String]) -> Vec<String> {
-        let enabled: Vec<(String, Vec<String>)> = self.mod_rows.iter().filter(|r| r.on && !r.separator).filter_map(|r| self.folder_files.get(&r.name).map(|files| (r.name.clone(), files.clone()))).collect();
-        let borrowed: Vec<(&str, &[String])> = enabled.iter().map(|(n, f)| (n.as_str(), f.as_slice())).collect();
-        crate::modlist::clashes_with(incoming, &borrowed)
+        let enabled: Vec<(&str, &[String])> = self.mod_rows.iter().filter(|r| r.on && !r.separator).filter_map(|r| self.folder_files.get(&r.name).map(|files| (r.name.as_str(), files.as_slice()))).collect();
+        crate::modlist::clashes_with(incoming, &enabled)
     }
 
     fn offer_tree(&mut self, name: String, from: PathBuf, temp: Option<PathBuf>, source: PathBuf) -> Result<(), String> {
