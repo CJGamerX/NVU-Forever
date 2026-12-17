@@ -10,7 +10,7 @@ Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Compon
   - `schemas/codemod/wit-v03/world.wit` (`nvforever:api@0.3.0`) includes `nvforever:api/code-mod-host-v02@0.2.0` / `code-mod-v02@0.2.0` and adds `0.3` interfaces cleanly. Its SDK mirror `crates/nvforever-codemod/wit-v03/world.wit` stays byte-identical.
 - **Strict API Gating (Defense in Depth):**
   - Compiled `.wasm` components targeting `api = "0.1"` or `api = "0.2"` link against their dedicated linkers (`linker` / `linker_v02`) and cannot import `0.3` interfaces.
-  - The bundled Luau script host (`luau_host.wasm`) targets `code-mod-v03` and exposes `0.2` modules only when `api >= "0.2"` and `0.3` modules (`coop_net` / `events_v03` / `world_builder` / `render_fx` / `mod_interop` / `anim_ik` / `ui_menus` / `world_sim`) for API 0.3 and 0.3.1.
+  - The bundled Luau script host (`luau_host.wasm`) targets `code-mod-v03` and exposes `0.2` modules only when `api >= "0.2"` and `0.3` modules (`coop_net` / `events_v03` / `world_builder` / `render_fx` / `mod_interop` / `anim_ik` / `ui_menus` / `world_sim`) for API 0.3 or newer.
   - Every `0.3` host function re-checks `self.api >= ApiVersion::V03`, manifest capability approval, gameplay tier, and `!in_hook && !in_shutdown`.
 
 ## 2. Pillar 1 (`3A`): Co-op & Multiplayer Mod Sync (`coop-net` over `nvf-coop`)

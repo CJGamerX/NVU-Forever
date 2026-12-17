@@ -195,7 +195,7 @@ switch, so the INI read never reports one overridden.
 - `NVF_PLAY_TEST_QUALITY_PRESETS=<folder>` reads the preset files from that folder instead
   of the game folder.
 - `quality presets: Low, Medium, High, Very High from <folder>; 9 key(s) set rows, 32 not
-  used` and `quality presets: the Look by Quality table gives 53 Graphics row(s) a value or
+  used` and `quality presets: the Look by Quality table gives 56 Graphics row(s) a value or
   a most per tier; 7 left out` at the start; `quality presets: <name> from <folder>: <n>
   row(s) set, <m> lowered`
   when one is taken; `quality presets: the Quality row reads <name>` and `… the Enhanced effects row
