@@ -692,6 +692,7 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x1074, "GetMinorCrimeCount", Impl(crate::crime::get_minor_crime_count)),
             (0x11CB, "GetActorCrimePlayerEnemy", Impl(crate::crime::get_actor_crime_player_enemy)),
             (0x113A, "IsActorAVictim", Impl(crate::crime::is_actor_a_victim)),
+            (0x1139, "IsActorEvil", Impl(crate::crime::is_actor_evil)),
             (0x10B0, "IsPCAMurderer", Impl(crate::crime::is_pc_a_murderer)),
             (0x11DA, "GetIsAlignment", Impl(crate::crime::get_is_alignment)),
             (0x1118, "IsCellOwner", Impl(crate::crime::is_cell_owner)),
