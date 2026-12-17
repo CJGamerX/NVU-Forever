@@ -16,7 +16,7 @@ mod anh;
 mod itr;
 mod jip;
 mod quat;
-pub use jip::{JIP_NAMES, JIP_VERSION};
+pub use jip::{JipStores, JIP_NAMES, JIP_VERSION};
 
 /// The version NVForever reports for a supported extender plugin, matched case-insensitively.
 pub fn plugin_version(name: &str) -> Option<f64> {

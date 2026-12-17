@@ -334,6 +334,82 @@ End"#,
 }
 
 #[test]
+fn menumode4_temporary_aux_variables_last_across_a_cold_load() {
+    // A mod keeps a string per item in a temporary (`*`) aux variable, set once a launch
+    // in its MenuMode 4 block, and reads it after every load [hypothesis: Helmet Overlay
+    // 1.10's overlays; it works in the original]. The save does not hold temporary
+    // variables, so they come over with the session; the saved ones are the save's.
+    let sources = source_record(
+        0xB70,
+        "MenuMode4AuxBoot",
+        1,
+        r#"
+Begin MenuMode 4
+  if GetGameRestarted
+    AuxVarSetStr "*Overlay", "Helmet Overlay\interface\hud\glasses.dds", -1, AuxHelmet
+    AuxVarSetStr "Saved", "set before the load", -1, AuxHelmet
+  endif
+End"#,
+    );
+    // The plugin's own readers: a name without `_` is private to the plugin that set it.
+    let readers = [
+        source_record(0xB71, "MenuMode4AuxReadTemp", 0, "Begin Function { }\n  SetFunctionValue (AuxVarGetStr \"*Overlay\", 0, AuxHelmet)\nEnd"),
+        source_record(0xB72, "MenuMode4AuxReadSaved", 0, "Begin Function { }\n  SetFunctionValue (AuxVarGetStr \"Saved\", 0, AuxHelmet)\nEnd"),
+    ]
+    .concat();
+    let quest = record(
+        b"QUST",
+        0,
+        0xC70,
+        &[
+            sub(b"EDID", z("MenuMode4AuxQuest")),
+            sub(b"SCRI", 0xB70u32.to_le_bytes().to_vec()),
+            sub(b"DATA", [vec![fnv_game::quest::START_GAME_ENABLED, 0, 0, 0], 0.1f32.to_le_bytes().to_vec()].concat()),
+        ],
+    );
+    let helmet = record(b"GLOB", 0, 0xA70, &[sub(b"EDID", z("AuxHelmet")), sub(b"FNAM", vec![b'f']), sub(b"FLTV", 0f32.to_le_bytes().to_vec())]);
+    let bytes = [tes4(), top(b"GLOB", &helmet), top(b"SCPT", &[sources, readers].concat()), top(b"QUST", &quest)].concat();
+    let plugins = [Plugin::parse(&bytes, "MenuMode4AuxTest.esm".into()).unwrap()];
+    let order = LoadOrder::new(&plugins).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+    let schema = Schema::load_dir(root.join("fnv")).unwrap();
+    let functions = root.join("script/functions.json");
+    let catalogue = serde_json::from_slice(&std::fs::read(&functions).unwrap()).unwrap();
+    let forms = FormStore::build(&order, &schema);
+    let refs = RefTable::build(&order, &schema);
+    let data = GameData::build(&order, &schema, FunctionTable::load(&functions).unwrap(), &catalogue, &refs);
+
+    let cfg = GameConfig { strict: true, frame_seconds: 0.02, ..Default::default() };
+    let mut snap_game = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
+    snap_game.new_game();
+    let snap = snap_game.snapshot();
+
+    // Cold start: the start menu's frames run MenuMode 4 before Game::restore.
+    let mut boot = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
+    boot.new_game();
+    boot.came_through_start_menu(4, 0.02);
+    let ask = |g: &mut Game<'_>, reader: &str| {
+        g.run_query(&format!("Begin Function {{}}\nSetFunctionValue (Call {reader})\nEnd\n"), RunCtx::default()).unwrap()
+    };
+    assert_eq!(ask(&mut boot, "MenuMode4AuxReadTemp"), XVal::Str(r"Helmet Overlay\interface\hud\glasses.dds".into()), "set in MenuMode 4");
+    // A created reference's temporary variables, and its keys in a temporary RefMap, are
+    // the old game's.
+    boot.ext.jip_temp.aux.entry(0xFF00_0042).or_default().insert("*overlay".into(), vec![XVal::Str("created.dds".into())]);
+    boot.ext.jip_temp.refmaps.insert("*seen".into(), vec![(0xFF00_0042, XVal::Num(1.0)), (0x14, XVal::Num(2.0))]);
+
+    let session = boot.take_session();
+    let mut restored = Game::restore(&data, World::new(&forms, &refs, SimConfig::default()), cfg, &snap).unwrap();
+    restored.put_session(session);
+
+    assert_eq!(ask(&mut restored, "MenuMode4AuxReadTemp"), XVal::Str(r"Helmet Overlay\interface\hud\glasses.dds".into()), "the temporary variable lasts the session");
+    assert_eq!(ask(&mut restored, "MenuMode4AuxReadSaved"), XVal::Str(String::new()), "a saved variable is the save's");
+    assert!(!restored.ext.jip_temp.aux.contains_key(&0xFF00_0042), "a created reference's variables go");
+    assert_eq!(restored.ext.jip_temp.refmaps.get("*seen"), Some(&vec![(0x14, XVal::Num(2.0))]), "a created reference's RefMap key goes");
+    clean(&boot);
+    clean(&restored);
+}
+
+#[test]
 fn cold_load_session_preserves_jip_handlers_and_base_field_overrides() {
     const RELOAD_HITS: u32 = 0xA20;
     const CONTROL_HITS: u32 = 0xA21;
@@ -484,11 +560,13 @@ End"#,
     assert_eq!(value(&restored, RAGDOLL_HITS), 0.0, "SetOnRagdollEventHandler is flushed on load");
     assert_eq!(value(&restored, LAMBDA_HITS), 0.0, "lambda JIP handlers are flushed on load");
 
-    // 4. Temporary `*_NumFiles` AuxVar clears on load (ext-save.md §7), while SetValueAlt base-form override survives.
+    // 4. Temporary `*_NumFiles` AuxVar, set before the load in the same launch, lasts for
+    //    the session (`Session::jip_temp`; NVU-F change 33: ext-save.md §7's capture quit the
+    //    game between its save and its load), and the SetValueAlt base-form override survives.
     let num_files = restored
         .run_query("Begin Function {}\nSetFunctionValue (Player.AuxVarGetFlt \"*_NumFiles\")\nEnd\n", RunCtx::default())
         .unwrap();
-    assert_eq!(num_files, XVal::Num(0.0), "temporary *_NumFiles AuxVar does not carry across load");
+    assert_eq!(num_files, XVal::Num(42.0), "temporary *_NumFiles AuxVar lasts for the session");
 
     let item_val = restored
         .run_query("Begin Function {}\nSetFunctionValue (GetValueAlt SessionTestItem)\nEnd\n", RunCtx::default())

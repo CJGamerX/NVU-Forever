@@ -610,7 +610,17 @@ impl ModFiles {
     }
 
     /// A file under the game's own folder (JIP's array files): this session's write,
-    /// else NVForever's copy (its layer's `GameRoot` folder), else the game folder's.
+    /// else NVForever's copy (its layer's `GameRoot` folder), else for a `Data\...` path
+    /// the loose Data file the game would open there, else the game folder's.
+    ///
+    /// The game opens these paths under its own folder [documented: pWriteFile, "relative
+    /// to the game's installation path"], so `Data\...` is the Data the game sees: this
+    /// session's Data write, then [`read_loose`] (NVForever's layer, the game's Data, and
+    /// a Mod Organizer 2 merge's mod folders through the host), loose files only, as an
+    /// opened file never reads inside an archive [design]. Helmet Overlay's config loader
+    /// reads its `Data\Helmet Overlay\*.txt` so, and under Mod Organizer 2 those files are
+    /// only in its mod folder [observed: Helmet Overlay 1.10 in the owner's MO2 profile,
+    /// 2026-12-16; only the game's own folder on disk was looked in, and no overlay showed].
     fn read_root(&self, rel: &str) -> Option<String> {
         on_disk(Path::new(""), rel)?;
         let key = format!("<root>\\{}", norm(rel));
@@ -619,9 +629,20 @@ impl ModFiles {
         }
         let rel = rel.replace('/', "\\");
         let r = roots();
-        let mine = r.write.and_then(|w| on_disk(&w.join(GAME_ROOT), &rel));
+        let mine = r.write.as_ref().and_then(|w| on_disk(&w.join(GAME_ROOT), &rel)).and_then(|p| std::fs::read(p).ok());
+        if let Some(b) = mine {
+            return Some(latin1(&b));
+        }
+        if let Some(rest) = rel.get(..5).filter(|p| p.eq_ignore_ascii_case("data\\")).map(|_| &rel[5..]).filter(|s| !s.is_empty()) {
+            if let Some(t) = self.written.get(&norm(rest)) {
+                return Some(t.clone());
+            }
+            if let Some(b) = read_loose(rest) {
+                return Some(latin1(&b));
+            }
+        }
         let game = r.read.last().and_then(|d| d.parent()).and_then(|d| on_disk(d, &rel));
-        mine.into_iter().chain(game).find_map(|p| std::fs::read(p).ok()).map(|b| b.iter().map(|&c| c as char).collect())
+        game.and_then(|p| std::fs::read(p).ok()).map(|b| latin1(&b))
     }
 
     /// Write a file of the game's own folder: into NVForever's layer, never the game's

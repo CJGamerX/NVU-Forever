@@ -1769,6 +1769,130 @@ accept to accept numerical changes".
 - The rule is a hypothesis about the original, limited by design. A hotrect with no
   `target` and only an `id` or `wheelable` still takes no pointer.
 
+### 33. Helmet Overlay: its config is read from its mod folder, and its picks last over the load
+
+**What.** Two changes in `fnv-game`, and a fix to the owner's install.
+
+- `crates/fnv-game/src/mod_files.rs` (`ModFiles::read_root`). A path under the game's folder
+  that starts with `Data\` is now read from the Data the game sees. That is, in order:
+  this session's Data write; then NVForever's layer, the game's Data and a Mod Organizer 2
+  merge's mod folders (`read_loose`). Before, only the game's own folder on disk was looked
+  in. Loose files only, never a file inside an archive. NVForever's own copy (its layer's
+  `GameRoot`) still comes first.
+  - The same reader serves `ReadArrayFromFile`, `ReadStringFromFile`, `RunBatchScript`,
+    ppNVSE's `pReadFile` and SUP's INI readers.
+  - It also gives the old text that `WriteStringToFile`, `WriteArrayToFile`, `pWriteFile`
+    and `DumpFormList` append to.
+- `crates/fnv-game/src/game.rs` (`Session`, `take_session`, `put_session`). JIP's temporary
+  variables (`*` names: aux variables, RefMaps, ShowOff's string maps) now come over a load
+  with the session, as the event handlers do. Those that a created (`0xFF`) reference owns
+  or keys stay behind. `fnv-script` re-exports `JipStores` for this.
+- The owner's install, not part of the patch. Helmet Overlay's installer is a C# script
+  (`fomod/script.cs`), and Mod Organizer 2 installed the archive's `core` folder as it is.
+  With the owner's leave (2026-12-16), what the installer does was copied into the mod
+  folder; nothing was moved or deleted:
+  - the Medium (2K) overlays to `textures\Helmet Overlay\interface\hud\` (87 files,
+    `visor\` too);
+  - `configs\default.txt` to `Helmet Overlay\default.txt`;
+  - its default INI to `config\Helmet Overlay.ini`.
+
+**Why.** The owner's request, 2026-12-16: make Helmet Overlay work. In the play of
+2026-12-16 (23:24), the T-45d Power Helmet was put on three times, and no overlay showed.
+
+**Evidence.**
+
+- [observed: Helmet Overlay 1.10's archive and installer, read as text] The archive holds
+  the overlays in three sizes (`core\overlays\s`, `m`, `l`) and the config in
+  `core\configs`. The installer puts one size in `textures\Helmet Overlay\interface\hud\`
+  (Medium is checked by default, for 1080p) and the configs in `Data\Helmet Overlay\`, and
+  writes `config\Helmet Overlay.ini`. The installed folder held `core`'s content as it is:
+  all three sizes, with `configs` and `overlays` at its top.
+- [observed: the plugin's script source] The mod sets itself up once a launch, at the main
+  menu (`MenuMode 4`, GetGameRestarted):
+  - It lists `Helmet Overlay\*.txt` under Data and reads each with `ReadArrayFromFile`, as
+    `data\Helmet Overlay\<name>`.
+  - It keeps each row's overlay and visor texture on that headwear's base form, in
+    temporary (`*`) aux variables.
+  - After every load, and on each equip, it reads them back to set the HUD tile's texture.
+- [observed: `fnvtool ext report` and `script stubs` over FalloutNV.esm and the plugin] All
+  17 units compile from source. No function is unknown, and none is a stub.
+- [observed: NVForever's source] `read_root` looked only in NVForever's `GameRoot` layer
+  and in the game's own folder on disk. Under Mod Organizer 2, the config is only in the
+  mod folder, which the play build reads through its index (`Roots::hosted_from`).
+  `read_root_bytes`, the JSON readers' twin, already read `Data\...` through the Data roots.
+- [observed: NVForever's source] A load builds a new game from the save. `jip_temp` is not
+  saved (`#[serde(skip)]`), and `take_session` did not carry it. The play build runs the
+  start menu's frames (`MenuMode 4` among them) before it reads the save. So the mod's
+  variables, set in those frames, were gone after the load.
+- [observed: `tools/capture/jip_probes.py`, sets N12] The rule in `ext-save.md` §7 that
+  "`*` names come back empty" came from a save made in one launch and read in the next:
+  `save-set` ends with `save nvfprobe` and quits, and `save-read` runs on that save. It does
+  not say what a load within one launch does.
+- [hypothesis] In the original, temporary variables last for the launch, across loads.
+  Helmet Overlay sets them only at the main menu, before any load, and reads them after
+  each load, and it works in the original.
+- [design] A created reference's temporary variables stay behind, as the session's
+  handler filters and inserted nodes (`jippp_nodes`) do.
+- [design] A `Data\...` path reads loose files only. The game opens the path as a file,
+  and a file opened that way does not see into an archive.
+
+**Checked.**
+
+- `fnv-game` `mo2_mod_files`, a test binary of its own. Its tests now hold a lock, because
+  the roots are process-wide.
+  - New: `game_folder_data_paths_read_a_merges_loose_files`. Over a stand-in Mod
+    Organizer 2 merge, the loader's steps list `default.txt` and not the `.ini`. They read
+    its two rows (form, overlay, visor, breathing) and keep the overlay's path on the form,
+    which reads back as `Helmet Overlay\interface\hud\t45d.dds`.
+  - In the same test, `ReadStringFromFile` and `pReadFile` read the file too, in any case
+    and with either slash. A file inside an archive, and a path without `Data\`, read as
+    missing. The game's own Data is read in any case. NVForever's `GameRoot` copy comes
+    first.
+  - New: `a_data_file_written_this_session_is_read_through_the_game_folder`. A
+    `pWriteFileAlt` Data write, made with no folder to write to, is read back by
+    `ReadStringFromFile "data\..."`, and nothing goes to disk.
+- `fnv-game` integration, `title_menu_group`:
+  - New: `menumode4_temporary_aux_variables_last_across_a_cold_load`. A `MenuMode 4` block
+    sets a temporary and a saved variable. Then the start menu's frames run, the save is
+    restored and the session put back. The plugin's own function reads the temporary one,
+    and the saved one is the save's (empty). A created reference's variable and its RefMap
+    key stay behind.
+  - Changed, upstream's `cold_load_session_preserves_jip_handlers_and_base_field_overrides`,
+    step 4: the temporary `*_NumFiles` set before the load reads 42, not 0. Step 5 is
+    unchanged: a fresh restore without the session has none.
+- Changed, two more of upstream's tests that count calls in temporary variables and read
+  the counts after the load as starting from 0. They now read what each one adds after
+  the load:
+  - `showoff_combat_events::...session_lifecycle`: the flushed `SetEventHandlerAlt`
+    handler adds nothing, and the classic one adds one.
+  - `jip_callback_clock_tests::load_removes_flag_eight_...`: the flag-8 callback, which
+    the load removes, adds nothing to its 12, and the kept one adds one.
+- `fnv-game`: all 35 test binaries pass, 3,132 tests (4 ignored).
+- `nvf-play`: `save::`, `script::` and `script_input::` 117 passed (7 ignored).
+- Clippy at the root and in `engine/`: clean, but for upstream's vendored `gilrs`.
+- Mutation checks, each switched on at run time in one build. With none switched on, the
+  tests pass; each of these fails one:
+  - `read_root`: the old code (no `Data\` route); archives read too; the merge before
+    NVForever's own copy; this session's Data write not read; and every path taken as under
+    Data.
+  - The session: not carried; created references' variables kept; their RefMap keys kept.
+
+  Both files were then put back byte for byte.
+- `fnv-script`: all 304 tests pass, in 18 binaries.
+- The owner's install: all 266 rows of the config name an overlay and a visor texture that
+  are now there.
+
+**Known limits.**
+
+- Not yet played.
+- The overlay shows in first person only. That is the mod's own rule, unless its INI's
+  `bAllowInThirdPerson` is 1.
+- Temporary variables set while playing still do not come over a load. NVForever starts
+  a new run to load a save while playing, and only that run's start-menu frames come
+  before the save. In the original they would last for the launch.
+- Other mods whose installer is a C# script may sit in Mod Organizer 2 as their archives
+  have them. The engine cannot see that.
+
 ## Moved to the nightly (2026-12-13)
 
 The base moved from `fed199e` (2026-12-11) to upstream `main` at `82dd533` (2026-12-13,
@@ -1803,7 +1927,7 @@ On the nightly with changes 1 to 16, over the profile's 349 loadable plugins
 
 ## The whole fork, checked (2026-12-13 to 14, Linux)
 
-With changes 1 to 32 in place, on nightly upstream `82dd533`:
+With changes 1 to 33 in place, on nightly upstream `82dd533`:
 
 - `cargo clippy --workspace --all-targets -- -D warnings`, at the root and in `engine/`:
   pass. The only warnings are upstream's vendored `gilrs`.
@@ -1851,6 +1975,10 @@ With changes 1 to 32 in place, on nightly upstream `82dd533`:
   3,129 tests (4 ignored); `nvf-play`'s whole library 4,034 passed (9 ignored), its 29
   `tool_kit::` tests failing at egui's debug-only texture assertion, outside this change.
   Clippy at the root and in `engine/` clean again.
+- After change 33: `-p fnv-game` all 35 test binaries, 3,132 tests (4 ignored), with the
+  three new tests and three of upstream's changed; `-p fnv-script` all 304 tests;
+  `nvf-play` `save::`, `script::` and `script_input::` 117 passed (7 ignored). Clippy at
+  the root and in `engine/` clean again.
 - `fnvtool ext report` over the list's 349 plugins: 2,025 of 2,025 script units compiled
   from source, none kept as bytes. `fnvtool ext script-runner --run --udf` over the list's
   545 folders: 82 of 82 Script Runner files and 72 of 72 UDF files compile and run (78 of
@@ -1860,4 +1988,4 @@ With changes 1 to 32 in place, on nightly upstream `82dd533`:
   Melee Bash report (see CODE-MODS.md) stays open until changes 20 to 23 are played,
   Fallout 4 Power Armor Features' uNPCPerks report until change 24 is. Changes 25 to 30
   were played on 2026-12-14 and 15, and change 31 on 2026-12-15. The portable bed works,
-  and the giant cazador flies. Change 32 is not yet played.
+  and the giant cazador flies. Changes 32 and 33 are not yet played.

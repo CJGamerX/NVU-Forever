@@ -119,6 +119,10 @@ The peer's save-set and save-read sets, one save made and loaded in the original
 
 - Auxiliary variables and RefMaps with plain and `_` names keep their values; `*` names
   come back empty. NVForever: `*` names live in `ExtStore::jip_temp`, which is not saved.
+  The save was read in the next launch (`save-set` quits after `save nvfprobe`), so this
+  does not say what a load within one launch does. NVU-F change 33 keeps them over such a
+  load with the session (`Game::take_session`) [hypothesis: Helmet Overlay sets them at
+  the main menu and reads them after each load].
 - A quest's script variable is kept (an ordinary save).
 - DisablePlayerControlsAlt's locks are cleared by the load; vanilla DisablePlayerControls
   is kept. NVForever: the Alt locks are session state (`OtherState`), the vanilla ones

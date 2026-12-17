@@ -295,14 +295,18 @@ fn showoff_on_fire_weapon_filters_dedup_god_mode_and_session_lifecycle() {
     assert_eq!(aux_size(&mut g, "*all_a"), 5.0);
 
     // Session load flushes SetEventHandlerAlt registrations and keeps classic SetEventHandler.
+    // The temporary (`*`) counters last for the session too (NVU-F change 33), so each
+    // handler's count is read as what it adds after the load.
+    let all_before = aux_size(&mut g, "*all_a");
+    let cls_before = aux_size(&mut g, "*_cls_a");
     let session = g.take_session();
     let mut g2 = game(&f);
     g2.put_session(session);
     g2.weapon_fired(FormId::PLAYER_REF, FormId(SHOTGUN));
-    assert_eq!(aux_size(&mut g2, "*all_a"), 0.0, "SetEventHandlerAlt flushed on load");
-    assert_eq!(aux_size(&mut g2, "*_cls_a"), 1.0, "classic SetEventHandler survives load");
-    assert_eq!(aux_ref(&mut g2, "*_cls_a", 0), FormId::PLAYER_REF);
-    assert_eq!(aux_ref(&mut g2, "*_cls_w", 0), FormId(SHOTGUN));
+    assert_eq!(aux_size(&mut g2, "*all_a"), all_before, "SetEventHandlerAlt flushed on load");
+    assert_eq!(aux_size(&mut g2, "*_cls_a"), cls_before + 1.0, "classic SetEventHandler survives load");
+    assert_eq!(aux_ref(&mut g2, "*_cls_a", cls_before as u32), FormId::PLAYER_REF);
+    assert_eq!(aux_ref(&mut g2, "*_cls_w", cls_before as u32), FormId(SHOTGUN));
 }
 
 #[test]

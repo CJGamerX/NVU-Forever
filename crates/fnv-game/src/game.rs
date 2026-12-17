@@ -3406,6 +3406,13 @@ pub struct Session {
     /// plugin forms (excluding transient `0xFF` dynamic references) so nodes inserted in
     /// startup `Begin MenuMode 4` blocks survive save loads.
     jippp_nodes: std::collections::HashMap<FormId, Vec<crate::nvse_jippp::RuntimeNode>>,
+    /// JIP's temporary variables (`*` names: aux variables, RefMaps, ShowOff's string
+    /// maps), which no save holds and which last for the session [hypothesis: Helmet
+    /// Overlay 1.10 sets one per headwear once a launch, in its `MenuMode 4` block when
+    /// GetGameRestarted, and reads them after every load to pick the overlay; it works in
+    /// the original]. Those a created (`0xFF`) reference owns or keys go [design: as the
+    /// handlers' filters and `jippp_nodes`].
+    jip_temp: fnv_script::vm::JipStores,
 }
 
 /// An event handler: the event (lower case), the function or lambda, the filters by
@@ -6041,7 +6048,14 @@ impl<'a> Game<'a> {
             .into_iter()
             .filter(|(id, _)| (id.0 >> 24) != 0xFF)
             .collect();
-        Session { handlers, jip_handlers, main_loop, jip_registrars, jip_seq, restarted_seen: std::mem::take(&mut self.restarted_seen), handler_seq: self.handler_seq, pp, itr_kept: std::mem::take(&mut self.other.itr.kept), temp_particles: self.take_temp_particle_requests(), sr_registered, jip_kept: std::mem::take(&mut self.jip.kept), dialogue_edits: self.dialogue_edits.for_session(), save_files: std::mem::take(&mut self.save_files), kept_calls: self.take_kept_calls(), list_edits: std::mem::take(&mut self.list_edits), owner_ranks: std::mem::take(&mut self.other.owner_ranks), destruction: std::mem::take(&mut self.other.jip6.destruction), perk_edits: std::mem::take(&mut self.lu3.perk_edits), ref_radius: std::mem::take(&mut self.other.lutana.ref_radius), radiation: std::mem::take(&mut self.showoff.radiation), terminal_password_notes: std::mem::take(&mut self.terminals.password_notes), package_overrides, zone_changes: std::mem::take(&mut self.other.zone_changes), base_field_overrides, acbs_flags, power_armor, playable_overrides, drivables_encounters: std::mem::take(&mut self.other.drivables.encounters), drivables_references: std::mem::take(&mut self.other.drivables.references), drivables_specs: std::mem::take(&mut self.other.drivables.lifecycle_specs), jippp_nodes, ..session }
+        // JIP's temporary variables last for the session (`Session::jip_temp`), but not
+        // those a created reference owns or keys.
+        let mut jip_temp = std::mem::take(&mut self.ext.jip_temp);
+        jip_temp.aux.retain(|owner, _| owner >> 24 != 0xFF);
+        for entries in jip_temp.refmaps.values_mut() {
+            entries.retain(|(key, _)| key >> 24 != 0xFF);
+        }
+        Session { handlers, jip_handlers, main_loop, jip_registrars, jip_seq, restarted_seen: std::mem::take(&mut self.restarted_seen), handler_seq: self.handler_seq, pp, itr_kept: std::mem::take(&mut self.other.itr.kept), temp_particles: self.take_temp_particle_requests(), sr_registered, jip_kept: std::mem::take(&mut self.jip.kept), dialogue_edits: self.dialogue_edits.for_session(), save_files: std::mem::take(&mut self.save_files), kept_calls: self.take_kept_calls(), list_edits: std::mem::take(&mut self.list_edits), owner_ranks: std::mem::take(&mut self.other.owner_ranks), destruction: std::mem::take(&mut self.other.jip6.destruction), perk_edits: std::mem::take(&mut self.lu3.perk_edits), ref_radius: std::mem::take(&mut self.other.lutana.ref_radius), radiation: std::mem::take(&mut self.showoff.radiation), terminal_password_notes: std::mem::take(&mut self.terminals.password_notes), package_overrides, zone_changes: std::mem::take(&mut self.other.zone_changes), base_field_overrides, acbs_flags, power_armor, playable_overrides, drivables_encounters: std::mem::take(&mut self.other.drivables.encounters), drivables_references: std::mem::take(&mut self.other.drivables.references), drivables_specs: std::mem::take(&mut self.other.drivables.lifecycle_specs), jippp_nodes, jip_temp, ..session }
     }
 
     /// Take over what lasts for the session ([`Game::take_session`]).
@@ -6056,6 +6070,7 @@ impl<'a> Game<'a> {
         self.other.itr2.temp_particles = s.temp_particles;
         self.sr.put_registered(s.sr_registered);
         self.jip.kept = s.jip_kept;
+        self.ext.jip_temp = s.jip_temp;
         self.dialogue_edits = s.dialogue_edits;
         self.save_files = s.save_files;
         self.other.drivables.rides = s.drivables_rides.for_world(&self.world);

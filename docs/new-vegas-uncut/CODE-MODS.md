@@ -94,6 +94,7 @@ again. Each could become a code mod (route 3) where the API can express it.
 | Um Mounts III (`UmMountsIII.esp`) | 2 | Its scripts run headless: buying a mount, getting on, turning, getting off. The mount walks by the movement groups its script plays. The rider stays on it while it walks, kept at the mount's bone, on all four mounts (mole rat, bighorner, giant ant, giant cazador). Chet sells the mounts' deeds from the mod's sack in his store. The giant cazador flies: running lowers its gravity, holding B lifts it as it runs on, and its glide down lands as a fall at that gravity (played: it climbs as it runs and lands alive) | 25, 26, 27, 28, 31 |
 | Illyism's rideable creatures ported to NV (`IllyismRideableCreaturesNV.esp`) | 2 | The same; the rider is carried from the mount's character. `RideableCreatureFO3.esp` needs Fallout3.esm and stays off | 25, 27 |
 | NV Animated Portable Bed (`NVxAnimatedPortableBed.esp`) | 2 | Its item sets the bed down; the bed unfolds, Sleep uses it, and Pick up folds it and gives the item back (played, all three) | 10, 19, 29, 30 |
+| Helmet Overlay 1.10 (`Helmet Overlay.esm`) | 1 | Its config is read from its mod folder under Mod Organizer 2, and the overlay it picks for each headwear lasts over the load. Its installer (a C# script) had not run; the files it places were copied in with the owner's leave. Not yet played | 33 |
 | Vendor stock that mods place: Another Kick in the Head, Ammo Crafting Schematics, Cowboy Coffee, Classic Fallout Weapons Remastered, Dragonskin Tactical Outfit, Cyberware, AQS Sackful of Hats | 2 | Each puts a container its vendor owns in the vendor's cell (72 containers at 31 vanilla vendors, with Um Mounts III's); the vendors sell from them | 26 |
 | NVU-F Core | 3 | Not yet checked; `build.sh` runs `fnvtool codemod check` on it | `nvuf-core` |
 
@@ -343,3 +344,16 @@ Reported from play on 2026-12-15 (21:07), with change 31:
   hotrects with a click sound and no `target`, and NVForever's pointer took only targets.
   Fixed in change 32, not yet played: a hotrect with no `target` that asks for the pointer
   (a click or mouse-over sound, `draggable`) takes it.
+
+Asked on 2026-12-16: make Helmet Overlay work.
+
+- [observed: the play log of 23:24] The T-45d Power Helmet was put on three times, and no
+  overlay showed. UIO had added the mod's HUD tiles.
+- Three causes, two fixed in change 33 (not yet played):
+  - Its installer, a C# script, had not run under Mod Organizer 2, so its config and
+    overlays were not where its scripts look. The owner allowed copying them in; nothing
+    in the mod folder was moved or deleted.
+  - Its config is read as `data\Helmet Overlay\...`, a path under the game's folder, and
+    NVForever looked for those only on disk, not in Mod Organizer 2's mod folders.
+  - The overlay it picks for each headwear is kept in temporary variables, set once at
+    the main menu, and NVForever dropped those at the load.
