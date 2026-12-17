@@ -650,10 +650,15 @@ fn scan_folder_listing(
 /// the page itself not reachable from the session]. `top` is the listing of
 /// `AnimGroupOverride` (files and folders), `list` that of a plugin's folder. A plugin
 /// folder whose plugin is not loaded, and a name in it that is not hex, are left out; the
-/// form is the plugin's load-order ID (as a JSON entry's `mod`/`form`). Gives
-/// `(folder under AnimGroupOverride, form)`, in plugin then form-name order without
-/// regard to case [hypothesis: as the JSON files are read].
-pub fn form_folders(top: &[String], load_order: &[String], mut list: impl FnMut(&str) -> Vec<String>) -> Vec<(String, FormId)> {
+/// form is the plugin's load-order ID (as a JSON entry's `mod`/`form`), which `form` gives
+/// for a plugin's load position and object ID. Gives `(folder under AnimGroupOverride,
+/// form)`, in plugin then form-name order without regard to case [hypothesis: as the JSON
+/// files are read].
+///
+/// NVU-F local change 1: `form` is the game's `GameData::form_in_plugin`, so a plugin past
+/// the 255th, whose forms share a slot, gets its own forms, as a JSON entry's do. The
+/// position shifted into the top byte gave another plugin's form there [design].
+pub fn form_folders(top: &[String], load_order: &[String], form: impl Fn(usize, u32) -> FormId, mut list: impl FnMut(&str) -> Vec<String>) -> Vec<(String, FormId)> {
     let mut plugins: Vec<(usize, &String)> = top
         .iter()
         .filter(|n| {
@@ -672,7 +677,7 @@ pub fn form_folders(top: &[String], load_order: &[String], mut list: impl FnMut(
         names.sort_by_key(|n| n.to_ascii_lowercase());
         for name in names {
             let Ok(id) = u32::from_str_radix(&name, 16) else { continue };
-            out.push((format!("{plugin}\\{name}"), FormId(((index as u32) << 24) | (id & 0x00FF_FFFF))));
+            out.push((format!("{plugin}\\{name}"), form(index, id & 0x00FF_FFFF)));
         }
     }
     out
@@ -763,7 +768,9 @@ fn load(g: &Game) -> Vec<FolderEntry> {
     // and priority then hold [design].
     let named: HashSet<String> = known_folders.clone();
     let mut by_plugin = Vec::new();
-    for (folder, form) in form_folders(&crate::mod_files::entries_in(&root), &g.data.load_order, |plugin| {
+    let data = g.data;
+    let in_plugin = |index: usize, id: u32| data.form_in_plugin(index, id);
+    for (folder, form) in form_folders(&crate::mod_files::entries_in(&root), &g.data.load_order, in_plugin, |plugin| {
         crate::mod_files::entries_in(&format!("{root}\\{plugin}"))
     }) {
         let key = norm_folder(&folder);

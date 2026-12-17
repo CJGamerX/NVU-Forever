@@ -83,6 +83,9 @@ fn files() {
             "FormFolders.esm/7/_1stperson/mtfastforward.kf",
             // Left out.
             "NotLoaded.esp/800/_male/2hrAttack3.kf",
+            // The gun of a plugin past the 255th (NVU-F local change 1); loaded only in
+            // `a_folder_for_a_plugin_past_the_255th_names_its_own_form`.
+            "Tail.esp/800/_male/2hrAttack3.kf",
             "FormFolders.esm/Notes/_male/2hrAttack3.kf",
         ] {
             let p = ago.join(f);
@@ -153,7 +156,8 @@ fn folders_by_plugin_and_form_reach_both_views() {
 fn form_folder_names_resolve_to_load_order_ids() {
     let order = ["FalloutNV.esm".to_string(), "Titans.esp".to_string()];
     let top = ["b.json", "titans.ESP", "FalloutNV.esm", "Other.esp", "Loose"].map(String::from);
-    let got = fnv_game::nvse_anim_folders::form_folders(&top, &order, |plugin| match plugin {
+    let by_position = |index: usize, id: u32| FormId(((index as u32) << 24) | id);
+    let got = fnv_game::nvse_anim_folders::form_folders(&top, &order, by_position, |plugin| match plugin {
         "FalloutNV.esm" => ["8ED0B", "readme.txt", "133166", "123456789", ""].map(String::from).to_vec(),
         "titans.ESP" => ["0100ABCD", "zz"].map(String::from).to_vec(),
         _ => panic!("{plugin} is not listed"),
@@ -166,4 +170,31 @@ fn form_folder_names_resolve_to_load_order_ids() {
             ("titans.ESP\\0100ABCD".to_string(), FormId(0x0100_ABCD)),
         ]
     );
+}
+
+/// NVU-F local change 1: past 255 plugins the later ones share a FormID slot, each one's new
+/// records numbered there in load order. A folder for such a plugin's form names the form
+/// the game loaded for it, as a JSON entry's does. Its load position shifted into the top
+/// byte named a form of another plugin (here the 43rd's) [design].
+#[test]
+fn a_folder_for_a_plugin_past_the_255th_names_its_own_form() {
+    files();
+    let mut plugins: Vec<Plugin> = (0..299).map(|i| Plugin::parse(&tes4(), format!("Pad{i:03}.esp")).unwrap()).collect();
+    let weap_data = [&10i32.to_le_bytes()[..], &100i32.to_le_bytes(), &0.5f32.to_le_bytes(), &10i16.to_le_bytes(), &[12u8]].concat();
+    let gun = record(b"WEAP", 0, 0x800, &[sub(b"EDID", z("TailGun")), sub(b"DATA", weap_data)]);
+    plugins.push(Plugin::parse(&[tes4(), top(b"WEAP", &gun)].concat(), "Tail.esp".into()).unwrap());
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, FunctionTable::load(&p).unwrap(), &j, &refs);
+    let gun = data.by_edid("TailGun").expect("the tail plugin's gun is loaded");
+    assert_eq!(gun.0 >> 24, 0xFD, "it shares slot FD: {gun}");
+    let world = World::new(&forms, &refs, SimConfig::default());
+    let mut g = Game::new(&data, world, GameConfig::default());
+    g.tick();
+    let entries: Vec<(String, Vec<FormId>)> = g.anim_folders.entries.iter().map(|e| (e.folder.replace('\\', "/"), e.forms.clone())).collect();
+    assert_eq!(entries, [("Tail.esp/800".to_string(), vec![gun])]);
 }
