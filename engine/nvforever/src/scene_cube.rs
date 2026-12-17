@@ -130,7 +130,7 @@
 //!   starts (mechanism and face size); one debug line per finished refresh; an info line for
 //!   each fall-back to the synthetic cube and why; an info line for each capture drawn while
 //!   pipelines compiled (`scene cube: refresh <n> was drawn while <k> pipelines were still
-//!   compiling; ...`) and for each retake (`scene cube: pipelines ready: refresh <n> takes
+//!   compiling (or first asked for); ...`) and for each retake (`scene cube: pipelines ready: refresh <n> takes
 //!   the view again`); the exit summary `scene cube summary: ...`, which says how many
 //!   captures were drawn while pipelines compiled and whether the last was.
 
