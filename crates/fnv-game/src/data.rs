@@ -57,6 +57,11 @@ impl Compiled {
         self.program.blocks.iter().any(|b| b.event == event)
     }
 
+    /// Whether the unit's `SCHR` "Enabled" flag (bit 0) is set.
+    pub fn is_enabled(&self) -> bool {
+        self.unit.header.flags & 1 != 0
+    }
+
     /// Whether the script calls `IsAnimPlaying` anywhere (#5795): Fallout 3's
     /// `VendorMerchantContainerScript` waits for its container's lid to play before it
     /// fills the container, so such a container is opened through its menu, which plays
@@ -2405,12 +2410,9 @@ impl GameData {
                 d.read_issues.merge(r.read_issues);
                 match &sig {
                     b"SCPT" => {
-                        // SCHR flag "Enabled" clear: the script does not run [documented: xEdit
-                        // SCHR flags; hypothesis: what a disabled script does, logic-fields.md
-                        // §2]. One master script has it clear (l38upgradeGunRack01SCRIPT).
-                        if let Some(&u) = unit_of.get(&UnitOwner::Script { form: id.0 }).filter(|&&u| units[u].unit.header.flags & 1 != 0) {
-                            d.scripts.insert(id, u);
-                        }
+                        // Populated after `source_compile::apply` so source-only (`comp_sz == 0`)
+                        // `Begin Function` UDFs are admitted identically in both `build` and
+                        // `build_the_long_way`.
                     }
                     b"QUST" => {
                         if let Some(mut q) = r.quest {
@@ -2669,6 +2671,21 @@ impl GameData {
         });
         d.table = table;
         d.source_units.extend(crate::source_compile::apply(&mut units, recompiled, &mut d.issues));
+        for (u, c) in units.iter().enumerate() {
+            if let UnitOwner::Script { form } = c.unit.owner {
+                // SCHR flag "Enabled" clear: non-UDF scripts do not run [documented: xEdit
+                // SCHR flags; hypothesis: what a disabled script does, logic-fields.md
+                // §2]. One master script has it clear (l38upgradeGunRack01SCRIPT).
+                // Real plugins save `Begin Function` UDFs with `SCHR.flags == 0` (compiled
+                // `SCDA` or source-only `SCTX` with `comp_sz == 0`); admit them to
+                // `d.scripts` so `Call` and event handlers can invoke them, while
+                // `enabled_script` / `script_of_base` / `run_blocks` still require
+                // `flags & 1 != 0` for attached quest/object/effect ticking.
+                if c.is_enabled() || c.has_block(fnv_script::ir::FUNCTION_BLOCK) {
+                    d.scripts.insert(FormId(form), u);
+                }
+            }
+        }
         d.units = units;
         clock.lap("source compile results put in");
         for stages in d.need_stages.values_mut() {
@@ -2777,10 +2794,10 @@ impl GameData {
         })
     }
 
-    /// The SCPT a base form or quest runs, if it is a compiled script.
+    /// The SCPT a base form or quest runs, if it is an enabled compiled script.
     pub fn script_of_base(&self, base: FormId) -> Option<FormId> {
         let s = *self.form_script.get(&base)?;
-        self.scripts.contains_key(&s).then_some(s)
+        self.enabled_script(s).map(|_| s)
     }
 
     /// Whether a reference placed with `base`, which has no script of its own, may run
@@ -2799,6 +2816,11 @@ impl GameData {
 
     pub fn script(&self, script: FormId) -> Option<&Compiled> {
         self.scripts.get(&script).map(|&u| &self.units[u])
+    }
+
+    /// The SCPT if its `SCHR` "Enabled" flag (`flags & 1 != 0`) is set.
+    pub fn enabled_script(&self, script: FormId) -> Option<&Compiled> {
+        self.script(script).filter(|u| u.is_enabled())
     }
 
     /// The file names of the plugins that hold `form`, defining it or overriding it, in
