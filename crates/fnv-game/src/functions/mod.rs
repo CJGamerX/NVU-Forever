@@ -617,6 +617,7 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x106C, "GetWeaponAnimType", Impl(actor::get_weapon_anim_type)),
             (0x111E, "IsSneaking", Impl(senses::is_sneaking)),
             (0x1032, "GetTalkedToPC", Impl(misc::get_talked_to_pc)),
+            (0x10AC, "GetTalkedToPCParam", Impl(misc::get_talked_to_pc_param)),
             (0x1245, "ShowLoveTesterMenuParams", Impl(misc::show_love_tester_menu)),
             (0x1173, "ShowBarterMenu", Impl(misc::show_barter_menu)),
             (0x1123, "PlayMagicShaderVisuals", Impl(misc::play_magic_shader_visuals)),
