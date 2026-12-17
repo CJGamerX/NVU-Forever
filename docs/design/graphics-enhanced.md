@@ -2228,8 +2228,12 @@ turns it on. Code: `heat_haze.rs`, `heat_haze.wesl`.
     HVDustStorm's 0, 0, 0 gives 0, so the storm is off by its own data); the weather's own
     fog share at 25,000 units by the curve the fog shader draws (((d - near) / (far -
     near))^power, the span held to at least 1, a power not above 0 read as 1; `--fog` in its
-    place, linear): full up to 0.6, none from 0.88; the wind (WTHR DATA wind speed / 255):
-    full up to 0.25, none from 0.45 (most weathers store 50, the dust storm 127).
+    place, linear), of the fog the sky draws for that weather (the session's
+    `SetWeatherTraitNumeric` fog values and a code mod's fog included; `SkyState::weather_fogs`
+    lays a code mod's fog over each weather in turn) and multiplied by that fog's drawn
+    strength (a code mod's `fog_density`) [design, #8598]: full up to 0.6, none from 0.88; the
+    wind (WTHR DATA wind speed / 255): full up to 0.25, none from 0.45 (most weathers store 50,
+    the dust storm 127).
   - The records' day fog share at 25,000 units [observed: FalloutNV.esm, fnvtool esm decode,
     2026-11-17; the curve: our arithmetic]: NVWastelandClear 0.29 (0.35 with its night
     power), NVHooverDamWeather 0.44, NVWastelandGS 0.46, NVWastelandBorders 0.52,
