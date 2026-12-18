@@ -2631,6 +2631,20 @@ mod tests {
 
     use super::*;
 
+    /// The launcher warns about the developer's refresh key by this table (#8186).
+    #[test]
+    fn the_shared_default_keys_are_the_games() {
+        let games: Vec<(&str, &str)> = GAME_CONTROLS
+            .iter()
+            .filter(|(c, _, _)| !PAD_ONLY.contains(c))
+            .map(|&(_, name, v)| (name, Binding::from_ini(v).key.and_then(key_name).unwrap_or("")))
+            .collect();
+        assert_eq!(nvf_settings_layout::codemod_dev::DEFAULT_CONTROL_KEYS, games);
+        for name in nvf_settings_layout::codemod_dev::KEY_NAMES {
+            assert!(matches!(parse_input(name), Some(Input::Key(_))), "{name}");
+        }
+    }
+
     #[test]
     fn the_games_buttons_overlap_nowhere_and_each_overlap_is_told() {
         use GamepadButton::*;

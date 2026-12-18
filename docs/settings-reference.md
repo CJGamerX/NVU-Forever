@@ -2076,6 +2076,27 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
 - More: docs/design/graphics-enhanced.md §3.23, docs/design/volumetric-medium.md
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `cloud-height`: Cloud height
+
+- On the page: How high the volumetric clouds float: higher, they look smaller and more of
+  them show. Physical lighting only. Not in the original.
+- In full: Default, High, Higher or Highest: the base of the volumetric clouds drawn under
+  Physical lighting stands 1, 1.5, 2.5 or 4 times as high over the land as before the row
+  (Default is the picture as before). The clouds keep their size, so higher ones look smaller
+  from the ground and more of them are in view; their shadows on the ground, their light,
+  the lightning in them and their reflection in water move with them. A change eases in over
+  a second and a half while the clouds are drawn. It does not move the clouds drawn without
+  Physical lighting, so it is greyed while they are not drawn: "Needs Volumetric Clouds."
+  while Volumetric clouds is Off. In the game Physical lighting counts as this run has it: a
+  run started with it keeps the row free, even with the Physical lighting row turned off
+  since. A run started without it: "Needs Physical Lighting." while that row is off,
+  otherwise "After a restart (Physical Lighting)". A material pack is not needed. The
+  launcher greys it while either row is off. The steps were chosen from
+  stills at a plain and on a peak (14 Dec 2026) [design]. Not in the original.
+- Kept in the INI by name (`cloud-height=Higher`); no command-line switch.
+- More: docs/design/graphics-enhanced.md §3.23 ("Cloud height")
+- Registered in `engine/nvforever/src/settings.rs` (engine/nvforever/src/cloud_height.rs)
+
 ### `light-shafts`: Sun shafts
 
 - On the page: On: sunlight streams past what stands in front of the sun, stronger the
