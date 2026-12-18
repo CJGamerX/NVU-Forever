@@ -2362,6 +2362,8 @@ impl Plugin for PausePlugin {
         // The HUD, the other menus and the minigames follow the row too
         // (`crate::vector_font::screen_face`); a faded vector line's glow fades with it.
         app.add_systems(PreUpdate, crate::vector_font::follow_menu_font);
+        // NVU-F local change 34: a mod's interface pictures keep the game's look at Sharp.
+        app.add_systems(Startup, crate::interface_mods::detect);
         app.add_systems(PreUpdate, crate::interface::follow_view);
         app.add_systems(PostUpdate, crate::interface::glow_follows_ink.before(bevy::ui::UiSystems::Layout));
         app.add_systems(PostUpdate, crate::vector_font::follow_sharp_texts.before(bevy::ui::UiSystems::Prepare));

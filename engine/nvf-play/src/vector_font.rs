@@ -51,7 +51,8 @@ pub fn ensure_font(fonts: &mut Assets<bevy::text::Font>) -> Handle<bevy::text::F
 /// used as part of the world should be left out. Only menus/hud/minigames"]: the screens
 /// drawn over the view take their faces through [`screen_face`] (via
 /// `crate::interface::screen_face`), which gives the sharp face of the game's font while the
-/// Menu Font row says Sharp (the row alone, [`follow_menu_font`]).
+/// Menu Font row says Sharp (the row alone, [`follow_menu_font`]; NVU-F local change 34: not
+/// while a mod gives the pictures the sharp lines stand in for, `crate::interface_mods`).
 /// The Pip-Boy's pages and the terminals keep calling `crate::interface::face`: their letters
 /// are on a screen in the world. [`follow_menu_font`] keeps this flag and [`letters`] up to
 /// date, so a screen that keeps its faces makes them again when the row changes.
@@ -82,9 +83,15 @@ pub fn set_sharp(on: bool) {
 /// the places upstream drew sharp for it sharp (the main and pause menus and Quick Loot's
 /// letters, which ask `crate::pause::MenuFont::drawn_sharp` themselves); the HUD, the other
 /// menus and the minigames keep the game's font at Original, as upstream draws them
-/// [design: "vanilla and clean should stay separate"].
-pub fn follow_menu_font(menu_font: Option<Res<crate::pause::MenuFont>>, fonts: Option<ResMut<Assets<bevy::text::Font>>>) {
-    let on = menu_font.as_deref().is_some_and(row_sharp) && metrics().is_some();
+/// [design: "vanilla and clean should stay separate"]. NVU-F local change 34: they keep the
+/// game's pictures and font at Sharp too while a mod gives the pictures the sharp lines
+/// stand in for (`crate::interface_mods::ModInterface`, found at start).
+pub fn follow_menu_font(
+    menu_font: Option<Res<crate::pause::MenuFont>>,
+    fonts: Option<ResMut<Assets<bevy::text::Font>>>,
+    mods: Option<Res<crate::interface_mods::ModInterface>>,
+) {
+    let on = menu_font.as_deref().is_some_and(row_sharp) && crate::interface_mods::lets_sharp(mods.as_deref()) && metrics().is_some();
     if on {
         let Some(mut fonts) = fonts else { return };
         ensure_font(&mut fonts);

@@ -136,6 +136,7 @@ pub mod hitvol;
 pub mod inertia;
 pub mod holotape;
 pub mod interface;
+pub mod interface_mods;
 pub mod intro;
 pub mod levelup;
 pub mod hotkeys;
