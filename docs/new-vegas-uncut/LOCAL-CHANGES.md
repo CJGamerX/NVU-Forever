@@ -2059,3 +2059,37 @@ With changes 1 to 33 in place, on nightly upstream `82dd533`:
   Fallout 4 Power Armor Features' uNPCPerks report until change 24 is. Changes 25 to 30
   were played on 2026-12-14 and 15, and change 31 on 2026-12-15. The portable bed works,
   and the giant cazador flies. Changes 32 and 33 are not yet played.
+
+## On 0.10.0, checked (2026-12-17, Linux)
+
+With changes 1 to 33 in place on upstream `main` `055c39e` (see "Moved to 0.10.0"):
+
+- The root workspace, `cargo test --workspace --no-fail-fast` (debug): all 175 test
+  binaries pass, 6,939 tests (27 ignored). Among them `fnv-game` 3,383 (5 ignored), with
+  the new test for kNVSE's folders past the 255th plugin; `fnv-script` 338; `fnv-ui` 191.
+- `nvf-play`'s library, `cargo test --release -p nvf-play --lib`: 4,732 passed (9
+  ignored). `nvforever`'s, `cargo test --release -p nvforever --lib`: 5,287 passed (3
+  ignored). Upstream's CI runs both in release. In debug, 48 tests stop at debug-only
+  assertions, all in code this fork does not change: egui's (`tool_kit::` in `nvf-play`,
+  29, as on 0.9.2; `preset_editor::panel::` in `nvforever`, 18) and Bevy's
+  (`aerial::tests::the_fog_copies_follow_the_aerial_terms`, a schedule built inside
+  `resource_scope`).
+- Mutation check of the change 1 sibling: with the old shift switched back on at run
+  time, `a_folder_for_a_plugin_past_the_255th_names_its_own_form` fails; with it off, all
+  3 `anim_form_folders` tests pass. The file was put back byte for byte.
+- `cargo clippy --workspace --all-targets -- -D warnings`, at the root and in `engine/`:
+  clean, but for upstream's vendored `gilrs` (two warnings).
+- Over the profile as it is today (400 plugins on, 772 mod folders: more than the 349 and
+  545 above), `fnvtool` from the 0.10.0 and the 0.9.2 dists gives the same [observed]:
+  - `ext report`: all 400 plugins load; 2,334 of 2,338 script units compile from source.
+    Four keep their bytes, one each in plugins added since the check above: Charisma Plus
+    (a syntax error), Agonize and HumanizeBrutalize (a name that is not a function), ICE
+    (an unresolved name). Unknown function names, 9: SD Radiant Infinium's seven and
+    HairPatcher's `GenericCheckForm`, as above, and Companion Command's
+    `ClearModNVSEVars`. One unknown animation group name, B42 Melee Bash's `DynamicIdle`.
+  - `ext script-runner --run --udf`: 209 of 209 Script Runner files compile, and the
+    restart (160), new game (43) and exit (1) files run, none stopping; 139 of 139 UDF
+    files compile.
+- The Linux and Windows dists `NVU-F-0.10.0` were built from this tree with
+  `tools/new-vegas-uncut/`.
+- Not done: playing 0.10.0. Nothing above starts the game with the list's data.

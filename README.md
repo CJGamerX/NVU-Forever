@@ -82,21 +82,22 @@ B42 fires a fan of short "rays" with FireWeapon from a hidden marker at the play
 - **28.** A script's SetPos that moves a walking mount a step (64 units or less) moves its physics character, and its walk goes on. Before, each one restarted the mount's AI, so a giant cazador held at B shook in place. `SetActorGravityMult` now changes how an actor falls. Together they let the giant cazador fly: running sets its gravity to 0.2, and holding B lifts it 2 units a frame.
 - **31.** That step now moves the mount's character *by* the step. Before, it moved it to where the script put the mount, which lags up to a frame behind, so each step took back the frame's run and the cazador rose straight up in jerks; now it climbs as it runs. A step also restarts the mount's fall, and a fall counts at the gravity it was fallen at: the cazador's glide at 0.2 lands as a fall of a fifth of its height. Before, a landing was counted from the top of the whole flight and killed it.
 
-## Checks (after change 33)
-- `fnv-game`: all 35 test binaries pass, 3,132 tests (4 ignored). `fnv-script`: all 304 tests pass.
-- `nvf-play`: the `falls::`, `phys::`, `player::`, `save::`, `ride::`, `dropped::`, `script_events::` and `menu::model::` tests pass, 319 of them (4 ignored), with change 31's three new tests and the one it changed.
-- `fnv-ui`: all 190 tests pass, with change 32's new test. `nvf-play`'s whole library after change 32: 4,034 pass (9 ignored); 29 `tool_kit::` tests fail at a debug-only assertion inside egui, in code that doesn't use `fnv-ui`.
-- `nvf-play` after change 33: the `save::`, `script::` and `script_input::` tests pass, 117 of them (7 ignored).
-- `nvforever`: the `furniture::` tests pass, 11 of them, with change 30's new test, which runs the furniture system itself.
-- Mutation checks: with each new fix taken out, its test fails. Change 29 has no test of its own; see LOCAL-CHANGES.md.
+## Checks
+
+On 0.10.0 (upstream `main` `055c39e` merged in), 2026-12-17, on Linux:
+- Root workspace: all 175 test binaries pass, 6,939 tests (27 ignored), among them `fnv-game` 3,383, `fnv-script` 338 and `fnv-ui` 191.
+- `nvf-play`'s library, 4,732 tests, and `nvforever`'s, 5,287, pass in release, as upstream's CI runs them. In debug, 48 tests in code this fork doesn't change stop at debug-only assertions inside egui and Bevy (29 of them did on 0.9.2 too).
 - Clippy is clean at the root and in `engine/`, apart from the vendored `gilrs`'s two deprecation warnings.
-- Played on Windows under Proton with changes 1 to 31 in; changes 32 and 33 haven't been played yet. Not every one has been put to its test in play yet: B42 Melee Bash (20–23) and Fallout 4 Power Armor Features' uNPCPerks (24) are still open, see CODE-MODS.md. The Portable Bed works: it unfolds, Sleep works, and Pick up gives it back. The giant cazador flies: it climbs as it runs, glides down and lands alive (change 31).
+- Over the list's profile as it is today (400 plugins, 772 mod folders), `fnvtool` gives the same with 0.10.0 as with 0.9.2: all 400 plugins load, 2,334 of 2,338 script units compile from source, all 209 Script Runner files compile and the 204 that run at a restart, a new game or the exit run, and all 139 UDF files compile.
+- Mutation checks: with each new fix taken out, its test fails. Change 29 has no test of its own; see LOCAL-CHANGES.md.
+- Played on Windows under Proton: changes 1 to 31, on 0.9.2. Changes 32 and 33, and the 0.10.0 build, haven't been played yet. Not every change has been put to its test in play: B42 Melee Bash (20–23) and Fallout 4 Power Armor Features' uNPCPerks (24) are still open, see CODE-MODS.md. The Portable Bed works: it unfolds, Sleep works, and Pick up gives it back. The giant cazador flies: it climbs as it runs, glides down and lands alive (change 31).
 
 ## Clean-room
 No xNVSE, JIP LN or JohnnyGuitar source was used, and no game executable was read. Mod behaviour comes from `fnvtool` decompiles of the plugins and from NVForever's own play logs.
 
 ## Still open
-- Not yet played: change 32, MCM's slider Accept; change 33, Helmet Overlay.
+- Not yet played: change 32, MCM's slider Accept; change 33, Helmet Overlay; and the 0.10.0 build as a whole (1,266 upstream commits merged in).
+- Plugins added to the list since its last full check: four script units keep their compiled bytes instead of running from source (one each in Charisma Plus, Agonize, HumanizeBrutalize and ICE), Companion Command calls `ClearModNVSEVars`, which NVForever doesn't know yet, and B42 Melee Bash names an animation group `DynamicIdle` it doesn't know. The same on 0.9.2.
 - The giant cazador loses far more health than the hits the log shows, and after the first hit its maximum reads 59 where its record says 800.
 - The rest of what is open is in [CODE-MODS.md](docs/new-vegas-uncut/CODE-MODS.md).
 
