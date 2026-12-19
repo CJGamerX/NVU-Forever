@@ -1,9 +1,9 @@
 # Local changes to NVForever for New Vegas Uncut Forever
 
-Base: upstream `main` at `055c39e` (2026-12-16, version 0.10.0). Changes 1 to 7 were made
-on `fed199e` (2026-12-11) and changes 8 to 33 on `82dd533` (2026-12-13, the nightly,
+Base: upstream `main` at `35e88d78f` (2026-12-18, version 0.10.0). Changes 1 to 7 were
+made on `fed199e` (2026-12-11) and changes 8 to 33 on `82dd533` (2026-12-13, the nightly,
 version 0.9.2); both were moved over (see "Moved to the nightly" and "Moved to 0.10.0"
-below).
+below). Change 34 was made on `055c39e` (2026-12-16) and changes 35 to 40 on `35e88d78f`.
 
 Each change gets a number and four things: what was changed (with the file and function),
 why, the evidence (tagged `[documented]`, `[observed]` or `[hypothesis]`, as the charter
@@ -1906,6 +1906,276 @@ accept to accept numerical changes".
 - Other mods whose installer is a C# script may sit in Mod Organizer 2 as their archives
   have them. The engine cannot see that.
 
+### 34. A mod's interface pictures keep their look under Menu Font Sharp
+
+**What.** `engine/nvf-play/src/interface_mods.rs` (new), wired in `pause.rs` (a `Startup`
+system) and `vector_font.rs` (`follow_menu_font`).
+
+- At start, `interface_mods::detect` looks at the copy the game reads of each file that
+  Sharp's vector lines stand in for:
+  - the shared atlas index and the sheets it names;
+  - the HUD's pictures read through the atlas (`ATLAS_PICTURES`, 9);
+  - the pictures read from their own files (`OWN_FILES`, 13).
+- If any copy is a mod's, the HUD, the menus and the minigames keep the game's pictures and
+  font, whatever the Menu Font row says. A mod's copy is a loose file, or one in an archive
+  the game does not ship (`fnv_vfs::is_game_archive`). One log line names the file and the
+  mod.
+- The main and pause menus and Quick Loot still follow the row, as before 0.10.0.
+
+**Why.** The owner's report, 2026-12-17: since 0.10.0, Desert Ranger Interface no longer
+shows.
+
+**Evidence.**
+
+- [observed: upstream's history] #5223 (0.10.0) made Sharp draw the HUD, the menus and the
+  minigames as well, in Roboto Condensed, with vector lines in place of the game's pictures
+  (`vector_hud`, `vector_menu`; `docs/design/sharp-interface.md`). Before that, Sharp drew
+  only the main and pause menus and Quick Loot.
+- [observed: the owner's 0.10.0 runs of 2026-12-17] The log says the HUD, menus and
+  minigames are drawn in the sharp (Roboto Condensed) font.
+- [observed: the mod's files; `fnvtool vfs mods --path`] Desert Ranger Interface ships the
+  shared sheet `textures\interface\interfaceshared0.dds` at 4096 texels, and the HUD's
+  radiation bracket, compass ticks and grenade ring as files of their own. The sheet the
+  game reads is the mod's.
+- [observed: `fnvtool bsa list` of `Fallout - Textures2.bsa`] The base game ships each of
+  the `OWN_FILES` pictures on its own as well as in the shared sheet.
+- [design] A mod that restyles those pictures asks for the game's look; a mod's own new
+  pictures (a widget's), item icons and the Pip-Boy are left alone.
+
+**Checked.**
+
+- `nvf-play` `interface_mods::tests`, 12 new tests: the base game gives every file; a
+  mod's sheet, loose or in its archive, a mod's index or another sheet it names, and a
+  mod's own file of a HUD picture each restyle the interface; an atlas picture's own file
+  counts only when the index lacks it; a mod's other pictures leave the sharp lines; the
+  row is followed unless a mod gives the pictures; the lists name the files the screens
+  read; a mod folder's sheet is found and named at start; a loose file in the game's Data
+  is named by its path; without a mod's pictures nothing is kept; at Sharp the screens keep
+  the game's look with a mod's pictures.
+- Mutation checks, 11 (each of the rule's parts taken out in turn): each makes a test
+  fail. The files were put back byte for byte.
+- Clippy in `engine/`: clean, but for upstream's vendored `gilrs`.
+
+**Known limits.**
+
+- Not yet played.
+- With such a mod, the Box Background and Subtitle Position rows change nothing: they act
+  on the sharp screens only.
+
+### 35. The base game's hit getters read the hit being handled
+
+**What.** `crates/fnv-game/src/combat.rs` (`Game::hit`). The hit's record (`last_hit`:
+attacker, weapon, location, critical, explosion) is now kept on the target before the hit
+handlers run, as a corpse's hit already was (`corpse_hit`), and again after the damage, as
+before.
+
+**Why.** The owner's report, 2026-12-17: Live Dismemberment and Critical Damage Overhaul
+work poorly. Both read the base game's `GetHitLocation` inside their hit handler, and
+Critical Damage Overhaul reads `GetLastHitCritical` there too. NVForever gave them the
+previous hit's answers: the first hit read none, and each later one read the hit before
+it.
+
+**Evidence.**
+
+- [documented: GetHitLocation, "it works in the event handlers"; jip-hit-info.md §5, the
+  getters read the record of the firing in progress] JIP's own getters already read the
+  hit in progress (`rec`).
+- [observed: NVForever's source] `last_hit` was written after the handlers had run; the
+  getters read `last_hit`.
+- [observed: the plugins' script source] Both mods register a hit handler and read the
+  location in it, to choose what happens to the limb that was hit.
+
+**Checked.**
+
+- `fnv-game` `jip_combat_events`, new
+  `hit_handlers_read_the_hit_in_progress_from_the_base_getters`: a JIP hit handler and an
+  xNVSE `OnHit` handler record what the base getters read. Two shots, a critical one to
+  location 7 and a plain one to 3: the JIP handler reads 7 and critical 1, then 3 and 0;
+  the xNVSE handler reads 7, then 3; the target reads 3 afterwards.
+- Mutation check: without the early record, the test fails.
+
+**Known limits.** Not yet played.
+
+### 36. An effect script's GameMode block runs each frame of the effect
+
+**What.** `crates/fnv-game/src/game.rs`.
+
+- `update_effects`: after an active effect's `ScriptEffectUpdate` block, its script's
+  `GameMode` block runs too, each frame of the effect.
+- `effect_event_at`: `GetSecondsPassed` counts its per-frame run from the
+  `ScriptEffectUpdate` block, or from the `GameMode` block in a script that has no
+  `ScriptEffectUpdate`.
+
+**Why.** Critical Damage Overhaul, Live Dismemberment and Legendary NPCs keep their
+per-frame work in their effect scripts' `GameMode` blocks. NVForever never ran those blocks, so the effects started and then did nothing.
+
+**Evidence.**
+
+- [observed: the plugins' script source] Those effect scripts have `GameMode` blocks; the
+  base game's masters have none.
+- [hypothesis, fit to the mods' design] In the original, an effect script's `GameMode`
+  block runs each frame while the effect is on, after its `ScriptEffectUpdate`. Three mods
+  of the list are written for that.
+
+**Checked.**
+
+- `fnv-game` `effect_updates`, new
+  `effect_scripts_run_their_game_mode_block_each_frame_after_the_update`: one effect
+  script marks its update and then its `GameMode` block, frame by frame (1, 2, 3 then 4,
+  5, 6); one with only a `GameMode` block reads `GetSecondsPassed` as one frame's time
+  (within a quarter frame: the clock steps in 1/64 s).
+- Mutation checks: without the `GameMode` call, and with the old per-frame rule, the test
+  fails.
+
+**Known limits.** Not yet played. Whether the original runs the block before or after the
+update in a frame is not known; nothing in the list depends on it.
+
+### 37. A Let that calls on an empty reference is skipped, and the script goes on
+
+**What.** `crates/fnv-script/src/vm.rs` (the `Let` / `Eval` arm). Outside strict mode, a
+`Let` whose expression calls a function on an empty reference (`VmError::NoReference`) is
+skipped, as the other errors of a `Let` already were, and the script goes on with its
+next line. Any other statement that does so still stops the script.
+
+**Why.** The owner's play logs of 2026-12-17 and 18: Critical Damage Overhaul stopped tens
+of thousands of times on `GetEquippedObject` and about 90 times on `GetBaseForm` on no
+reference. Its melee branches come after a `Let` that reads the base form of the hit's
+projectile, and a melee hit has none, so those branches never ran.
+
+**Evidence.**
+
+- [documented: NVSE Error] An error in a `Let` is reported against the `Let` command, and
+  the script carries on.
+- [observed: the owner's logs] The stops, by function and count.
+- [observed: upstream's tests] A bare call line on an empty reference, and a
+  `SetFunctionValue` line, still stop the script (`null_call_context`, `string_settings`,
+  `small_libs`): a first version that skipped every `Eval` made four of them fail, so the
+  skip is for `Let` only.
+
+**Checked.**
+
+- `fnv-script` `compile`, new
+  `a_let_calling_on_no_reference_is_skipped_and_the_script_goes_on`: the line after such a
+  `Let` runs; in strict mode the script stops; a bare call line and a `SetFunctionValue`
+  line on an empty reference still stop it.
+- Upstream's four tests above pass.
+- Mutation checks: with the skip taken out, and with it taken to every statement, the test
+  fails.
+
+**Known limits.** Not yet played.
+
+### 38. `Flee` is ForceFlee
+
+**What.** `schemas/script/functions.json`: the ForceFlee row gets the spelling `Flee`
+(`observed_spellings`).
+
+**Why.** Agonize and HumanizeBrutalize write `Flee`. NVForever's compiler did not know the
+word, so the whole script ran from its compiled bytes, in which the engine cannot read
+extender expressions. New Vegas Bounties III writes it too.
+
+**Evidence.**
+
+- [observed: `fnvtool script decompile` of Agonize.esp's compiled bytes] The line reads
+  `forceflee` (opcode 0x10F5) where the source says `Flee`: the GECK took the word for
+  ForceFlee.
+- [observed: `fnvtool ext report`, 2026-12-17] Those two units were two of the four that
+  kept their bytes, each with that one error.
+
+**Checked.**
+
+- `fnv-script` `compile`, new `flee_is_force_flee`: the table finds `flee` as 0x10F5, and
+  a script with a `flee` line compiles with no errors to a call of that opcode.
+- Mutation check: without the spelling, the test fails.
+
+**Known limits.** None known.
+
+### 39. `Console` takes format values
+
+**What.**
+
+- `crates/fnv-script/src/compile/gen/x.rs` (`FORMAT_EX`): `Console` keeps the values that
+  follow its string, as the `…Ex` setters do. Before, they were dropped with a
+  `surplus_arguments` warning.
+- `crates/fnv-script/src/vm.rs` (`ext_function`): `Console "line" values…` runs the line
+  that the string makes with the values. With the line alone it is as before.
+
+**Why.** Stealth Takedown Framework sets and undoes its slow motion with `Console`, a
+format string and one value, in three places. The value was dropped, so the slow motion
+was never set or undone.
+
+**Evidence.**
+
+- [observed: the compile warnings over the list's 262 Script Runner and UDF files] Those
+  three lines are the only `Console` calls that pass values; each drops one.
+- [documented: String Formatting] A format string takes up to 20 values.
+- [hypothesis, fit to Stealth Takedown Framework] lutana's `Console` formats its line.
+
+**Checked.**
+
+- `fnv-game` `synthetic`, new `script_console_formats_its_line_with_the_values_after_it`:
+  a formatted `set` line sets a global to 7; a formatted `sgtm` line sets the time
+  multiplier to 0.25; the line alone sets it back to 1. The other 12 `script_console`
+  tests pass.
+- Mutation checks: without the VM's formatting, and without `Console` in `FORMAT_EX`, the
+  test fails.
+
+**Known limits.** Not yet played.
+
+### 40. A calling reference stands for the activator, water or container a function takes
+
+**What.**
+
+- `crates/fnv-game/src/nvse_plugins.rs`:
+  - `GetActivatorWaterType`, `GetActivatorSoundActivate` and `GetActivatorSoundLooping`
+    read the calling reference's base when no form is given (and a reference's base when
+    one is). A placeable water's water is its DNAM's `water`.
+  - `SetActivatorWaterType` sets the calling reference's base when no activator is given,
+    and a placeable water's DNAM `water`.
+- `crates/fnv-game/src/nvse_gaps.rs`: `BaseAddItem` and `BaseRemoveItem` change the
+  calling reference's base container when no base is given, as `BaseAddItemHealth`
+  already did.
+- `crates/fnv-game/src/data.rs` (`FIELD_SIGS`): placeable water (`PWAT`) keeps its fields,
+  so the getter can read them.
+
+**Why.** Bottle the Water asks the reference at the crosshair for its water with no
+argument. NVForever answered none, so the mod never saw a water source.
+
+**Evidence.**
+
+- [documented: the catalogue's rows] Each of these functions has a calling reference, and
+  the activator, placeable water or base container is optional.
+- [observed: the plugin's script source] Bottle the Water calls the getter on the
+  crosshair's reference with no argument, for activators and placeable water.
+- [observed: the schema, xEdit's PWAT] A placeable water keeps its water in DNAM's second
+  field, not in WNAM.
+- [observed: a sweep of the catalogue against the code] Of the 200 catalogue functions
+  that have a calling reference and an optional form parameter, every one whose code was
+  found was read: only these five ignored the calling reference. The rest read it already,
+  through helpers such as `nvse::call`'s `item`.
+
+**Checked.**
+
+- `fnv-game` `crosshair_water`, new
+  `activator_water_sounds_and_base_items_read_the_calling_references_base`, on a plugin of
+  its own:
+  - the argument, as before; the calling reference, written on it or the script's own;
+  - the sounds; an activator without water reads none; an argument wins;
+  - a placeable water by reference and by base;
+  - the setter on the calling reference's base, read back;
+  - `BaseAddItem` then `BaseRemoveItem` on a container reference.
+- Upstream's crosshair water test passes.
+- Mutation checks (five: each getter or setter without the calling reference, without the
+  DNAM read, and without `PWAT` in `FIELD_SIGS`): see "On 0.10.0 at 35e88d78f, checked".
+
+**Known limits.**
+
+- Not yet played.
+- Bottle the Water at open water still does nothing. `GetCrosshairWater` finds only an
+  activator's water, and the play build drinks only from activators: open water surfaces
+  are not looked at.
+- `BaseRemoveItem`'s catalogue row lists the base as needed; taking the calling
+  reference's when it is missing is a [hypothesis].
+
 ## Moved to the nightly (2026-12-13)
 
 The base moved from `fed199e` (2026-12-11) to upstream `main` at `82dd533` (2026-12-13,
@@ -1974,6 +2244,18 @@ What else the merge needed to compile:
 - Upstream's combat view holds the physics world and asks for its queries at each use
   (`PhysView::physics`). Change 18's `bodies_at` asks `queries()`, hit volumes included,
   for its overlap.
+
+## Moved to 0.10.0 at 35e88d78f (2026-12-18)
+
+The base moved from `055c39e` to upstream `main` at `35e88d78f` (2026-12-18, 168 commits
+later, still version 0.10.0), merged as before. Two files conflicted:
+
+- `crates/fnv-script/data/encodings.json`: upstream added the animation group
+  `DynamicIdle` (1) where change 7 added `DodgeForward` (11) and `TurnRight` (16). All
+  three are kept. Upstream's name is the one B42 Melee Bash used that the compiler did not
+  know (see "On 0.10.0, checked").
+- `engine/nvf-play/src/script.rs`: upstream's `ScriptState::init_runtime`, with change
+  24's patch options set right after it.
 
 ## The list, checked as a whole
 
@@ -2093,3 +2375,42 @@ With changes 1 to 33 in place on upstream `main` `055c39e` (see "Moved to 0.10.0
 - The Linux and Windows dists `NVU-F-0.10.0` were built from this tree with
   `tools/new-vegas-uncut/`.
 - Not done: playing 0.10.0. Nothing above starts the game with the list's data.
+
+## On 0.10.0 at 35e88d78f, checked (2026-12-18, Linux)
+
+With changes 1 to 40 in place on upstream `main` `35e88d78f` (see "Moved to 0.10.0 at
+35e88d78f"), in release, as upstream's CI runs the tests:
+
+- The root workspace, `cargo test --workspace --release --no-fail-fast`: all 175 test
+  binaries pass, 7,000 tests (28 ignored). Among them `fnv-game` 3,394 (5 ignored),
+  `fnv-script` 340 and `fnv-ui` 196 (1 ignored).
+- `nvforever`'s library: 5,370 passed (3 ignored). `nvf-play`'s library, with its test
+  features: 4,787 passed (9 ignored).
+- `cargo clippy --workspace --all-targets`, at the root and in `engine/`: clean, but for
+  upstream's vendored `gilrs` (two warnings).
+- Mutation checks for changes 35 to 40, each run as its own build with the file put back
+  byte for byte afterwards (and touched, so the next build is not the mutant's):
+  - 35, without the early record; 36, without the `GameMode` call, and with the old
+    per-frame rule; 37, without the skip, and with the skip taken to every statement; 38,
+    without the spelling; 39, without the VM's formatting, and without `Console` in
+    `FORMAT_EX`; 40, each getter or setter without the calling reference, without the DNAM
+    read, and without `PWAT` in `FIELD_SIGS`.
+  - Each of the 13 makes its test fail. With the files put back, the tests pass.
+- A first version of change 37 skipped every statement that called on an empty reference.
+  Four of upstream's tests failed with it (two in `null_call_context`, one each in
+  `string_settings` and `small_libs`): a bare call line and a `SetFunctionValue` line
+  still stop the script. Change 37 now skips a `Let` only, and the four pass.
+- Over the list's profile as it is today (400 plugins on, 769 active mod folders), with
+  this tree's `fnvtool` [observed]:
+  - `ext report`: all 400 plugins load; 2,336 of 2,338 script units compile from source.
+    Two keep their bytes: Charisma Plus (a syntax error) and ICE (an unresolved name).
+    Agonize and HumanizeBrutalize compile now (change 38). Unknown function names, 9: SD
+    Radiant Infinium's seven, HairPatcher's `GenericCheckForm` and Companion Command's
+    `ClearModNVSEVars`. No unknown enumeration name: upstream's `DynamicIdle` is B42 Melee
+    Bash's.
+  - `ext script-runner --run --udf`: 209 of 209 Script Runner files compile, and the
+    restart (160), new game (43) and exit (1) files run, none stopping; 139 of 139 UDF
+    files compile, none calling a function that nothing knows.
+- The Linux and Windows dists `NVU-F-0.10.0` were built from this tree with
+  `tools/new-vegas-uncut/`.
+- Not done: playing. Nothing above starts the game with the list's data.

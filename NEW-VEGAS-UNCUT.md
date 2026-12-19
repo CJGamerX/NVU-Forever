@@ -1,15 +1,19 @@
-# New Vegas Uncut Forever (NVU-F): the New Vegas Uncut mod list on NVForever
+# Uncut Wastelands Forever (NVUW-F): the New Vegas Uncut mod list on NVForever
 
 > **Unofficial.** This fork is not made or supported by the NVForever project or by the
 > authors of the mods in the list. Please do not take its bugs to them.
 
-**Status: thirty-three local engine changes; builds on Linux and, cross-compiled, for
-Windows; not yet played through.** This branch is NVForever upstream `main` at commit
-`055c39e` (2026-12-16, version 0.10.0) plus the changes in
+**Status: forty local engine changes; builds on Linux and, cross-compiled, for Windows;
+not yet played through.** This branch is NVForever upstream `main` at commit `35e88d78f`
+(2026-12-18, version 0.10.0) plus the changes in
 [`LOCAL-CHANGES.md`](docs/new-vegas-uncut/LOCAL-CHANGES.md) and the files listed below.
-All 349 loadable plugins of the list load (upstream stops at 255), and all 2,025 of their
-script units that use the extenders compile from source. What is still open is listed in
+All 400 plugins of the list load (upstream stops at 255), and 2,336 of their 2,338 script
+units that use the extenders compile from source. What is still open is listed in
 [`CODE-MODS.md`](docs/new-vegas-uncut/CODE-MODS.md).
+
+The fork was called New Vegas Uncut Forever (NVU-F) until 2026-12-18. The build scripts,
+the dist folders (`NVU-F-<version>-…`), `nvu-f/` and the `NVU-F local change N` tags in
+the code keep that name.
 
 ## What this fork is
 

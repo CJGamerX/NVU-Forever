@@ -87,13 +87,21 @@ again. Each could become a code mod (route 3) where the API can express it.
 
 | Piece | Route | State on NVU-F | Change |
 |---|---|---|---|
-| Plugin scripts (349 plugins) | 1 | 2,025 extender units, all from source; 34 functions unknown, none the list needs to start (LOCAL-CHANGES.md, "The list, checked as a whole") | 2 to 7, 13 |
+| Plugin scripts (400 plugins) | 1 | 2,336 of 2,338 extender units from source; Charisma Plus and ICE keep their bytes (LOCAL-CHANGES.md, "On 0.10.0 at 35e88d78f, checked"). On 349 plugins: 2,025 of 2,025, 34 functions unknown, none the list needs to start ("The list, checked as a whole") | 2 to 7, 13, 38 |
 | Script Runner files and user-defined functions (the active mods' loose `NVSE` files) | 1 | 75 Script Runner files and 49 user-defined functions compile; restart, new game and exit ran | 5 |
 | Climbing: the `Climbing` user-defined functions in the game's `Data\NVSE` (no plugin), ClimbingNV.esp (mod folder `Rappel`), ATE_LetMeClimbThat.esp | 1 | All compile; ClimbingNV's wall check `GetVATSFrontAreaFree` is answered; the no-plugin mod's lift is made and its contact check answered | 6, 9, 15 |
 | Another Kick in the Head's dream conversation | 1 | `GetVATSFrontTargetVisible` is answered | 6 |
 | Um Mounts III (`UmMountsIII.esp`) | 2 | Its scripts run headless: buying a mount, getting on, turning, getting off. The mount walks by the movement groups its script plays. The rider stays on it while it walks, kept at the mount's bone, on all four mounts (mole rat, bighorner, giant ant, giant cazador). Chet sells the mounts' deeds from the mod's sack in his store. The giant cazador flies: running lowers its gravity, holding B lifts it as it runs on, and its glide down lands as a fall at that gravity (played: it climbs as it runs and lands alive) | 25, 26, 27, 28, 31 |
 | Illyism's rideable creatures ported to NV (`IllyismRideableCreaturesNV.esp`) | 2 | The same; the rider is carried from the mount's character. `RideableCreatureFO3.esp` needs Fallout3.esm and stays off | 25, 27 |
 | NV Animated Portable Bed (`NVxAnimatedPortableBed.esp`) | 2 | Its item sets the bed down; the bed unfolds, Sleep uses it, and Pick up folds it and gives the item back (played, all three) | 10, 19, 29, 30 |
+| Live Dismemberment (`LiveDismember.esp`) | 2 | Its hit handler reads the hit in progress, and its effect scripts' `GameMode` blocks run each frame. Not yet played | 35, 36 |
+| Critical Damage Overhaul (`Critical Damage Overhaul.esp`) | 2 | The same, and its melee branches run: they come after a `Let` that reads the base form of the hit's projectile, which a melee hit has none of. Its projectile impact handler's script is empty, in the plugin itself (one log line). Not yet played | 35, 36, 37 |
+| Legendary NPCs and Weapons (and its update plugin) | 2 | Its effect scripts' `GameMode` blocks run each frame. Not yet played | 36 |
+| Agonize, HumanizeBrutalize | 2 | All their units compile from source: both write `Flee` for ForceFlee | 38 |
+| Stealth Takedown Framework (loose `NVSE` files) | 2 | Its slow motion is set and undone: `Console` with a format string and a value | 39 |
+| Bottle the Water (loose `NVSE` files) | 2 | An activator's or placeable water's water is found from the reference at the crosshair. Open water: not yet (the engine finds only activators' water) | 40 |
+| Oven Cooker (loose `NVSE` files, with KEYWORDS) | 1 | Works headless: Z at an oven tagged by KEYWORDS gives the mod's repair message, and a repaired oven opens the campfire recipes. Animated Workbench is not in the list, so no idle plays | |
+| Desert Ranger Interface | 2 | Its interface sheet and HUD pictures show: with them, the HUD, menus and minigames keep the game's look under Menu Font Sharp. Not yet played | 34 |
 | Helmet Overlay 1.10 (`Helmet Overlay.esm`) | 1 | Its config is read from its mod folder under Mod Organizer 2, and the overlay it picks for each headwear lasts over the load. Its installer (a C# script) had not run; the files it places were copied in with the owner's leave. Not yet played | 33 |
 | Vendor stock that mods place: Another Kick in the Head, Ammo Crafting Schematics, Cowboy Coffee, Classic Fallout Weapons Remastered, Dragonskin Tactical Outfit, Cyberware, AQS Sackful of Hats | 2 | Each puts a container its vendor owns in the vendor's cell (72 containers at 31 vanilla vendors, with Um Mounts III's); the vendors sell from them | 26 |
 | NVU-F Core | 3 | Not yet checked; `build.sh` runs `fnvtool codemod check` on it | `nvuf-core` |
@@ -357,3 +365,29 @@ Asked on 2026-12-16: make Helmet Overlay work.
     NVForever looked for those only on disk, not in Mod Organizer 2's mod folders.
   - The overlay it picks for each headwear is kept in temporary variables, set once at
     the main menu, and NVForever dropped those at the load.
+
+Asked on 2026-12-17 and 18: make Desert Ranger Interface, Live Dismemberment and the
+list's other animation, kNVSE and loose-file (ESP-less) mods work on 0.10.0.
+
+- Desert Ranger Interface no longer showed on 0.10.0. Upstream's Sharp now draws the HUD,
+  menus and minigames with vector lines in place of the game's pictures, and the row was
+  set to Sharp. Fixed in change 34: a mod's copy of those pictures keeps the game's look.
+- [observed: the owner's play logs of 2026-12-17 and 18, and the plugins' scripts]
+  Critical Damage Overhaul and Live Dismemberment read the base game's hit getters in
+  their hit handlers and got the previous hit (change 35); their effect scripts, and
+  Legendary NPCs', keep their per-frame work in `GameMode` blocks, which never ran (change
+  36); Critical Damage Overhaul stopped on calls on an empty reference, tens of thousands
+  of times, skipping its melee branches (change 37).
+- Agonize and HumanizeBrutalize ran from their compiled bytes over one word (change 38).
+- [observed: the compile warnings over the list's 262 loose Script Runner and UDF files]
+  Stealth Takedown Framework's slow motion lost its value (change 39). The other
+  dropped values are calls whose signatures upstream keeps at three parameters until the
+  original game's are captured (`IsAnimPlayingEx`, `SetJohnnyOnRenderUpdateEventHandler`,
+  `PushActorNoRagdoll`), `SetCombatDisabled`'s second, and Dialogue Emotion Manager's
+  `SetDialogResponseOverrideValues`, which is a stub.
+- Oven Cooker works headless (table above). Bottle the Water never found water: the
+  reference at the crosshair was asked with no argument (change 40). A sweep of all 200
+  catalogue functions that take a calling reference and an optional form found no others
+  that ignored it.
+- Still open: ICE's hit handler (its script keeps its bytes, and the handler is refused as
+  not a function script), Charisma Plus (a syntax error), Bottle the Water at open water.
