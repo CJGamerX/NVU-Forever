@@ -338,14 +338,21 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             }
             zero
         }
-        // ACTI SNAM and WNAM [observed: plugins2, the electric box none and none].
+        // ACTI SNAM and WNAM [observed: plugins2, the electric box none and none]. NVU-F
+        // local change 40: with no argument, the calling reference's base, and a
+        // placeable water's water is its DNAM's [documented: the catalogue's rows, a
+        // calling reference with an optional activator or placeable water; the field:
+        // xEdit PWAT; fit to Bottle the Water, which asks the reference at the crosshair
+        // with no argument].
         "getactivatorsoundactivate" | "getactivatorwatertype" | "getactivatorsoundlooping" => {
-            let sub = match name {
-                "getactivatorsoundactivate" => "VNAM",
-                "getactivatorwatertype" => "WNAM",
-                _ => "SNAM",
+            let a = form(args, 0).or(subject).map(|f| crate::functions::base_of(g, f).unwrap_or(f));
+            let (sub, path) = match name {
+                "getactivatorsoundactivate" => ("VNAM", ""),
+                "getactivatorwatertype" if a.is_some_and(|a| g.data.sig(g.unclone(a)) == Some(*b"PWAT")) => ("DNAM", "water"),
+                "getactivatorwatertype" => ("WNAM", ""),
+                _ => ("SNAM", ""),
             };
-            match form(args, 0).and_then(|f| crate::nvse::record_value(g, f, sub, "")) {
+            match a.and_then(|f| crate::nvse::record_value(g, f, sub, path)) {
                 Some(XVal::Ref(r)) => XVal::Ref(r),
                 _ => XVal::Ref(0),
             }
@@ -553,10 +560,14 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             let equipped = g.world.peek(actor).and_then(|s| s.inventory.as_ref()).is_some_and(|inv| inv.is_equipped(item));
             yes(equipped && g.world.equip_lock(actor, item) == Some(fnv_sim::world::EquipLock::NoUnequip))
         }
-        // ACTI WNAM; none leaves it [observed: data2].
+        // ACTI WNAM; none leaves it [observed: data2]. A placeable water's DNAM water,
+        // and with no activator the calling reference's base (NVU-F local change 40, as
+        // GetActivatorWaterType's).
         "setactivatorwatertype" => {
-            if let (Some(w), Some(f)) = (form(args, 0), form(args, 1)) {
-                g.field_overrides.insert((f, "WNAM/".into()), XVal::Ref(w.0));
+            let a = form(args, 1).or(subject).map(|f| crate::functions::base_of(g, f).unwrap_or(f));
+            if let (Some(w), Some(f)) = (form(args, 0), a) {
+                let key = if g.data.sig(g.unclone(f)) == Some(*b"PWAT") { "DNAM/water" } else { "WNAM/" };
+                g.field_overrides.insert((f, key.into()), XVal::Ref(w.0));
             }
             zero
         }

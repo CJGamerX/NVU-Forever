@@ -1132,9 +1132,13 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             zero
         }
         // ---- containers and inventories ----
-        // `item count base` on the base's carried items [documented: BaseRemoveItem].
+        // `item count base` on the base's carried items [documented: BaseRemoveItem]; with
+        // no base, the calling reference's (NVU-F local change 40) [documented:
+        // BaseAddItem's catalogue row, a container reference and an optional base
+        // container; hypothesis for BaseRemoveItem, whose row lists the base as needed].
         "baseremoveitem" | "baseadditem" => {
-            let (Some(item), Some(b)) = (form(args, 0), form(args, 2)) else { return Some(Ok(zero)) };
+            let base = form(args, 2).or(subject).map(|f| crate::functions::base_of(g, f).unwrap_or(f));
+            let (Some(item), Some(b)) = (form(args, 0), base) else { return Some(Ok(zero)) };
             let n = num(args, 1, 1.0).max(1.0) as i32;
             let add = name == "baseadditem";
             g.world.edit_base_entries(b, |e| {

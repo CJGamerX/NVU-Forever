@@ -26,7 +26,7 @@
 set -euo pipefail
 
 UPSTREAM="https://github.com/LootJunkieAzza/NVForever"
-BASE="055c39e65e303c978f2cc24398f48533a3b5a377"   # upstream main, 2026-12-16, version 0.10.0
+BASE="35e88d78f200e1d3c5027e54d3624f74d96502ee"   # upstream main, 2026-12-18, version 0.10.0
 
 check_only=0; only="all"; src=""; jobs=""; out=""; install_codemods=0
 while [ $# -gt 0 ]; do

@@ -5361,6 +5361,22 @@ fn script_console_assignment_expressions_preserve_the_callers_next_statement() {
     assert!(g.console_out.is_empty(), "success is silent with echo off: {:?}", g.console_out);
 }
 
+/// lutana's Console with a format string and values runs the line the string formats
+/// (NVU-F local change 39): Stealth Takedown Framework sets and undoes its slow motion so.
+#[test]
+fn script_console_formats_its_line_with_the_values_after_it() {
+    use fnv_script::vm::XVal;
+    let f = udf_fixture();
+    let mut g = game(&f);
+    let result = g.run_query("float f\nBegin Function {}\nlet f := 7\nConsole \"set TestGlobal to %g\" f\nSetFunctionValue TestGlobal\nEnd", Default::default()).unwrap();
+    assert_eq!(result, XVal::Num(7.0));
+    let slow = g.run_query("Begin Function {}\nConsole \"sgtm %.2f\" 0.25\nSetFunctionValue (GetGlobalTimeMultiplier)\nEnd", Default::default()).unwrap();
+    assert_eq!(slow, XVal::Num(0.25));
+    // The line alone, as before.
+    let back = g.run_query("Begin Function {}\nConsole \"sgtm 1\"\nSetFunctionValue (GetGlobalTimeMultiplier)\nEnd", Default::default()).unwrap();
+    assert_eq!(back, XVal::Num(1.0));
+}
+
 #[test]
 fn script_console_classic_set_accepts_single_token_expressions() {
     use fnv_script::vm::XVal;

@@ -260,3 +260,96 @@ End
         Some("textures/owned/water-source.dds")
     );
 }
+
+/// A calling reference stands for the activator, placeable water or container the
+/// functions otherwise take (NVU-F local change 40): `rRef.GetActivatorWaterType` reads
+/// the reference's base, a placeable water's water is its DNAM's, and
+/// `rChest.BaseAddItem item count` changes the reference's base container.
+#[test]
+fn activator_water_sounds_and_base_items_read_the_calling_references_base() {
+    use fnv_game::game::RunCtx;
+    let refr = |id: u32, edid: &str, base: u32| {
+        record(b"REFR", 0, id, &[sub(b"EDID", z(edid)), sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])])
+    };
+    let cell = [
+        record(b"CELL", 0, 0xF00, &[sub(b"DATA", vec![1])]),
+        group(
+            0xF00u32.to_le_bytes(),
+            6,
+            &group(
+                0xF00u32.to_le_bytes(),
+                9,
+                &[refr(0xF20, "OwnedPumpRef", 0xF10), refr(0xF21, "OwnedBoxRef", 0xF11), refr(0xF23, "OwnedPoolRef", 0xF13), refr(0xF24, "OwnedChestRef", 0xF14)].concat(),
+            ),
+        ),
+    ]
+    .concat();
+    let edid_only = |sig: &[u8; 4], id: u32, edid: &str| record(sig, 0, id, &[sub(b"EDID", z(edid))]);
+    let mut pool = 0u32.to_le_bytes().to_vec();
+    pool.extend(0xF02u32.to_le_bytes());
+    let bytes = [
+        tes4(),
+        top(
+            b"ACTI",
+            &[
+                record(
+                    b"ACTI",
+                    0,
+                    0xF10,
+                    &[
+                        sub(b"EDID", z("OwnedPump")),
+                        sub(b"SNAM", 0xF30u32.to_le_bytes().to_vec()),
+                        sub(b"VNAM", 0xF31u32.to_le_bytes().to_vec()),
+                        sub(b"WNAM", 0xF01u32.to_le_bytes().to_vec()),
+                    ],
+                ),
+                edid_only(b"ACTI", 0xF11, "OwnedBox"),
+            ]
+            .concat(),
+        ),
+        top(b"SOUN", &[edid_only(b"SOUN", 0xF30, "OwnedLoop"), edid_only(b"SOUN", 0xF31, "OwnedUse")].concat()),
+        top(b"CONT", &edid_only(b"CONT", 0xF14, "OwnedChest")),
+        top(b"MISC", &edid_only(b"MISC", 0xF15, "OwnedJunk")),
+        top(b"PWAT", &record(b"PWAT", 0, 0xF13, &[sub(b"EDID", z("OwnedPool")), sub(b"DNAM", pool)])),
+        top(b"WATR", &[edid_only(b"WATR", 0xF01, "OwnedWaterA"), edid_only(b"WATR", 0xF02, "OwnedWaterB"), edid_only(b"WATR", 0xF03, "OwnedWaterC")].concat()),
+        top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cell))),
+    ]
+    .concat();
+    let plugins = vec![Plugin::parse(&bytes, "OwnedWaterRefs.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+    let schema = Schema::load_dir(root.join("fnv")).unwrap();
+    let path = root.join("script/functions.json");
+    let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &json, &refs);
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() });
+    let w = |g: &mut Game, body: &str| query(g, &format!("SetFunctionValue ({body})"));
+    // The argument, as before.
+    assert_eq!(w(&mut g, "GetActivatorWaterType OwnedPump"), XVal::Ref(0xF01));
+    // The calling reference's base: written on it, and the running script's own.
+    assert_eq!(w(&mut g, "OwnedPumpRef.GetActivatorWaterType"), XVal::Ref(0xF01));
+    let own = g.run_query("Begin Function {}\nSetFunctionValue (GetActivatorWaterType)\nEnd\n", RunCtx { self_ref: Some(FormId(0xF20)), ..RunCtx::default() }).unwrap();
+    assert_eq!(own, XVal::Ref(0xF01));
+    assert_eq!(w(&mut g, "OwnedPumpRef.GetActivatorSoundLooping"), XVal::Ref(0xF30));
+    assert_eq!(w(&mut g, "OwnedPumpRef.GetActivatorSoundActivate"), XVal::Ref(0xF31));
+    // An activator without water reads none; an argument wins over the reference.
+    assert_eq!(w(&mut g, "OwnedBoxRef.GetActivatorWaterType"), XVal::Ref(0));
+    assert_eq!(w(&mut g, "OwnedBoxRef.GetActivatorWaterType OwnedPump"), XVal::Ref(0xF01));
+    // A placeable water: its DNAM water, by reference and by base.
+    assert_eq!(w(&mut g, "OwnedPoolRef.GetActivatorWaterType"), XVal::Ref(0xF02));
+    assert_eq!(w(&mut g, "GetActivatorWaterType OwnedPool"), XVal::Ref(0xF02));
+    // The setter on the calling reference's base, the getters read it back.
+    query(&mut g, "OwnedPoolRef.SetActivatorWaterType OwnedWaterC");
+    assert_eq!(w(&mut g, "GetActivatorWaterType OwnedPool"), XVal::Ref(0xF03));
+    query(&mut g, "OwnedPumpRef.SetActivatorWaterType OwnedWaterB");
+    assert_eq!(w(&mut g, "OwnedPumpRef.GetActivatorWaterType"), XVal::Ref(0xF02));
+    // BaseAddItem on the calling reference's base container, then BaseRemoveItem.
+    query(&mut g, "OwnedChestRef.BaseAddItem OwnedJunk 3");
+    let entries = g.world.base_entries(FormId(0xF14)).unwrap_or_default();
+    assert_eq!(entries.iter().map(|e| (e.item, e.count)).collect::<Vec<_>>(), vec![(FormId(0xF15), 3)]);
+    query(&mut g, "OwnedChestRef.BaseRemoveItem OwnedJunk 1");
+    let entries = g.world.base_entries(FormId(0xF14)).unwrap_or_default();
+    assert_eq!(entries.iter().map(|e| (e.item, e.count)).collect::<Vec<_>>(), vec![(FormId(0xF15), 2)]);
+}

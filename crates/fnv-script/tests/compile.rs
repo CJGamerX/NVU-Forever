@@ -664,6 +664,63 @@ fn a_type_error_is_reported_and_the_script_goes_on() {
 }
 
 #[test]
+fn a_let_calling_on_no_reference_is_skipped_and_the_script_goes_on() {
+    // A call on an empty reference is "reported against the Let command" [documented:
+    // NVSE Error]: that Let is skipped and the script carries on, as with any failing Let
+    // (NVU-F local change 37); strict runs stop.
+    let t = table();
+    let (_, p) = build("ref r\nfloat a\nbegin GameMode\nlet a := 1\nlet a := r.GetBaseForm\nlet a := 7\nend");
+    let mut h = NoRefs::default();
+    Vm::new(&t, &mut h, RunOpts::default()).run(&p.blocks[0].body).expect("non-strict runs go on");
+    assert_eq!(h.0[&2], Value::Num(7.0));
+    let r = Vm::new(&t, &mut h, RunOpts { strict: true, ..RunOpts::default() }).run(&p.blocks[0].body);
+    assert!(matches!(r, Err(fnv_script::vm::VmError::NoReference(_))), "{r:?}");
+    // Any other statement that calls on an empty reference still stops the script: a bare
+    // call and a SetFunctionValue.
+    for line in ["r.GetBaseForm", "SetFunctionValue (r.GetBaseForm)"] {
+        let (_, p) = build(&format!("ref r\nfloat a\nbegin GameMode\nlet a := 1\n{line}\nlet a := 7\nend"));
+        let mut h = NoRefs::default();
+        let r = Vm::new(&t, &mut h, RunOpts::default()).run(&p.blocks[0].body);
+        assert!(matches!(r, Err(fnv_script::vm::VmError::NoReference(_))), "{line}: {r:?}");
+        assert_eq!(h.0[&2], Value::Num(1.0), "{line}");
+    }
+}
+
+/// A host whose locals are numbers and whose reference entries are all empty.
+#[derive(Default)]
+struct NoRefs(std::collections::BTreeMap<u16, Value>);
+
+impl Host for NoRefs {
+    fn get_var(&mut self, var: &fnv_script::VarRef) -> Result<Value, String> {
+        let VarSlot::Local { index, .. } = var.var else { return Err("global".into()) };
+        Ok(self.0.get(&index).copied().unwrap_or_default())
+    }
+    fn set_var(&mut self, var: &fnv_script::VarRef, value: Value) -> Result<(), String> {
+        let VarSlot::Local { index, .. } = var.var else { return Err("global".into()) };
+        self.0.insert(index, value);
+        Ok(())
+    }
+    fn ref_value(&mut self, _r: fnv_script::RefIndex) -> Result<Value, String> {
+        Ok(Value::Ref(0))
+    }
+    fn call(&mut self, _opcode: u16, _on: Option<Value>, _args: &[ArgValue]) -> Result<Value, String> {
+        Ok(Value::Num(4.0))
+    }
+}
+
+#[test]
+fn flee_is_force_flee() {
+    // The GECK compiles `flee` to ForceFlee [observed: 0x10F5 in the bytes of three mods'
+    // scripts whose source says `flee`] (NVU-F local change 38).
+    let t = table();
+    assert_eq!(t.by_name("flee"), Some(0x10F5));
+    let (c, p) = build("begin GameMode\nflee\nend");
+    assert!(c.errors().next().is_none(), "{:?}", c.diags);
+    let Stmt::Call { call } = &body(&p)[0] else { panic!("{:?}", body(&p)) };
+    assert_eq!(call.opcode, 0x10F5);
+}
+
+#[test]
 fn tostring_and_tonumber() {
     let h = run("string_var s\nfloat n\nstring_var sl\nstring_var sm\nbegin GameMode\nlet s := ToString 42\nlet n := (ToNumber \"12\") * 2\nlet sl := ToString (Ar_List 1, 2)\nlet sm := ToString (Ar_Map \"k\"::5)\nend");
     // ToNumber is NVSE-aware, so without the parentheses its argument would be "12" * 2.

@@ -457,6 +457,35 @@ fn critical_hit_event_filters_normal_vs_crit_and_hit_location() {
     assert_eq!(global(&g, CRIT_WILDCARD_HITS), 2.0, "removed XMarker handler no longer runs");
 }
 
+/// The base game's hit getters read the hit being handled inside the hit handlers,
+/// JIP's and xNVSE's alike, not the hit before it [documented: GetHitLocation, "it works
+/// in the event handlers"; jip-hit-info.md §5] (NVU-F local change 35).
+#[test]
+fn hit_handlers_read_the_hit_in_progress_from_the_base_getters() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(
+        &mut g,
+        "SetOnHitEventHandler (Begin Function { }\n\
+           PlayerREF.AuxVarSetFlt \"*lh_loc\" (GetHitLocation) -1\n\
+           PlayerREF.AuxVarSetFlt \"*lh_crit\" (GetLastHitCritical) -1\n\
+         End) 1 GuardRef\n\
+         SetEventHandler \"OnHit\" (Begin Function {ref rT, ref rBy}\n\
+           PlayerREF.AuxVarSetFlt \"*eh_loc\" (rT.GetHitLocation) -1\n\
+         End)",
+    );
+    let shot = |location, critical| HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: Some(FormId(PISTOL)), location, critical, ..HitInfo::default() };
+    g.hit(GUARD_REF, 1.0, shot(7, true));
+    g.hit(GUARD_REF, 1.0, shot(3, false));
+    assert_eq!(aux_size(&mut g, "*lh_loc"), 2.0);
+    assert_eq!((aux_flt(&mut g, "*lh_loc", 0), aux_flt(&mut g, "*lh_loc", 1)), (7.0, 3.0), "JIP handler reads this hit's location");
+    assert_eq!((aux_flt(&mut g, "*lh_crit", 0), aux_flt(&mut g, "*lh_crit", 1)), (1.0, 0.0), "and this hit's critical");
+    assert_eq!(aux_size(&mut g, "*eh_loc"), 2.0);
+    assert_eq!((aux_flt(&mut g, "*eh_loc", 0), aux_flt(&mut g, "*eh_loc", 1)), (7.0, 3.0), "xNVSE OnHit handler too");
+    // After the handlers the getters keep the last hit.
+    assert_eq!(q(&mut g, "SetFunctionValue (GuardRef.GetHitLocation)"), XVal::Num(3.0));
+}
+
 #[test]
 fn combat_jip_events_respect_newest_first_and_under_arity_skip() {
     let f = fixture();

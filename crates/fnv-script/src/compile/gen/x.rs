@@ -1176,8 +1176,10 @@ const INT_PARAMS_OBSERVED: [(&str, usize); 1] = [("setbasekarma", 0)];
 const UNTYPED_RESULTS: [&str; 3] = ["GetPackageLocation", "RemovePackageAt", "GetCurrentFurnitureRef"];
 
 /// Functions whose string takes format values the catalogue does not list (the VM's
-/// `…Ex` setters, vm.rs).
-const FORMAT_EX: [&str; 6] = ["SetNameEx", "SetNthFactionRankNameEx", "SetModelPathEx", "SetIconPathEx", "SetBipedModelPathEx", "SetBipedIconPathEx"];
+/// `…Ex` setters, vm.rs), and lutana's Console (NVU-F local change 39: its line takes
+/// them as well [hypothesis, fit to Stealth Takedown Framework, which sets and undoes its
+/// slow motion with `Console` and a format string with one value]).
+const FORMAT_EX: [&str; 7] = ["SetNameEx", "SetNthFactionRankNameEx", "SetModelPathEx", "SetIconPathEx", "SetBipedModelPathEx", "SetBipedIconPathEx", "Console"];
 
 /// The count of a catalogue type or name `…(up to N)`: `arg(up to 15)` is 15,
 /// `filters(up-to-16)` 16.

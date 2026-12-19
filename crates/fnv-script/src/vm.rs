@@ -1085,7 +1085,14 @@ impl<'t, 'h> Vm<'t, 'h> {
                 }
                 // A failing extended statement reports its error and the script carries on
                 // with the next line [documented: Let; NVSE Error]; strict runs (tests)
-                // stop.
+                // stop. A call on an empty reference in a Let is one of those errors here,
+                // "reported against the Let command" [documented: NVSE Error], so that Let
+                // is skipped too (NVU-F local change 37; the captures behind
+                // `VmError::NoReference` end on a SetFunctionValue line, so they do not
+                // tell a stop from a failed Let; fit to Critical Damage Overhaul's melee
+                // branches, which come after a Let that reads the base form of the hit's
+                // projectile, and a melee hit has none). Any other statement that makes
+                // one still stops the script.
                 Stmt::Let { expr } | Stmt::Eval { expr } => {
                     match self.xeval(expr) {
                         Ok(v) => {
@@ -1096,6 +1103,7 @@ impl<'t, 'h> Vm<'t, 'h> {
                         Err(e @ (VmError::Type(_) | VmError::MissingElement(_) | VmError::NotBuilt(_) | VmError::Expression(_) | VmError::Host(_))) if !self.opts.strict => {
                             self.skip(&e)
                         }
+                        Err(e @ VmError::NoReference(_)) if !self.opts.strict && matches!(stmts[i], Stmt::Let { .. }) => self.skip(&e),
                         Err(e) => return Err(e),
                     }
                     if self.host.take_return() {
@@ -4149,6 +4157,16 @@ impl Vm<'_, '_> {
             if let Some(v) = self.strmap_function(&lname, c)? {
                 return Ok(v);
             }
+        }
+        // NVU-F local change 39: lutana's `Console "line" values…` runs the line its
+        // format string makes with the values [hypothesis, fit to Stealth Takedown
+        // Framework, which sets and undoes its slow motion with a format string and one
+        // value; String Formatting: a format string takes up to 20 values]. With the line
+        // alone it is as before.
+        if lname == "console" && c.args.len() > 1 {
+            let (line, _) = self.format_arg(c, 0)?;
+            let one = XCall { on: c.on.clone(), func: c.func.clone(), args: vec![XExpr::Str { s: line }] };
+            return self.host_function(&lname, &one)?.ok_or_else(|| VmError::NotBuilt(format!("the extender function {name}")));
         }
         if origin == "JIP" || origin == "LU" {
             let built = if stages & route::JIP != 0 { self.jip_function(&lname, c)? } else { None };

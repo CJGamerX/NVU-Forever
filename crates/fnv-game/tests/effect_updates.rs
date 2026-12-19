@@ -43,6 +43,10 @@ const K1_UP: u32 = 0x80F;
 const K2_UP: u32 = 0x810;
 const Z_UP: u32 = 0x811;
 const Z_FIN: u32 = 0x812;
+const G_UP: u32 = 0x813;
+const G_GM: u32 = 0x814;
+const H_SEC: u32 = 0x815;
+const H_GM: u32 = 0x816;
 
 const FX_A: u32 = 0x850;
 const FX_B: u32 = 0x851;
@@ -57,6 +61,8 @@ const FX_POISON: u32 = 0x859;
 const FX_K1: u32 = 0x85A;
 const FX_K2: u32 = 0x85B;
 const FX_Z: u32 = 0x85C;
+const FX_G: u32 = 0x85D;
+const FX_H: u32 = 0x85E;
 
 const S_A: u32 = 0x901;
 const S_B: u32 = 0x902;
@@ -70,6 +76,8 @@ const S_K1: u32 = 0x909;
 const S_K2: u32 = 0x90A;
 const S_Z: u32 = 0x90B;
 const S_NPC: u32 = 0x90C;
+const S_G: u32 = 0x90D;
+const S_H: u32 = 0x90E;
 
 const SP_A: u32 = 0x860;
 const SP_B: u32 = 0x861;
@@ -84,6 +92,8 @@ const SP_POISON: u32 = 0x869;
 const SP_K1: u32 = 0x86A;
 const SP_K2: u32 = 0x86B;
 const SP_Z: u32 = 0x86C;
+const SP_G: u32 = 0x86D;
+const SP_H: u32 = 0x86E;
 
 const NPC: u32 = 0x720;
 const NPC_REF: u32 = 0x320;
@@ -155,9 +165,13 @@ fn plugin_bytes() -> Vec<u8> {
         glob(K2_UP, "K2Up"),
         glob(Z_UP, "ZUp"),
         glob(Z_FIN, "ZFin"),
+        glob(G_UP, "GUp"),
+        glob(G_GM, "GGm"),
+        glob(H_SEC, "HSec"),
+        glob(H_GM, "HGm"),
     ]
     .concat();
-    use fnv_game::game::event::{SCRIPT_EFFECT_FINISH as FINISH, SCRIPT_EFFECT_START as START, SCRIPT_EFFECT_UPDATE as UPDATE};
+    use fnv_game::game::event::{GAME_MODE, SCRIPT_EFFECT_FINISH as FINISH, SCRIPT_EFFECT_START as START, SCRIPT_EFFECT_UPDATE as UPDATE};
     let scripts = [
         // A: Update and Finish noted.
         scpt(S_A, "AScript", &[(UPDATE, None, mark(2)), (FINISH, None, mark(3))], &[G_N, A_UP, A_FIN]),
@@ -184,6 +198,10 @@ fn plugin_bytes() -> Vec<u8> {
         scpt(S_K1, "K1Script", &[(UPDATE, None, mark(2))], &[G_N, K1_UP]),
         scpt(S_K2, "K2Script", &[(UPDATE, None, mark(2))], &[G_N, K2_UP]),
         scpt(S_Z, "ZScript", &[(UPDATE, None, mark(2)), (FINISH, None, mark(3))], &[G_N, Z_UP, Z_FIN]),
+        // G: Update and GameMode noted; H: a GameMode block alone, which notes itself and
+        // its GetSecondsPassed (0x100C).
+        scpt(S_G, "GScript", &[(UPDATE, None, mark(2)), (GAME_MODE, None, mark(3))], &[G_N, G_UP, G_GM]),
+        scpt(S_H, "HScript", &[(GAME_MODE, None, [mark(3), set(var(b'G', 2), ex(&[xcall(0x100C, &[])]))].concat())], &[G_N, H_SEC, H_GM]),
         // The NPC's object script: OnDeath noted.
         record(b"SCPT", 0, S_NPC, &[vec![sub(b"EDID", z("NpcScript"))], unit(0, &script(&[(fnv_game::game::event::ON_DEATH, None, mark(2))]), &[], &[G_N, DEATH])].concat()),
     ]
@@ -202,6 +220,8 @@ fn plugin_bytes() -> Vec<u8> {
         mgef(FX_K1, "K1Effect", NO_DEATH_DISPEL, S_K1, 1, -1),
         mgef(FX_K2, "K2Effect", NO_DEATH_DISPEL, S_K2, 1, -1),
         script_fx(FX_Z, "ZEffect", S_Z),
+        script_fx(FX_G, "GEffect", S_G),
+        script_fx(FX_H, "HEffect", S_H),
         // Damage Health by the second: harmful, so the magnitude is taken as it is.
         mgef(FX_POISON, "Poison", HOSTILE | DETRIMENTAL, 0, 0, i32::from(HEALTH)),
     ]
@@ -220,6 +240,8 @@ fn plugin_bytes() -> Vec<u8> {
         spel(SP_K1, "K1Spell", FX_K1, 0, 10, -1),
         spel(SP_K2, "K2Spell", FX_K2, 0, 10, -1),
         spel(SP_Z, "ZSpell", FX_Z, 0, 10, -1),
+        spel(SP_G, "GSpell", FX_G, 0, 10, -1),
+        spel(SP_H, "HSpell", FX_H, 0, 10, -1),
         // 1000 Health a second for 10 s: the first second kills.
         spel(SP_POISON, "PoisonSpell", FX_POISON, 1000, 10, i32::from(HEALTH)),
     ]
@@ -390,4 +412,30 @@ fn a_lethal_tick_whose_death_ends_effects_leaves_the_rest_in_order() {
     g.advance_effects(1.0);
     assert_eq!(death_marks(&g), [2.0, 1.0, 3.0, 7.0, 8.0, 0.0, 4.0]);
     assert_eq!(glob_value(&g, G_N), 8.0);
+}
+
+/// An effect script's GameMode block runs each frame of the effect, after its
+/// ScriptEffectUpdate, and in a script without a ScriptEffectUpdate it is the run
+/// GetSecondsPassed counts from (NVU-F local change 36).
+#[test]
+fn effect_scripts_run_their_game_mode_block_each_frame_after_the_update() {
+    let f = fixture();
+    let mut g = game(&f);
+    for spell in [SP_G, SP_H] {
+        assert_eq!(g.apply_magic_item(P, FormId(spell), Some(P), false).len(), 1, "{spell:X} took");
+    }
+    let seen = |g: &Game| [G_UP, G_GM, H_GM].map(|id| glob_value(g, id));
+    // Frame 1: G's Update (1), then its GameMode (2); H's GameMode (3).
+    g.advance_effects(1.0);
+    assert_eq!(seen(&g), [1.0, 2.0, 3.0]);
+    // Frame 2: the same again.
+    g.advance_effects(1.0);
+    assert_eq!(seen(&g), [4.0, 5.0, 6.0]);
+    // Two game frames: H's GetSecondsPassed reads about one frame's time (the script
+    // clock's steps are coarser than a frame).
+    g.tick();
+    g.tick();
+    let frame = GameConfig::default().frame_seconds;
+    let h = f64::from(glob_value(&g, H_SEC));
+    assert!(frame > 0.0 && (h - frame).abs() < frame / 4.0, "GetSecondsPassed {h}, frame {frame}");
 }
